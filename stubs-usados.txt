@@ -1,0 +1,127 @@
+﻿== sceCommonDialogInitialize  [CommonDialog.h:13]  int32_t sceCommonDialogInitialize();
+   main.cpp:7846: const int dialogRc=sceCommonDialogInitialize();
+== sceHttpSetRecvTimeOut  [Http.h:171]  void sceHttpSetRecvTimeOut();
+   ps4_http_client.cpp:130: CheckOrbis(sceHttpSetRecvTimeOut(tmpl, timeout_us), "set HTTP receive timeout");
+== sceImeDialogGetStatus  [ImeDialog.h:27]  OrbisDialogStatus sceImeDialogGetStatus();
+   main.cpp:2347: while(sceImeDialogGetStatus()==ORBIS_DIALOG_STATUS_RUNNING) SDL_Delay(16);
+== sceImeDialogTerm  [ImeDialog.h:39]  int32_t sceImeDialogTerm();
+   main.cpp:2348: OrbisDialogResult result{}; sceImeDialogGetResult(&result); sceImeDialogTerm();
+== sceKernelGetDirectMemorySize  [libkernel.h:167]  size_t sceKernelGetDirectMemorySize();
+   PS4VideoOutRenderer.cpp:684: off_t max_dmem = sceKernelGetDirectMemorySize();
+   main.cpp:7581: const size_t total = sceKernelGetDirectMemorySize();
+   main.cpp:8641: // sceKernelGetDirectMemorySize da el TOTAL de memoria directa disponible para el
+   main.cpp:8645: totalBytes = sceKernelGetDirectMemorySize();
+== sceMouseClose  [Mouse.h:12]  void sceMouseClose();
+   main.cpp:67: int sceMouseClose(int32_t handle);
+   main.cpp:9084: if(ps4MouseHandle>=0) { sceMouseClose(ps4MouseHandle); ps4MouseHandle=-1; ps4MouseReady=false; }
+== sceMouseInit  [Mouse.h:14]  void sceMouseInit();
+   main.cpp:64: int sceMouseInit(void);
+   main.cpp:3476: rc=sceMouseInit();
+== sceMouseOpen  [Mouse.h:16]  void sceMouseOpen();
+   main.cpp:65: int sceMouseOpen(int32_t userId,int32_t type,int32_t index,void* param);
+   main.cpp:3483: ps4MouseHandle=sceMouseOpen(userId,0,0,&param);
+== sceMouseRead  [Mouse.h:18]  void sceMouseRead();
+   main.cpp:66: int sceMouseRead(int32_t handle,void* data,int32_t count);
+   main.cpp:3490: const int count=sceMouseRead(ps4MouseHandle,data,8);
+== sceNetInit  [Net.h:251]  int32_t sceNetInit();
+   main.cpp:7848: networkRc=sceNetInit();
+== sceNetTerm  [Net.h:351]  void sceNetTerm();
+   http_client.hpp:57: // Must be called before sceNetTerm(): teardown runs in reverse creation order
+   main.cpp:7853: if(!networkMutex || !authMutex || !launchMutex) { opennow::LogAppLifecycleEvent("APP_INIT_FAILED","stage=mutex"); if(networkMutex) SDL_DestroyMutex(networkMutex); if(authMutex) SDL_DestroyMutex(authMutex); if(launchMutex) SDL_DestroyMutex(launchMutex); sceNetTerm(); SDL_Quit(); return 5; }
+   main.cpp:8130: if(!window) { opennow::LogAppLifecycleEvent("APP_INIT_FAILED","stage=window"); sceNetTerm(); SDL_Quit(); return 3; }
+   main.cpp:8291: if(!renderer) { opennow::LogAppLifecycleEvent("APP_INIT_FAILED","stage=renderer"); if(window) SDL_DestroyWindow(window); if(pigletVideoActive) PS4PigletVideoRenderer::Shutdown(); sceNetTerm(); SDL_Quit(); return 4; }
+   main.cpp:9092: // Tear down the graphics owner before sceNetTerm(): VideoOut/Piglet cleanup
+   main.cpp:9099: sceNetTerm();
+== sceSslTerm  [Ssl.h:304]  void sceSslTerm();
+   ps4_http_client.cpp:268: // sceSslTerm() takes no context id and returns void.
+   ps4_http_client.cpp:269: sceSslTerm();
+== sceVideodec2AllocateComputeQueue  [Videodec2.h:12]  void sceVideodec2AllocateComputeQueue();
+   videodec2_abi.hpp:30: //     sceVideodec2AllocateComputeQueue(&c, &q, &queue);
+   videodec2_abi.hpp:213: s32 sceVideodec2AllocateComputeQueue(const OrbisVideodec2ComputeConfigInfo* compute_cfg_info,
+   videodec2_probe.cpp:115: r.allocate_queue_rc = sceVideodec2AllocateComputeQueue(&compute_cfg, &compute_mem, &queue);
+   videodec2_probe.hpp:19: //     2. sceVideodec2AllocateComputeQueue()       crear la COLA
+   videodec_arbitration.hpp:25: //   4. sceVideodec2AllocateComputeQueue()          <- crear la COLA
+== sceVideodec2CreateDecoder  [Videodec2.h:14]  void sceVideodec2CreateDecoder();
+   videodec2_abi.hpp:38: //     sceVideodec2CreateDecoder(&cfg, &m, &decoder);
+   videodec2_abi.hpp:222: s32 sceVideodec2CreateDecoder(const OrbisVideodec2DecoderConfigInfo* decoder_cfg_info,
+   videodec2_abi_check.cpp:30: void* const kCreateEntryPoint = reinterpret_cast<void*>(&sceVideodec2CreateDecoder);
+   videodec2_probe.cpp:178: r.create_decoder_rc = sceVideodec2CreateDecoder(&cfg, &decoder_mem, &decoder);
+   videodec2_probe.hpp:21: //     4. sceVideodec2CreateDecoder()              crear el decodificador con la cola
+   videodec_arbitration.hpp:27: //   6. sceVideodec2CreateDecoder(compute_queue)    <- crear el decodificador
+== sceVideodec2Decode  [Videodec2.h:18]  void sceVideodec2Decode();
+   videodec2_abi.hpp:47: //     sceVideodec2Decode(decoder, &in, &fb, &out);
+   videodec2_abi.hpp:228: s32 sceVideodec2Decode(OrbisVideodec2Decoder decoder,
+   videodec2_abi_check.cpp:29: void* const kDecodeEntryPoint = reinterpret_cast<void*>(&sceVideodec2Decode);
+   videodec_arbitration.hpp:28: //   7. sceVideodec2Decode()                        <- decodificar
+== sceVideodec2DeleteDecoder  [Videodec2.h:20]  void sceVideodec2DeleteDecoder();
+   videodec2_abi.hpp:50: //     sceVideodec2DeleteDecoder(decoder).
+   videodec2_abi.hpp:226: s32 sceVideodec2DeleteDecoder(OrbisVideodec2Decoder decoder);
+   videodec2_probe.cpp:187: const int32_t del_rc = sceVideodec2DeleteDecoder(decoder);
+== sceVideodec2Flush  [Videodec2.h:22]  void sceVideodec2Flush();
+   videodec2_abi.hpp:49: //  7. sceVideodec2Flush / sceVideodec2Reset as needed, then
+   videodec2_abi.hpp:233: s32 sceVideodec2Flush(OrbisVideodec2Decoder decoder,
+== sceVideodec2GetPictureInfo  [Videodec2.h:24]  void sceVideodec2GetPictureInfo();
+   videodec2_abi.hpp:239: s32 sceVideodec2GetPictureInfo(const OrbisVideodec2OutputInfo* output_info,
+== sceVideodec2QueryComputeMemoryInfo  [Videodec2.h:26]  void sceVideodec2QueryComputeMemoryInfo();
+   videodec2_abi.hpp:25: //     sceVideodec2QueryComputeMemoryInfo(&q);
+   videodec2_abi.hpp:211: s32 sceVideodec2QueryComputeMemoryInfo(OrbisVideodec2ComputeMemoryInfo* compute_mem_info);
+   videodec2_load.hpp:5: // En la 3.17 el probe llamo directamente a `sceVideodec2QueryComputeMemoryInfo()` sin comprobar
+   videodec2_probe.cpp:62: // En la 3.17 el probe llamo directamente a `sceVideodec2QueryComputeMemoryInfo()` y la consola
+   videodec2_probe.cpp:87: r.compute_memory_rc = sceVideodec2QueryComputeMemoryInfo(&compute_mem);
+   videodec2_probe.hpp:18: //     1. sceVideodec2QueryComputeMemoryInfo()     cuanto necesita la COLA
+   videodec_arbitration.hpp:24: //   3. sceVideodec2QueryComputeMemoryInfo()        <- cuanto necesita la COLA
+== sceVideodec2QueryDecoderMemoryInfo  [Videodec2.h:28]  void sceVideodec2QueryDecoderMemoryInfo();
+   videodec2_abi.hpp:35: //     sceVideodec2QueryDecoderMemoryInfo(&cfg, &m);
+   videodec2_abi.hpp:219: s32 sceVideodec2QueryDecoderMemoryInfo(const OrbisVideodec2DecoderConfigInfo* decoder_cfg_info,
+   videodec2_probe.cpp:155: r.decoder_memory_rc = sceVideodec2QueryDecoderMemoryInfo(&cfg, &decoder_mem);
+   videodec2_probe.hpp:20: //     3. sceVideodec2QueryDecoderMemoryInfo()     AHORA si: cuanto necesita el DECODIFICADOR
+   videodec_arbitration.hpp:26: //   5. sceVideodec2QueryDecoderMemoryInfo()        <- AHORA si: cuanto necesita el DECODIFICADOR
+== sceVideodec2ReleaseComputeQueue  [Videodec2.h:30]  void sceVideodec2ReleaseComputeQueue();
+   videodec2_abi.hpp:217: s32 sceVideodec2ReleaseComputeQueue(OrbisVideodec2ComputeQueue compute_queue);
+== sceVideodec2Reset  [Videodec2.h:32]  void sceVideodec2Reset();
+   videodec2_abi.hpp:49: //  7. sceVideodec2Flush / sceVideodec2Reset as needed, then
+   videodec2_abi.hpp:237: s32 sceVideodec2Reset(OrbisVideodec2Decoder decoder);
+== sceVideodecCreateDecoder  [Videodec.h:12]  void sceVideodecCreateDecoder();
+   videodec1_probe.cpp:93: r.create_decoder_rc = sceVideodecCreateDecoder(&cfg, &res, &ctrl);
+   videodec1_probe.hpp:20: //     2. sceVideodecCreateDecoder(&cfg, &res, &ctrl)   crear el decodificador
+   videodec_abi.hpp:37: //      sceVideodecCreateDecoder(&cfg, &res, &ctrl);
+   videodec_abi.hpp:190: //   sceVideodecCreateDecoder    qkgRiwHyheU
+   videodec_abi.hpp:201: s32 sceVideodecCreateDecoder(const OrbisVideodecConfigInfo* pCfgInfoIn,
+   videodec_abi_check.cpp:30: void* const kCreate = reinterpret_cast<void*>(&sceVideodecCreateDecoder);
+== sceVideodecDecode  [Videodec.h:14]  void sceVideodecDecode();
+   videodec1_probe.hpp:21: //     3. sceVideodecDecode(&ctrl, &in, &fb, &pic)      decodificar
+   videodec_abi.hpp:45: //      sceVideodecDecode(&ctrl, &in, &fb, &pic);
+   videodec_abi.hpp:191: //   sceVideodecDecode           q0W5GJMovMs
+   videodec_abi.hpp:205: s32 sceVideodecDecode(OrbisVideodecCtrl* pCtrlIn,
+   videodec_abi_check.cpp:31: void* const kDecode = reinterpret_cast<void*>(&sceVideodecDecode);
+== sceVideodecDeleteDecoder  [Videodec.h:16]  void sceVideodecDeleteDecoder();
+   videodec1_probe.cpp:102: r.delete_decoder_rc = sceVideodecDeleteDecoder(&ctrl);
+   videodec1_probe.hpp:22: //     4. sceVideodecDeleteDecoder(&ctrl)               liberar
+   videodec_abi.hpp:48: //      sceVideodecDeleteDecoder(&ctrl).
+   videodec_abi.hpp:192: //   sceVideodecDeleteDecoder    U0kpGF1cl90
+   videodec_abi.hpp:216: s32 sceVideodecDeleteDecoder(OrbisVideodecCtrl* pCtrlIn);
+   videodec_abi_check.cpp:33: void* const kDelete = reinterpret_cast<void*>(&sceVideodecDeleteDecoder);
+== sceVideodecFlush  [Videodec.h:18]  void sceVideodecFlush();
+   videodec_abi.hpp:47: //   6. sceVideodecFlush / sceVideodecReset as needed, then
+   videodec_abi.hpp:193: //   sceVideodecFlush            jeigLlKdp5I
+   videodec_abi.hpp:210: s32 sceVideodecFlush(OrbisVideodecCtrl* pCtrlIn,
+== sceVideodecMapMemory  [Videodec.h:20]  void sceVideodecMapMemory();
+   videodec_abi.hpp:194: //   sceVideodecMapMemory        kg+lH0V61hM
+   videodec_abi.hpp:218: s32 sceVideodecMapMemory();
+== sceVideodecQueryResourceInfo  [Videodec.h:22]  void sceVideodecQueryResourceInfo();
+   videodec1_probe.cpp:69: r.query_resource_rc = sceVideodecQueryResourceInfo(&cfg, &res);
+   videodec1_probe.hpp:19: //     1. sceVideodecQueryResourceInfo(&cfg, &res)      cuanto necesita
+   videodec_abi.hpp:33: //      sceVideodecQueryResourceInfo(&cfg, &res);
+   videodec_abi.hpp:195: //   sceVideodecQueryResourceInfo leCAscipfFY
+   videodec_abi.hpp:198: s32 sceVideodecQueryResourceInfo(const OrbisVideodecConfigInfo* pCfgInfoIn,
+   videodec_abi_check.cpp:32: void* const kQuery  = reinterpret_cast<void*>(&sceVideodecQueryResourceInfo);
+   videodec_abi_check.cpp:82: return sceVideodecQueryResourceInfo(&cfg, &res);
+   videodec_abi_check.cpp:101: out_rc[i] = sceVideodecQueryResourceInfo(&cfg, &res);
+== sceVideodecReset  [Videodec.h:24]  void sceVideodecReset();
+   videodec_abi.hpp:47: //   6. sceVideodecFlush / sceVideodecReset as needed, then
+   videodec_abi.hpp:196: //   sceVideodecReset            f8AgDv-1X8A
+   videodec_abi.hpp:214: s32 sceVideodecReset(OrbisVideodecCtrl* pCtrlIn);
+== sceVideoOutWaitVblank  [VideoOut.h:143]  void sceVideoOutWaitVblank();
+   PS4VideoOutRenderer.cpp:76: // statement about which buffer is free. sceVideoOutWaitVblank() cannot be used for
+   PS4VideoOutRenderer.cpp:1257: // Note that sceVideoOutWaitVblank() cannot pace this: it returns in ~22 us on
+   PS4VideoOutRenderer.cpp:1504: sceVideoOutWaitVblank();

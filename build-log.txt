@@ -1,0 +1,308 @@
+**********************
+Inicio de transcripción de PowerShell
+Hora de inicio: 20261123194649
+Nombre de usuario: DESKTOP-VL53F10\USUARIO
+Usuario de RunAs: DESKTOP-VL53F10\USUARIO
+Nombre de configuración: 
+Máquina: DESKTOP-VL53F10 (Microsoft Windows NT 10.0.19045.0)
+Aplicación host: C:\Users\USUARIO\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe -NoProfile -Command Set-Location C:\Dev\AJ-GeforceNow-PS4; Start-Transcript -Path build-log.txt -Force; try { .\scripts\build-ps4.ps1 } finally { Stop-Transcript }
+Id. de proceso: 10792
+PSVersion: 7.7.0
+PSEdition: Core
+GitCommitId: 7.7.0
+OS: Microsoft Windows 10.0.19045
+Platform: Win32NT
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1, 6.0, 7.0
+PSRemotingProtocolVersion: 2.4
+SerializationVersion: 1.1.0.1
+WSManStackVersion: 3.0
+**********************
+Transcripción iniciada, el archivo de salida es build-log.txt
+-- Configuring done (0.8s)
+-- Generating done (0.5s)
+-- Build files have been written to: C:/Dev/AJ-GeforceNow-PS4/build/gfn-client-ps4
+[  2%] Building CXX object CMakeFiles/gfn_client_ps4.dir/C_/Dev/AJ-GeforceNow-PS4/src/opennow/gfn/authentication.cpp.o
+[  4%] Building CXX object CMakeFiles/gfn_client_ps4.dir/C_/Dev/AJ-GeforceNow-PS4/src/opennow/gfn/catalog.cpp.o
+[  7%] Building CXX object CMakeFiles/gfn_client_ps4.dir/C_/Dev/AJ-GeforceNow-PS4/src/opennow/gfn/cloud_session.cpp.o
+[  9%] Building CXX object CMakeFiles/gfn_client_ps4.dir/C_/Dev/AJ-GeforceNow-PS4/src/opennow/gfn/cloud_session_protocol
+.cpp.o
+[ 11%] Building CXX object CMakeFiles/gfn_client_ps4.dir/C_/Dev/AJ-GeforceNow-PS4/src/opennow/gfn/cloud_session_state.cp
+p.o
+[ 14%] Building CXX object CMakeFiles/gfn_client_ps4.dir/C_/Dev/AJ-GeforceNow-PS4/src/opennow/gfn/community_proxy.cpp.o
+[ 16%] Building CXX object CMakeFiles/gfn_client_ps4.dir/C_/Dev/AJ-GeforceNow-PS4/src/opennow/gfn/persistence.cpp.o
+[ 19%] Building CXX object CMakeFiles/gfn_client_ps4.dir/C_/Dev/AJ-GeforceNow-PS4/src/opennow/gfn/regions.cpp.o
+[ 21%] Building CXX object CMakeFiles/gfn_client_ps4.dir/C_/Dev/AJ-GeforceNow-PS4/src/opennow/gfn/shared.cpp.o
+[ 23%] Building CXX object CMakeFiles/gfn_client_ps4.dir/C_/Dev/AJ-GeforceNow-PS4/src/opennow/ps4_http_client.cpp.o
+[ 26%] Building CXX object CMakeFiles/gfn_client_ps4.dir/C_/Dev/AJ-GeforceNow-PS4/src/opennow/webrtc/session.cpp.o
+[ 28%] Linking CXX static library libgfn_client_ps4.a
+[100%] Built target gfn_client_ps4
+Built GFN account/catalog/session client: C:\Dev\AJ-GeforceNow-PS4\build\gfn-client-ps4\libgfn_client_ps4.a
+
+
+
+
+
+
+QR asset: tiktoklink.png -> tiktok_qr.rgba (190x190 RGBA, 141 KB)
+QR asset: youtubelink.png -> youtube_qr.rgba (190x190 RGBA, 141 KB)
+QR asset: miweblink.png -> miweb_qr.rgba (190x190 RGBA, 141 KB)
+
+APP_TYPE : Integer(4/4) = 0x00000001
+APP_VER : Utf8(5/8) = 1.08
+ATTRIBUTE : Integer(4/4) = 0x00000000
+CATEGORY : Utf8(3/4) = gd
+CONTENT_ID : Utf8(37/48) = IV0000-JOAN00001_00-PLAY4NOWPS400001
+DOWNLOAD_DATA_SIZE : Integer(4/4) = 0x00000000
+SYSTEM_VER : Integer(4/4) = 0x00000000
+TITLE : Utf8(11/128) = Play 4 Now
+TITLE_ID : Utf8(10/12) = JOAN00001
+VERSION : Utf8(5/8) = 1.08
+
+Preparing inner PFS...
+ [innerpfs] Setting up filesystem structure...
+ [innerpfs] Creating inodes (9 dirs and 11 files)...
+ [innerpfs] Calculating data block layout...
+Preparing outer PFS...
+ [outerpfs] Setting up filesystem structure...
+ [outerpfs] Creating inodes (0 dirs and 1 files)...
+ [outerpfs] Calculating data block layout...
+Preparing PKG header and body...
+ [outerpfs] Writing data...
+ [innerpfs] Writing data...
+ [outerpfs] Signing in parallel...
+ [outerpfs] Encrypting in parallel...
+Calculating PlayGo digests in parallel...
+Calculating SHA256 of finished outer PFS...
+Built PS4 test PKG: C:\Dev\AJ-GeforceNow-PS4\build\ps4\IV0000-JOAN00001_00-PLAY4NOWPS400001.pkg
+ELF: C:\Dev\AJ-GeforceNow-PS4\build\ps4\obj\gfnps4.elf
+Install via GoldHEN Package Installer, then test UI, DualShock, keyboard and mouse.
+
+VERIFICACION DEL LAYOUT DE CONFIGURACION
+  kSettingsRows=15  kRowTop=268  kRowStep=42  kRowH=38  kLabelY=11
+
+  FILA   PANEL (y..y+h)         TEXTO ESPERADO             ESTADO
+  0      268..306               279                        OK
+  1      310..348               321                        OK
+  2      352..390               363                        OK
+  3      394..432               405                        OK
+  4      436..474               447                        OK
+  5      478..516               489                        OK
+  6      520..558               531                        OK
+  7      562..600               573                        OK
+  8      604..642               615                        OK
+  9      646..684               657                        OK
+  10     688..726               699                        OK
+  11     730..768               741                        OK
+  12     772..810               783                        OK
+  13     814..852               825                        OK
+  14     856..894               867                        OK
+
+  Titulo en y=210, primera fila en y=268 -> OK (no se solapan)
+  Valores en x=1120 -> OK
+
+COMPROBACION DE SOLAPE EN LA COLUMNA DE VALORES
+  todos los valores caen en filas con etiqueta (15 filas con etiqueta)
+
+Layout correcto: etiquetas dentro de su fila, titulo sin solape y valores sin desplazar.
+
+
+AUDITORIA DEL BINARIO
+  eboot.bin : 7.97 MB
+  PKG       : 11.25 MB
+  SHA-256   : 2AFAF1FE3E7794644E514B4E7E4B2AF500F8670621A7D00D986EB9E46D3ECFB3
+
+  [OK]    Throttle de entrada 125 Hz
+  [OK]    Throttle: valor del periodo
+  [OK]    Renderizador de 4 buffers
+  [OK]    Sincronizacion de flip (equeue)
+  [OK]    Espera de cualquier flip
+  [OK]    Histograma de rotacion
+  [OK]    Telemetria conversion 1:1
+  [OK]    Telemetria etapas de Present
+  [OK]    Telemetria del escalado
+  [OK]    Primer frame escalado
+  [OK]    Self-check SIMD
+  [OK]    Self-check: resultado correcto
+  [OK]    Inventario de arranque
+  [OK]    Probe ABI videodec v1
+  [OK]    Probe de codecType
+  [OK]    Version en barra de estado
+  [OK]    Menu L3+Triangulo
+  [OK]    Dialogo de aviso beta
+  [OK]    Persistencia del aviso beta
+  [OK]    Etapas de restauracion de SDL
+  [OK]    Estado de la cola de flips
+
+Version en build-ps4.ps1: 1.08 - en el binario: SI
+  [OK]    techo de 720p en el framebuffer (no se registra 1080p)
+  [OK]    el callback del frame esta FUERA de la guarda de la interfaz (guarda cierra en 4321, callback en 4323; Present
+() alcanzable)
+  [OK]    draw(): sdlAvailable en linea 5459, ramas SDL protegidas, video directo alcanzable (linea 5563)
+  [OK]    tabla de nombres de etapa coherente (28 entradas, enum hasta 27)
+  [OK]    la ruta rapida de video acepta los 3 formatos del stream (NV12, YUV420P, YUVJ420P)
+  [OK]    blit 1:1 con la textura (2 copia(s) con tw/th) y escalado en la conversion
+  [OK]    el titulo del HUD del stream solo se dibuja con la interfaz visible
+  [OK]    la conversion escribe directo en la textura, con respaldo (UpdateTexture)
+  [OK]    fronteras de fase en orden (clear 411239 < cabecera 414470 < contenido 467320 < pie 470633)
+  [OK]    el texto se dibuja en su (x,y) (destino explicito, sin destino nulo)
+  [OK]    ruta directa por defecto, con escape a SDL (no_videoout.flag)
+  [OK]    respaldo automatico a SDL si el traspaso a VideoOut falla
+  [OK]    lienzo propio liberado en el traspaso y recreado en la restauracion
+  [OK]    guardian de degradacion progresiva con presupuesto de 60 fps
+  [OK]    cuarentena en los DOS caminos de fallo (handoff y fallo persistente)
+  [OK]    la interfaz avisa de que 1080P no esta disponible (no lo promete)
+  [OK]    framebuffer: fijado por config, adaptado solo a tamanios de kSupported y solo a la baja
+  [OK]    modo de prueba del escalador con los DOS flags separados
+  [OK]    el patron de prueba lleva borde blanco en los limites del framebuffer
+  [OK]    la sonda entra por _start (sin '-e main'), como el cliente
+  [OK]    la sonda carga ORBIS_SYSMODULE_INTERNAL_VIDEO_OUT (no SysCore)
+  [OK]    pixel format: valor probado (0x80000000) con la discrepancia documentada
+  [OK]    Present() comprueba s_shutting_down en los 3 puntos (3)
+  [OK]    Present() y Shutdown() en el mismo callback (orden garantizado)
+  [OK]    recuperacion directa: candado + 2 disparadores, uno FUERA del callback
+  [OK]    lienzo propio en BGR888 (memoria [R][G][B]) en las 3 rutas (3 respaldos)
+  [OK]    justificacion del color verificada contra el emulador (RGBA8)
+  [OK]    textura, buffer y blit del video miden el lienzo (tw,th)
+  [OK]    restauracion de SDL: no destruye texturas cacheadas (solo vacia el mapa)
+
+Todas las comprobaciones obligatorias pasaron
+
+
+  AUDITORIA DE NAVEGACION Y DIBUJADO (centro de juego)
+
+    [OK]    existe UNA sola funcion buildHomeCards()
+    [OK]    el dibujado y el dispatch llaman a buildHomeCards()
+    [OK]    el dispatch de la X no usa selection==N
+    [OK]    el dispatch hace switch(cards[index].action)
+    [OK]    kHomeCardCount esta definido
+    [OK]    la tabla tiene tantas entradas como dice kHomeCardCount
+    [OK]    el enum HomeAction declara acciones
+    [OK]    todas las acciones tienen rama en el switch
+    [OK]    todas las acciones las usa alguna tarjeta
+    [OK]    kHomeRows esta definido
+    [OK]    la navegacion vertical usa kHomeRows
+    [OK]    no queda la rama especial de fila incompleta
+    [OK]    columnas x filas == numero de tarjetas
+    [OK]    el hit-test del raton usa kHomeRows
+    [OK]    el hit-test del raton usa kHomeCardCount
+    [OK]    el hit-test no tiene cuatro filas (rejilla vieja)
+    [OK]    existe el log MENU_FOCUS al mover la cruceta
+    [OK]    existe el log MENU_NAV al pulsar X
+    [OK]    no queda ningun homeCardCount suelto
+
+  Todas las comprobaciones de navegacion pasaron
+
+
+  PRUEBAS DE HOST
+
+  PRUEBA DE LA REJILLA DEL CENTRO DE JUEGO
+
+    [OK]    el dibujado coloca las 6 tarjetas dentro de la rejilla 2x3
+    [OK]    el dibujado no coloca dos tarjetas en la misma celda
+    [OK]    la rejilla 2x3 esta COMPLETA (6 celdas ocupadas)
+    [OK]    toda direccion devuelve un indice en [0..5]
+    [OK]    al subir/bajar se conserva la COLUMNA
+    [OK]    al ir a izquierda/derecha se conserva la FILA
+    [OK]    desde cualquier tarjeta se alcanzan las otras cinco
+    [OK]    abajo desde 'PRUEBA DE CONEXION' va a 'INICIAR SESION GFN'
+    [OK]    abajo desde 'AJ - CONFIGURACION' va a 'JUGAR DESDE GEFORCE NOW'
+    [OK]    derecha desde 'PRUEBA DE CONEXION' va a 'AJ - CONFIGURACION'
+    [OK]    el indice 5 corresponde a 'ACERCA DE'
+    [OK]    ABAJO suma exactamente +2 en todo el interior de la rejilla
+    [OK]    ARRIBA resta exactamente -2 en todo el interior de la rejilla
+    [OK]    en la ultima fila, ABAJO envuelve a la fila 0 conservando la columna
+    [OK]    DERECHA suma +1 desde columna par (y vuelve desde la impar)
+    [OK]    IZQUIERDA resta -1 desde columna impar (y vuelve desde la par)
+    [OK]    la COLUMNA (i % 2) no cambia NUNCA al subir o bajar
+    [OK]    la FILA (i / 2) no cambia NUNCA al ir a izquierda o derecha
+
+  Todas las comprobaciones de la rejilla pasaron
+
+    [OK]    Rejilla y navegacion del centro de juego
+
+  VERIFICACION DEL CONVERSOR DE COLOR DE LA RUTA DE VIDEO
+
+    [OK]    YUV420P y NV12 dan el MISMO resultado para el mismo color
+    [OK]    Y=0 (rango completo) da NEGRO
+    [OK]    Y=255 (rango completo) da BLANCO
+    [OK]    U=V=128 da GRIS NEUTRO (R=G=B), sin tinte
+    [OK]    Y=126 en rango limitado da un gris MEDIO
+    [OK]    el canal alfa queda a 255 (opaco)
+    [OK]    U alta / V baja da AZUL (B > R)
+    [OK]    U baja / V alta da ROJO (R > B)
+
+    Todas las comprobaciones del conversor de color pasaron
+
+    [OK]    Conversor de color de la ruta de video (NV12/YUV420P -> BGRA)
+
+  BLIT DEL VIDEO: 1:1 con la textura, escalado en la conversion
+
+  1. El blit es 1:1 (textura y destino coinciden) con cualquier resolucion
+    [OK]    con 1080p el blit es 1:1 (SDL copia directo)
+    [OK]    con 720p el blit es 1:1 (SDL copia directo)
+    [OK]    con 540p (la que se vio en consola) el blit es 1:1 (SDL copia directo)
+    [OK]    con 480p el blit es 1:1 (SDL copia directo)
+    [OK]    con 360p el blit es 1:1 (SDL copia directo)
+
+  2. El video ocupa el LIENZO completo (pantalla completa)
+    [OK]    con 1080p el destino es el lienzo entero
+    [OK]    con 720p el destino es el lienzo entero
+    [OK]    con 540p (la que se vio en consola) el destino es el lienzo entero
+    [OK]    con 480p el destino es el lienzo entero
+    [OK]    con 360p el destino es el lienzo entero
+
+  3. La textura mide el LIENZO, no el frame (es lo que permite el 1:1)
+    [OK]    con 540p la textura se crea a 1920x1080, no a 960x540
+
+  4. Las dos versiones que fallaron NO cumplen la regla
+    [OK]    destino = lienzo con textura de frame: ESCALA en 4 de las 5 resoluciones
+    [OK]    destino = frame: es 1:1 pero deja el video en la esquina en 4 de las 5
+    [OK]    y con 1080p si llenaba la pantalla (por eso hay que probar con 720p o 540p)
+    [OK]    el blit escalado recorria 4x mas pixeles que el origen que ahora se escala
+
+  5. Respaldo si la consulta del lienzo falla
+    [OK]    con lienzo invalido se usa 1920x1080 y el blit sigue siendo 1:1
+
+  ---------------------------------------------
+  16 comprobaciones, 0 fallos
+
+    [OK]    Blit del video: 1:1 con escalado en la conversion
+
+  BLIT DEL MENU EN PARTIDA: sin escrituras fuera del framebuffer
+
+  1. Geometria real (overlay 820x300 en framebuffer 1280x720)
+    [OK]    no toca ningun canario (no escribe fuera)
+    [OK]    copia el overlay
+    [OK]    en el caso normal NO se recorta nada (clip_w == box_w)
+
+  2. Overlay mas ancho que el framebuffer: la version corregida se mantiene dentro
+    [OK]    overlay 820 sobre framebuffer 640: NO toca ningun canario
+    [OK]    el recorte limita el ancho al del framebuffer
+    [OK]    el recorte desplaza el origen para no leer columnas recortadas
+
+  3. Barrido de geometrias con recorte: ninguna toca un canario
+    [OK]    ninguna de las geometrias del barrido escribe fuera
+
+  ---------------------------------------------
+  7 comprobaciones, 0 fallos
+
+    [OK]    Blit del menu en partida: sin escrituras fuera del framebuffer
+
+  ROTACION R<->B DE LA COPIA POR FILAS (SSE2 vs referencia)
+
+    [OK]    un pixel BGRA pasa a RGBA
+    [OK]    el canal alfa se conserva en los 4 pixeles
+    [OK]    el canal verde se conserva
+    [OK]    SSE2 == referencia en una fila de 1920 px
+    [OK]    cola exacta para cualquier ancho (1..9 px)
+    [OK]    aplicarla dos veces devuelve el original
+
+    Todas las comprobaciones de la rotacion R<->B pasaron
+
+    [OK]    Copia por filas: rotacion R<->B exacta (SSE2 vs referencia)
+
+  Todas las pruebas de host pasaron
+**********************
+Fin de transcripción de PowerShell
+Hora de finalización: 20261123194843
+**********************

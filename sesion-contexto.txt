@@ -1,0 +1,107 @@
+﻿
+  src\opennow\gfn\cloud_session.cpp:138:        session = ForceRefreshSavedSession(session);
+  src\opennow\gfn\cloud_session.cpp:139:        jwt_token = ResolveSessionJwt(session);
+  src\opennow\gfn\cloud_session.cpp:140:        headers[0] = "Authorization: GFNJWT " + jwt_token;
+  src\opennow\gfn\cloud_session.cpp:141:        AppendSessionTraceLog("START authorization rejected; refreshed token 
+and retrying once");
+  src\opennow\gfn\cloud_session.cpp:142:        response = http_client_.Post(url, kUserAgent, headers, body, 
+proxy_url);
+  src\opennow\gfn\cloud_session.cpp:143:    }
+> src\opennow\gfn\cloud_session.cpp:144:    AppendSessionTraceLog("START response HTTP " + 
+std::to_string(response.status_code));
+> src\opennow\gfn\cloud_session.cpp:145:    AppendSessionTraceLog("START response body:\n" + 
+JsonForTrace(response.body));
+  src\opennow\gfn\cloud_session.cpp:146:
+  src\opennow\gfn\cloud_session.cpp:147:    JsonPtr root(nullptr, &json_decref);
+  src\opennow\gfn\cloud_session.cpp:148:    try {
+  src\opennow\gfn\cloud_session.cpp:149:        root = LoadJson(response.body);
+  src\opennow\gfn\cloud_session.cpp:150:    } catch (const std::exception& e) {
+  src\opennow\gfn\cloud_session.cpp:151:        AppendSessionTraceLog(std::string("START JSON parse error: ") + 
+e.what());
+  src\opennow\gfn\cloud_session.cpp:152:    }
+  src\opennow\gfn\cloud_session.cpp:153:
+  src\opennow\gfn\cloud_session.cpp:154:    const bool app_patching = root && IsAppPatchingResponse(root.get());
+  src\opennow\gfn\cloud_session.cpp:155:    if (root)
+  src\opennow\gfn\cloud_session.cpp:156:    {
+  src\opennow\gfn\cloud_session.cpp:157:        json_t* req_status = json_object_get(root.get(), "requestStatus");
+  src\opennow\gfn\cloud_session.cpp:158:        if (req_status && GetInteger(req_status, "statusCode") != 1 && 
+!app_patching)
+  src\opennow\gfn\cloud_session.cpp:159:        {
+  src\opennow\gfn\cloud_session.cpp:160:            const std::string error = 
+BuildCloudMatchErrorMessage("StartSession", response.status_code, root.get());
+  src\opennow\gfn\cloud_session.cpp:161:            AppendSessionTraceLog("START api error: " + error);
+  src\opennow\gfn\cloud_session.cpp:162:            throw std::runtime_error(error);
+  src\opennow\gfn\cloud_session.cpp:163:        }
+  src\opennow\gfn\cloud_session.cpp:164:    }
+  src\opennow\gfn\cloud_session.cpp:165:
+  src\opennow\stream_startup_diagnostics.cpp:220:           name == "CLOUD_SESSION_WAIT_BEGIN" || name == 
+"CLOUD_SESSION_WAIT_COMPLETE" ||
+  src\opennow\stream_startup_diagnostics.cpp:221:           name == "CLOUD_SESSION_STATE_PUBLISHED" ||
+  src\opennow\stream_startup_diagnostics.cpp:222:           name == "UI_HEARTBEAT" || name == "UI_LAUNCH_LOOP_ENTERED" 
+||
+  src\opennow\stream_startup_diagnostics.cpp:223:           name == "UI_LAUNCH_PAD_POLL_BEGIN" || name == 
+"UI_LAUNCH_PAD_POLL_COMPLETE" ||
+  src\opennow\stream_startup_diagnostics.cpp:224:           name == "UI_LAUNCH_DRAW_BEGIN" || name == 
+"UI_LAUNCH_DRAW_COMPLETE" ||
+  src\opennow\stream_startup_diagnostics.cpp:225:           name == "UI_LAUNCH_DRAW_STAGE" ||
+> src\opennow\stream_startup_diagnostics.cpp:226:           name == "CLOUD_SESSION_READY" || name == 
+"STREAM_CONNECT_PRESSED" ||
+  src\opennow\stream_startup_diagnostics.cpp:227:           name == "STREAM_WORKER_START" || name == 
+"STREAM_UI_FIRST_DRAW_BEGIN" ||
+  src\opennow\stream_startup_diagnostics.cpp:228:           name == "STREAM_UI_FIRST_DRAW_COMPLETE" ||
+  src\opennow\stream_startup_diagnostics.cpp:229:           name == "STREAM_VIDEO_FIRST_FRAME_DECODED" ||
+  src\opennow\stream_startup_diagnostics.cpp:230:           name == "CATALOG_START" || name == "CATALOG_STAGE" ||
+  src\opennow\stream_startup_diagnostics.cpp:231:           name.find("_FAILED") != std::string::npos ||
+  src\opennow\stream_startup_diagnostics.cpp:232:           name.find("_ERROR") != std::string::npos ||
+  src\opennow\stream_startup_diagnostics.cpp:233:           name.find("_CRASH") != std::string::npos;
+  src\opennow\stream_startup_diagnostics.cpp:234:}
+  src\opennow\stream_startup_diagnostics.cpp:235:}
+  src\opennow\stream_startup_diagnostics.cpp:236:#endif
+  src\opennow\stream_startup_diagnostics.cpp:237:
+  src\opennow\stream_startup_diagnostics.cpp:238:void BeginAppLifecycleLog()
+  src\opennow\stream_startup_diagnostics.cpp:239:{
+  src\opennow\stream_startup_diagnostics.cpp:240:#ifdef __ORBIS__
+  src\opennow\stream_startup_diagnostics.cpp:241:    {
+  src\opennow\stream_startup_diagnostics.cpp:242:        std::lock_guard<std::mutex> lock(actionTraceMutex);
+  src\opennow\stream_startup_diagnostics.cpp:243:        actionTraceRead = actionTraceCount = 0;
+  src\opennow\stream_startup_diagnostics.cpp:244:        actionTraceDropped = 0;
+  src\opennow\stream_startup_diagnostics.cpp:245:        actionTraceStarted = std::chrono::steady_clock::now();
+  src\opennow\stream_startup_diagnostics.cpp:246:    }
+  src\ps4\main.cpp:4129:        // If allocation fails, the catch path must not recursively wait on a
+  src\ps4\main.cpp:4130:        // mutex left locked by an exception during string/vector assignment.
+  src\ps4\main.cpp:4131:        opennow::SessionInfo readyInfo=info;
+  src\ps4\main.cpp:4132:        SDL_LockMutex(launchMutex); pendingGameSession=std::move(readyInfo); 
+launchError[0]='\0'; SDL_UnlockMutex(launchMutex);
+  src\ps4\main.cpp:4133:        launchState.store(2);
+  src\ps4\main.cpp:4134:        launchReadyAt=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+> src\ps4\main.cpp:4135:        opennow::LogAppLifecycleEvent("CLOUD_SESSION_READY");
+  src\ps4\main.cpp:4136:    } catch(const std::exception& ex) {
+  src\ps4\main.cpp:4137:        if(client && !createdSessionId.empty()) { try { 
+client->StopSession(session,createdSessionId); } catch(...) {} }
+  src\ps4\main.cpp:4138:        SDL_LockMutex(launchMutex); 
+snprintf(launchError,sizeof(launchError),"%.500s",ex.what()); SDL_UnlockMutex(launchMutex);
+  src\ps4\main.cpp:4139:        launchState.store(3);
+  src\ps4\main.cpp:4140:        
+opennow::LogAppLifecycleEvent(launchCancelled.load()?"CLOUD_SESSION_CANCELLED":"CLOUD_SESSION_FAILED",ex.what());
+  src\ps4\main.cpp:4141:    } catch(...) {
+  src\ps4\main.cpp:4142:        if(client && !createdSessionId.empty()) { try { 
+client->StopSession(session,createdSessionId); } catch(...) {} }
+  src\ps4\main.cpp:4143:        SDL_LockMutex(launchMutex); snprintf(launchError,sizeof(launchError),"Error inesperado 
+al iniciar la sesion de juego."); SDL_UnlockMutex(launchMutex);
+  src\ps4\main.cpp:4144:        launchState.store(3);
+  src\ps4\main.cpp:4145:        opennow::LogAppLifecycleEvent("CLOUD_SESSION_FAILED","exception=unknown");
+  src\ps4\main.cpp:4146:    }
+  src\ps4\main.cpp:4147:    return 0;
+  src\ps4\main.cpp:4148:}
+  src\ps4\main.cpp:4149:static void startSelectedGame() {
+  src\ps4\main.cpp:4150:    if(authState.load()!=3 || catalogSelection<0 || catalogSelection>=catalogVisibleCount) 
+return;
+  src\ps4\main.cpp:4151:    const int selectedIndex=catalogVisible[catalogSelection];
+  src\ps4\main.cpp:4152:    if(selectedIndex<0 || selectedIndex>=catalogCount.load() || 
+!catalogGames[selectedIndex].launchAppId[0]) return;
+  src\ps4\main.cpp:4153:    if(launchThread && launchState.load()!=1) { SDL_WaitThread(launchThread,NULL); 
+launchThread=NULL; }
+  src\ps4\main.cpp:4154:    if(launchThread) return;
+  src\ps4\main.cpp:4155:    launchAppId=catalogGames[selectedIndex].launchAppId;
+
+

@@ -1,0 +1,101 @@
+                  stream.image_quality_mode.c_str(), stream.audio_buffer_ms,
+                  stream.game_language.c_str());
+    opennow::LogAppLifecycleEvent("STREAM_QUALITY_APPLIED",qualityDetail);
+    stream.region=streamRegion;
+    stream.preset_id="custom"; stream.label="AJ Personalizado";
+    if(!opennow::SaveStreamSettings(stream)) { saveResult=-1; return false; }
+    mkdir("/data/p4ncloud",0777);
+    FILE* file=fopen("/data/p4ncloud/settings.tmp","w");
+    if(!file) { saveResult=-1; return false; }
+    int ok=fprintf(file,"%d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",resolution,bitrate,fps,language,rememberLogin?1:0,inputDevice,networkMode,betaDisclaimerDontShowAgain?1:0,imageQualityMode,audioBufferMs,gameLanguage,sharpnessLevel,decoderMode,scaleMode)>0;
+    if(fflush(file)!=0) ok=0;
+    if(fclose(file)!=0) ok=0;
+    if(!ok || rename("/data/p4ncloud/settings.tmp","/data/p4ncloud/settings.cfg")!=0) { saveResult=-1; return false; }
+    savedResolution=resolution; savedBitrate=bitrate; savedFps=fps; savedSharpnessLevel=sharpnessLevel; savedDecoderMode=decoderMode; savedScaleMode=scaleMode;
+    savedLanguage=language;
+    savedRememberLogin=rememberLogin;
+    savedInputDevice=inputDevice;
+    savedNetworkMode=networkMode;
+    savedBetaDisclaimerDontShowAgain=betaDisclaimerDontShowAgain;
+    savedStreamRegion=streamRegion;
+    saveResult=1;
+    opennow::LogAppLifecycleEvent("STREAM_SETTINGS_SAVED",
+        ("resolution=" + std::string(resolution==0?"auto":(resolution==1?"720p":"1080p")) +
+         " width_height=" + std::to_string(stream.width) + "x" + std::to_string(stream.height) +
+         " fps=" + std::to_string(stream.fps) + " bitrate_kbps=auto network_mode=clarity").c_str());
+    return true;
+}
+static void discardSettings() {
+    resolution=savedResolution; bitrate=savedBitrate; fps=savedFps; networkMode=savedNetworkMode; language=savedLanguage; rememberLogin=savedRememberLogin; inputDevice=savedInputDevice; streamRegion=savedStreamRegion;
+}
+static int launchSelectedGame(void*) {
+    opennow::AuthSession session;
+    std::string createdSessionId;
+    std::unique_ptr<opennow::GfnClient> client;
+    try {
+        client.reset(new opennow::GfnClient());
+        SDL_LockMutex(authMutex); session=authSession; SDL_UnlockMutex(authMutex);
+        if(!hasPublishedStream()) {
+            opennow::LogAppLifecycleEvent("STALE_SESSION_CLEANUP_BEGIN");
+            client->CleanupStaleCloudSession(session);
+            SDL_LockMutex(authMutex); authSession=session; SDL_UnlockMutex(authMutex);
+            opennow::LogAppLifecycleEvent("STALE_SESSION_CLEANUP_COMPLETE");
+        }
+        launchPollCount=0; launchCloudStatus=0; launchQueuePosition=0; launchSeatEtaMs=0;
+        opennow::SessionInfo info=client->StartSession(session,launchAppId,launchStore,launchTitle);
+        createdSessionId=info.session_id;
+        opennow::LogAppLifecycleEvent("CLOUD_SESSION_CREATED",("status="+std::to_string(info.status)).c_str());
+        launchCloudStatus=info.status; launchQueuePosition=info.queue_position; launchSeatEtaMs=info.seat_setup_eta_ms;
+        opennow::LogAppLifecycleEvent("CLOUD_SESSION_STATE_PUBLISHED",("status="+std::to_string(info.status)+
+            " queue="+std::to_string(info.queue_position)).c_str());
+        opennow::LogAppLifecycleEvent("CLOUD_SESSION_WAIT_BEGIN","target_ms=2500 method=sceKernelUsleep");
+        while(!launchCancelled.load() && std::chrono::steady_clock::now() - launchStartedAt < std::chrono::seconds(150)) {
+            if(info.status>=2 && !info.signaling_url.empty() && !info.session_id.empty() &&
+               !info.media_ip.empty() && info.media_port>0) break;
+            const auto pollWaitStarted=std::chrono::steady_clock::now();
+            while(!launchCancelled.load() &&
+                  std::chrono::steady_clock::now() - pollWaitStarted < std::chrono::milliseconds(2500))
+                sceKernelUsleep(50*1000);
+            if(launchCancelled.load()) break;
+            const auto waitMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now()-pollWaitStarted).count();
+            if(launchPollCount.load()==0)
+                opennow::LogAppLifecycleEvent("CLOUD_SESSION_WAIT_COMPLETE",("wait_ms="+std::to_string(waitMs)).c_str());
+            const int priorStatus=launchCloudStatus.load();
+            info=client->PollSession(session,info.session_id);
+            ++launchPollCount;
+            launchCloudStatus=info.status; launchQueuePosition=info.queue_position; launchSeatEtaMs=info.seat_setup_eta_ms;
+            const int pollNumber=launchPollCount.load();
+            if(pollNumber==1 || pollNumber%10==0 || info.status!=priorStatus) {
+                const std::string pollDetail="status="+std::to_string(info.status)+" poll="+std::to_string(pollNumber)+
+                    " queue="+std::to_string(info.queue_position)+" wait_ms="+std::to_string(waitMs);
+                opennow::LogAppLifecycleEvent("CLOUD_SESSION_POLL",pollDetail.c_str());
+            }
+            if(info.status==4) throw std::runtime_error("NVIDIA cerro la sesion antes de iniciar el stream.");
+        }
+        if(launchCancelled.load()) throw std::runtime_error("Inicio de juego cancelado.");
+        if(info.status<2) {
+            throw std::runtime_error("NVIDIA todavia no asigna el equipo (estado "+std::to_string(info.status)+
+                ", cola "+std::to_string(info.queue_position)+"). Cancela o espera y vuelve a intentar.");
+        }
+        if(info.signaling_url.empty() || info.session_id.empty() || info.media_ip.empty() || info.media_port<=0) {
+            if(std::chrono::steady_clock::now()-launchStartedAt>=std::chrono::seconds(150)) {
+                throw std::runtime_error("NVIDIA no asigno equipo tras 150 s. Estado " + std::to_string(info.status) +
+                    ", cola " + std::to_string(info.queue_position) + ". Cancela y prueba mas tarde.");
+            }
+            throw std::runtime_error("NVIDIA no devolvio los datos de streaming. Revisa la conexion y disponibilidad del juego.");
+        }
+        SDL_LockMutex(authMutex); authSession=session; SDL_UnlockMutex(authMutex);
+        // Build the potentially allocating copy before taking the UI mutex.
+        // If allocation fails, the catch path must not recursively wait on a
+        // mutex left locked by an exception during string/vector assignment.
+        opennow::SessionInfo readyInfo=info;
+        SDL_LockMutex(launchMutex); pendingGameSession=std::move(readyInfo); launchError[0]='\0'; SDL_UnlockMutex(launchMutex);
+        launchState.store(2);
+        launchReadyAt=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        opennow::LogAppLifecycleEvent("CLOUD_SESSION_READY");
+    } catch(const std::exception& ex) {
+        if(client && !createdSessionId.empty()) { try { client->StopSession(session,createdSessionId); } catch(...) {} }
+        SDL_LockMutex(launchMutex); snprintf(launchError,sizeof(launchError),"%.500s",ex.what()); SDL_UnlockMutex(launchMutex);
+        launchState.store(3);
+        opennow::LogAppLifecycleEvent(launchCancelled.load()?"CLOUD_SESSION_CANCELLED":"CLOUD_SESSION_FAILED",ex.what());

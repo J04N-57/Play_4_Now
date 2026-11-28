@@ -1,0 +1,14 @@
+prefix=C:DevPLAY_4~1/build/libpeer-ps4/dist
+exec_prefix=${prefix}
+libdir=C:DevPLAY_4~1/build/libpeer-ps4/dist/lib
+includedir=C:DevPLAY_4~1/build/libpeer-ps4/dist/include
+
+Name: libavcodec
+Description: FFmpeg codec library
+Version: 63.1.102
+Requires: libavutil >= 61.1.102
+Requires.private: 
+Conflicts:
+Libs: -L${libdir}  -lavcodec -pthread -lm
+Libs.private: 
+Cflags: -I${includedir}
