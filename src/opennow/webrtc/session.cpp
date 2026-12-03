@@ -8,6 +8,8 @@
 #ifdef __ORBIS__
 #include "../stream/PS4PigletVideoRenderer.hpp"
 #include "../ps4_logger.hpp"
+extern "C" int scePthreadSetprio(pthread_t thread, int prio);
+extern "C" pthread_t scePthreadSelf(void);
 #else
 #include "borealis/core/logger.hpp"
 #endif
@@ -36,21 +38,25 @@ namespace
 constexpr const char* kNvdecActiveMarker =
     "sdmc:/switch/SwitchNOW/nvdec_active.marker";
 
-static int s_remb_fail_count = 0;
-static int s_remb_ok_count = 0;
-
 bool ConsumeNvdecCrashMarker()
 {
+#ifdef __ORBIS__
+    return false;
+#else
     std::ifstream marker(kNvdecActiveMarker, std::ios::binary);
     const bool exists = marker.good();
     marker.close();
     if (exists)
         std::remove(kNvdecActiveMarker);
     return exists;
+#endif
 }
 
 bool CreateNvdecCrashMarker()
 {
+#ifdef __ORBIS__
+    return false;
+#else
 #ifdef __SWITCH__
     mkdir("sdmc:/switch", 0777);
     mkdir("sdmc:/switch/SwitchNOW", 0777);
@@ -61,6 +67,7 @@ bool CreateNvdecCrashMarker()
     marker << "NVDEC stream active; remove after clean shutdown\n";
     marker.flush();
     return marker.good();
+#endif
 }
 
 opennow::StreamSettings LoadSessionSettings()
@@ -143,6 +150,7 @@ WebRtcSession::WebRtcSession(
     opennow::WriteStreamStartupStage("audio_pipeline_initializing");
     audio_ = std::make_unique<AudioPipeline>();
     audio_->configure(settings_.audio_volume, settings_.audio_buffer_ms);
+    mic_ = std::make_unique<AudioInputPipeline>();
     opennow::WriteStreamStartupStage("audio_pipeline_ready");
 
     const bool previous_nvdec_crash = settings_.video_backend == "Auto" &&
@@ -168,7 +176,11 @@ WebRtcSession::WebRtcSession(
     }
 
     if (decoder_setup_result_ == 0 && decoder_->uses_hardware_frames())
+#ifdef __ORBIS__
+        video_backend_name_ = "PS4-Videodec2-HW/NV12";
+#else
         video_backend_name_ = "NVDEC-NVTEGRA/Deko3D-zero-copy";
+#endif
     else if (decoder_setup_result_ == 0)
 #ifdef __ORBIS__
         video_backend_name_ = "FFmpeg-SW/SDL-PS4";
@@ -255,8 +267,13 @@ void WebRtcSession::start() {
                     " crashSafeMode=" + std::to_string(auto_safe_mode_used_ ? 1 : 0) +
                     " decoderSetup=" + std::to_string(decoder_setup_result_) +
                     " expectedFormat=" +
+#ifdef __ORBIS__
+                    std::string(decoder_ && decoder_->uses_hardware_frames()
+                        ? "NV12(Videodec2-HW)" : "YUV420P/NV12"));
+#else
                     std::string(decoder_ && decoder_->uses_hardware_frames()
                         ? "NVTEGRA" : "YUV420P/NV12"));
+#endif
     const bool input_codec_ok = InputEncodingSelfTest();
     AppendStreamLog("INPUT codec_selftest ok=" + std::to_string(input_codec_ok ? 1 : 0));
     AppendInputLog("SESSION start codecSelfTest=" + std::to_string(input_codec_ok ? 1 : 0) +
@@ -286,6 +303,7 @@ void WebRtcSession::start() {
     }
 
     const std::string sign_in_url = BuildSignInUrl(signaling_url_, peer_name_, session_id_);
+    opennow::LogAppLifecycleEvent("SIGNAL_URL", sign_in_url.c_str());
     signaling_client_ = std::make_unique<SignalingClient>(sign_in_url);
     signaling_client_->set_on_message([this](const std::string& msg) {
         const std::string summary = opennow::webrtc::CompactSignalingMessage(msg);
@@ -326,21 +344,65 @@ void WebRtcSession::start() {
         AppendStreamLog(std::string("AUDIO pipeline_start=") +
                         (audio_started ? "ok" : "failed") + " " + audio_->debug_info());
     }
+    if (mic_) {
+        const bool mic_started = mic_->start(
+            [this](const uint8_t* data, size_t size) { send_microphone_opus(data, size); },
+            mic_enabled_.load(std::memory_order_acquire));
+        AppendStreamLog(std::string("MIC pipeline_start=") +
+                        (mic_started ? "ok" : "failed") + " " + mic_->debug_info());
+    }
     start_decoder_worker();
     start_network_worker();
 }
 
 
+#ifdef __ORBIS__
+void* WebRtcSession::network_thread_entry(void* arg) {
+    auto* self = static_cast<WebRtcSession*>(arg);
+    if (self) self->network_loop();
+    return nullptr;
+}
+#endif
+
 void WebRtcSession::start_network_worker() {
     if (network_running_.exchange(true))
         return;
 
+#ifdef __ORBIS__
+    constexpr size_t kNetworkStackBytes = 2u * 1024u * 1024u; // 2 MiB para DTLS/SCTP/SRTP en PS4
+    pthread_attr_t attr;
+    int rc = -1;
+    if (pthread_attr_init(&attr) == 0) {
+        (void)pthread_attr_setstacksize(&attr, kNetworkStackBytes);
+        rc = pthread_create(&network_pthread_, &attr, &WebRtcSession::network_thread_entry, this);
+        pthread_attr_destroy(&attr);
+    }
+    if (rc != 0) {
+        rc = pthread_create(&network_pthread_, nullptr, &WebRtcSession::network_thread_entry, this);
+    }
+    if (rc == 0) {
+        network_pthread_active_ = true;
+        AppendStreamLog("TRANSPORT worker_started stack=2MiB");
+    } else {
+        network_running_.store(false, std::memory_order_release);
+        AppendStreamLog("TRANSPORT worker_start_failed rc=" + std::to_string(rc));
+    }
+#else
     network_thread_ = std::thread(&WebRtcSession::network_loop, this);
     AppendStreamLog("TRANSPORT worker_started");
+#endif
 }
 
 void WebRtcSession::network_loop() {
     try {
+#ifdef __ORBIS__
+    // v1.16 (estilo XCloud4 stream_cpu.c): prioridad 500 para el hilo de red/RTP
+    // (por encima del bucle UI de 700, sin interferir con Videodec2).
+    {
+        const int prio_rc = scePthreadSetprio(scePthreadSelf(), 500);
+        AppendStreamLog("TRANSPORT worker_prio=500 rc=" + std::to_string(prio_rc));
+    }
+#endif
     auto next_session_poll = std::chrono::steady_clock::now();
     while (network_running_.load(std::memory_order_acquire)) {
         const auto loop_started_at = std::chrono::steady_clock::now();
@@ -352,41 +414,77 @@ void WebRtcSession::network_loop() {
             poll();
             next_session_poll = loop_started_at + std::chrono::milliseconds(16);
 
-            // ENVIO PERIODICO DE REMB (Receiver Estimated Maximum Bitrate).
-            //
-            // POR QUE: el cliente nunca le decia al servidor cuanto ancho de banda podia recibir.
-            // Sin esa estimacion, el codificador de NVIDIA adopta un valor conservador y baja la
-            // resolucion a 960x540 aunque la red este limpia (rtp gaps=0, reordered=0). REMB es la
-            // forma estandar (RFC 4585) de decir "puedo recibir X kbps".
-            //
-            // Se envia cada 1 s con el bitrate configurado por el usuario, que es una declaracion
-            // honesta de capacidad (la PS4 esta por cable y mide 91,8 Mbps de bajada).
+            // v1.16: Estimador REMB estilo XCloud4 (remb_estimator.h).
+            // Arranca al techo configurado y SOLO reduce (85%) cuando la perdida real en la
+            // ventana de 1 s supera el 2% (loss_ppm > 20000) o caen >=4 AUs. Con perdida
+            // <=2% mantiene el techo y tras 3 s estables sube +8%/s hasta max_kbps.
             {
-                static auto s_next_remb = std::chrono::steady_clock::now();
-                if (loop_started_at >= s_next_remb) {
-                    s_next_remb = loop_started_at + std::chrono::milliseconds(1000);
+                if (next_remb_at_.time_since_epoch().count() == 0 || loop_started_at >= next_remb_at_) {
+                    next_remb_at_ = loop_started_at + std::chrono::milliseconds(1000);
                     std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
                     if (pc_ && signaling_ready_ && remote_description_set_) {
                         const uint32_t remote_ssrc = peer_connection_remote_video_ssrc(pc_);
                         if (remote_ssrc != 0) {
-                            const uint32_t target_kbps =
-                                static_cast<uint32_t>(settings_.bitrate_kbps > 0
-                                                          ? settings_.bitrate_kbps
-                                                          : 25000);
+                            const uint32_t max_kbps = static_cast<uint32_t>(
+                                settings_.bitrate_kbps > 0 ? settings_.bitrate_kbps : 25000);
+                            // v1.26.0: permitir que REMB descienda hasta 3000 kbps bajo perdida UDP
+                            // severa para que los keyframes entren completos, subiendo +8%/s al limpiar.
+                            const uint32_t min_kbps = std::min<uint32_t>(max_kbps, 3000u);
+                            if (remb_current_kbps_ == 0 || remb_current_kbps_ > max_kbps) {
+                                remb_current_kbps_ = max_kbps;
+                            }
+                            PeerVideoRtpStats rtp_stats {};
+                            bool adjusted = false;
+                            uint32_t loss_ppm = 0;
+                            if (peer_connection_get_video_rtp_stats(pc_, &rtp_stats) == 0) {
+                                const uint32_t d_pkts = rtp_stats.packets_received >= remb_last_rtp_packets_
+                                    ? (rtp_stats.packets_received - remb_last_rtp_packets_) : 0u;
+                                const uint32_t d_gaps = rtp_stats.sequence_gaps >= remb_last_gaps_
+                                    ? (rtp_stats.sequence_gaps - remb_last_gaps_) : 0u;
+                                const uint32_t d_drop = rtp_stats.access_units_dropped >= remb_last_au_dropped_
+                                    ? (rtp_stats.access_units_dropped - remb_last_au_dropped_) : 0u;
+                                remb_last_rtp_packets_ = rtp_stats.packets_received;
+                                remb_last_gaps_ = rtp_stats.sequence_gaps;
+                                remb_last_au_dropped_ = rtp_stats.access_units_dropped;
+                                const uint64_t denom = static_cast<uint64_t>(d_pkts) + static_cast<uint64_t>(d_gaps);
+                                if (denom > 0) {
+                                    loss_ppm = static_cast<uint32_t>((static_cast<uint64_t>(d_gaps) * 1000000ull) / denom);
+                                }
+                                if (loss_ppm > 20000u || d_drop >= 4u) {
+                                    const uint32_t next_kbps = std::max<uint32_t>(
+                                        min_kbps, (remb_current_kbps_ * 85u) / 100u);
+                                    if (next_kbps != remb_current_kbps_) {
+                                        remb_current_kbps_ = next_kbps;
+                                        adjusted = true;
+                                    }
+                                    remb_clean_ticks_ = 0;
+                                } else if (d_pkts == 0u) {
+                                    remb_clean_ticks_ = 0;
+                                } else {
+                                    if (remb_clean_ticks_ < 3)
+                                        ++remb_clean_ticks_;
+                                    if (remb_clean_ticks_ >= 3 && remb_current_kbps_ < max_kbps) {
+                                        const uint32_t raised = std::max<uint32_t>(
+                                            remb_current_kbps_ + 1500u,
+                                            (remb_current_kbps_ * 108u) / 100u);
+                                        remb_current_kbps_ = std::min<uint32_t>(max_kbps, raised);
+                                        adjusted = true;
+                                    }
+                                }
+                            }
                             const int rc = peer_connection_send_remb(pc_, remote_ssrc,
-                                                                    target_kbps * 1000);
+                                                                    remb_current_kbps_ * 1000u);
                             if (rc >= 0) {
-                                // Log de exito: el primero y luego uno de cada 120 (2 min).
-                                // En la 3.08 no habia rastro de REMB (ni exito ni fallo), asi
-                                // que no se podia saber si el envio ocurria o no.
-                                ++s_remb_ok_count;
-                                if (s_remb_ok_count == 1 || (s_remb_ok_count % 120) == 0) {
+                                ++remb_ok_count_;
+                                if (remb_ok_count_ == 1 || adjusted || (remb_ok_count_ % 60) == 0) {
                                     AppendStreamLog(std::string("REMB sent ok=") +
-                                                    std::to_string(s_remb_ok_count) +
-                                                    " kbps=" + std::to_string(target_kbps) +
+                                                    std::to_string(remb_ok_count_) +
+                                                    " kbps=" + std::to_string(remb_current_kbps_) +
+                                                    "/" + std::to_string(max_kbps) +
+                                                    " lossPpm=" + std::to_string(loss_ppm) +
                                                     " ssrc=" + std::to_string(remote_ssrc));
                                 }
-                            } else if ((++s_remb_fail_count % 60) == 1) {
+                            } else if ((++remb_fail_count_ % 60) == 1) {
                                 AppendStreamLog(std::string("REMB send_failed rc=") +
                                                 std::to_string(rc));
                             }
@@ -409,14 +507,14 @@ void WebRtcSession::network_loop() {
                 // Motion-heavy frames arrive as short UDP bursts. Drain a
                 // bounded batch while the peer lock is already held instead
                 // of paying one mutex hand-off and scheduler yield per packet.
-                constexpr int kMaximumDatagramsPerBatch = 24;
-                constexpr auto kMaximumBatchTime = std::chrono::microseconds(1000);
+                constexpr int kMaximumDatagramsPerBatch = 128;
+                constexpr auto kMaximumBatchTime = std::chrono::microseconds(4000);
                 const auto batch_started_at = std::chrono::steady_clock::now();
                 for (int packet = 0; packet < kMaximumDatagramsPerBatch; ++packet) {
                     if (peer_connection_loop(pc_) == 0)
                         break;
                     batch_size++;
-                    if (batch_size >= 8 &&
+                    if (batch_size >= 32 &&
                         std::chrono::steady_clock::now() - batch_started_at >=
                             kMaximumBatchTime) {
                         break;
@@ -506,7 +604,7 @@ void WebRtcSession::poll() {
         return;
     }
 
-    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    std::unique_lock<std::recursive_mutex> lock(peer_mutex_);
 
     if (signaling_client_) {
         signaling_client_->poll();
@@ -516,6 +614,48 @@ void WebRtcSession::poll() {
 
     if (pc_ && signaling_ready_) {
         if (!remote_description_set_) {
+            const auto wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - session_started_at_).count();
+            const bool need_reconnect = !offer_received_ && !signaling_reconnect_attempted_ &&
+                ((signaling_rx_count_ == 0 && wait_ms >= 7000) || wait_ms >= 13000);
+            if (need_reconnect) {
+                signaling_reconnect_attempted_ = true;
+                const std::string next_peer = MakePeerName();
+                const std::string retry_url = BuildSignInUrl(signaling_url_, next_peer, session_id_);
+                const std::string sess_id_copy = session_id_;
+                AppendStreamLog(signaling_rx_count_ == 0
+                    ? "SIGNAL reconnect reason=no_rx_after_7s"
+                    : "SIGNAL reconnect reason=no_offer_after_13s");
+                lock.unlock();
+                try {
+                    auto retry_client = std::make_unique<SignalingClient>(retry_url);
+                    retry_client->set_on_message([this](const std::string& msg) {
+                        const std::string summary = opennow::webrtc::CompactSignalingMessage(msg);
+                        if (summary != "RX hb" && summary.rfind("RX ack=", 0) != 0)
+                            opennow::LogAppLifecycleEvent("SIGNAL_RX", summary.c_str());
+                        handle_signaling_message(msg);
+                    });
+                    std::vector<std::string> headers;
+                    headers.push_back("Origin: https://play.geforcenow.com");
+                    headers.push_back("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36");
+                    if (!sess_id_copy.empty())
+                        headers.push_back("Sec-WebSocket-Protocol: x-nv-sessionid." + sess_id_copy);
+                    retry_client->set_custom_headers(headers);
+                    const bool ok = retry_client->connect();
+                    lock.lock();
+                    if (ok && !stop_requested_.load(std::memory_order_acquire) && !remote_description_set_) {
+                        peer_name_ = next_peer;
+                        signaling_client_ = std::move(retry_client);
+                        AppendStreamLog("SIGNAL reconnected peerName=" + peer_name_);
+                        send_peer_info();
+                        send_heartbeat();
+                    } else if (!ok) {
+                        AppendStreamLog("SIGNAL reconnect_failed " + retry_client->get_last_error());
+                    }
+                } catch (...) {
+                    if (!lock.owns_lock()) lock.lock();
+                }
+            }
             current_state_ = "Signaling connected, waiting for offer";
             return;
         }
@@ -528,6 +668,19 @@ void WebRtcSession::poll() {
         }
 
         const PeerConnectionState state = peer_connection_get_state(pc_);
+        if (state == PEER_CONNECTION_CHECKING && answer_sent_ && !remote_trickle_received_ &&
+            heartbeat_rx_count_ == 0 && manual_candidate_due_.time_since_epoch().count() != 0 &&
+            std::chrono::steady_clock::now() >= manual_candidate_due_ + std::chrono::milliseconds(1500)) {
+            AppendStreamLog("SIGNAL silent_after_answer reason=no_trickle_no_hb_4500ms action=fail_fast_retry");
+            current_state_ = "Signaling stalled after answer";
+            peer_terminal_kind_.store(
+                static_cast<int>(opennow::PeerTerminalKind::Failed),
+                std::memory_order_release);
+            peer_terminal_.store(true, std::memory_order_release);
+            stop_requested_.store(true, std::memory_order_release);
+            request_stop();
+            return;
+        }
         current_state_ = std::string("Peer ") + peer_connection_state_to_string(state);
         if (state == PEER_CONNECTION_COMPLETED) {
             bool keyframe_needed = false;
@@ -538,6 +691,7 @@ void WebRtcSession::poll() {
             if (keyframe_needed)
                 request_keyframe("decoder_resync");
             maybe_open_datachannel();
+            maybe_send_input_handshake_ack();
             maybe_activate_input();
             maybe_send_startup_control_messages();
             maybe_send_input_heartbeat();
@@ -568,14 +722,31 @@ void WebRtcSession::request_stop() {
 
 void WebRtcSession::stop() {
     request_stop();
+#ifdef __ORBIS__
+    if (network_pthread_active_) {
+        pthread_join(network_pthread_, nullptr);
+        network_pthread_active_ = false;
+    }
+#else
     if (network_thread_.joinable())
         network_thread_.join();
+#endif
+
+    if (mic_)
+        mic_->stop();
 
     if (audio_)
         audio_->stop();
 
+#ifdef __ORBIS__
+    if (decoder_pthread_active_) {
+        pthread_join(decoder_pthread_, nullptr);
+        decoder_pthread_active_ = false;
+    }
+#else
     if (decoder_thread_.joinable())
         decoder_thread_.join();
+#endif
 
     {
         std::lock_guard<std::mutex> queue_lock(decoder_queue_mutex_);
@@ -613,5 +784,64 @@ void WebRtcSession::stop() {
     if (nvdec_marker_owned_) {
         std::remove(kNvdecActiveMarker);
         nvdec_marker_owned_ = false;
+    }
+}
+
+void WebRtcSession::set_microphone_enabled(bool enabled) {
+    mic_enabled_.store(enabled, std::memory_order_release);
+    if (mic_) {
+        mic_->set_enabled(enabled);
+    }
+    AppendStreamLog(std::string("MIC set_enabled=") + (enabled ? "1" : "0"));
+}
+
+bool WebRtcSession::is_microphone_enabled() const {
+    return mic_enabled_.load(std::memory_order_acquire);
+}
+
+bool WebRtcSession::is_microphone_device_open() const {
+    return mic_ && mic_->is_device_open();
+}
+
+int WebRtcSession::get_microphone_level() const {
+    return mic_ ? mic_->get_input_level() : 0;
+}
+
+uint32_t WebRtcSession::get_microphone_rate() const {
+    return mic_ ? mic_->get_capture_rate() : 0;
+}
+
+void WebRtcSession::send_microphone_opus(const uint8_t* data, size_t size) {
+    if (!data || size == 0)
+        return;
+    if (stop_requested_.load(std::memory_order_acquire) ||
+        !peer_ever_completed_.load(std::memory_order_acquire) ||
+        !mic_enabled_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    if (!pc_ || peer_connection_get_state(pc_) != PEER_CONNECTION_COMPLETED)
+        return;
+    const int rc = peer_connection_send_audio(pc_, data, size);
+    if (rc > 0) {
+        const uint64_t ok = mic_srtp_ok_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (ok == 1 || ok == 100 || (ok % 1000) == 0) {
+            char mdet[128];
+            std::snprintf(mdet, sizeof(mdet), "ok=%llu fail=%llu last_bytes=%d opus_bytes=%zu",
+                          static_cast<unsigned long long>(ok),
+                          static_cast<unsigned long long>(mic_srtp_fail_.load(std::memory_order_relaxed)),
+                          rc, size);
+            opennow::LogAppLifecycleEvent("MIC_SRTP_TX", mdet);
+        }
+    } else {
+        const uint64_t fail = mic_srtp_fail_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (fail <= 5 || (fail % 200) == 0) {
+            char mdet[128];
+            std::snprintf(mdet, sizeof(mdet), "rc=%d fail=%llu ok=%llu opus_bytes=%zu",
+                          rc, static_cast<unsigned long long>(fail),
+                          static_cast<unsigned long long>(mic_srtp_ok_.load(std::memory_order_relaxed)),
+                          size);
+            opennow::LogAppLifecycleEvent("MIC_SRTP_ERR", mdet);
+        }
     }
 }

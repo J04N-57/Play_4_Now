@@ -52,13 +52,13 @@ SDLVideoRenderer::~SDLVideoRenderer(){if(texture_) SDL_DestroyTexture(texture_);
 // **COMBINACION FINAL:** conversion SSE2 a resolucion nativa + SDL estira al lienzo.
 // Coste del video: del orden de **3 ms** frente a los **18 ms** del camino de SDL.
 //
-// ESCAPE: si algo fuera mal (colores, textura), crear `/data/gfnps4/video_sdl_yuv.flag` y se vuelve a
+// ESCAPE: si algo fuera mal (colores, textura), crear `/data/p4ncloud/video_sdl_yuv.flag` y se vuelve a
 // la ruta de SDL sin recompilar. Y la ruta degrada sola ante cualquier fallo.
 static bool useOwnBgraPath() {
     static int cached = -1;
     if(cached < 0) {
         struct stat st{};
-        const bool escape = (stat("/data/gfnps4/video_sdl_yuv.flag", &st) == 0);
+        const bool escape = (stat("/data/p4ncloud/video_sdl_yuv.flag", &st) == 0);
         cached = escape ? 0 : 1;
         opennow::LogAppLifecycleEvent("STREAM_VIDEO_PATH",
             escape ? "mode=sdl_yuv_upload (escape video_sdl_yuv.flag presente)"

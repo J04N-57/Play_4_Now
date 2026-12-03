@@ -39,10 +39,10 @@ std::vector<std::string> BuildRegionHeaders(const std::string& token)
 
 int MeasureAverageLatency(const HttpClient& http_client, const std::string& url)
 {
-    // One bounded HTTPS HEAD per region is enough to rank options. Keep this
-    // aggressive on PS4: a silent/unreachable region must not hold the manual
-    // region picker (or the automatic launch preflight) for tens of seconds.
-    return http_client.MeasureConnectLatencyMs(url, 350);
+    // v1.21: 1500 ms da margen real al handshake TLS de SceHttp en PS4 sin colgar
+    // el selector de regiones (350 ms provocaba 0x80410116 / -2143223530 en todas).
+    const int rtt = http_client.MeasureConnectLatencyMs(url, 1500);
+    return (rtt > 0 && rtt <= 9999) ? rtt : -1;
 }
 
 } // namespace

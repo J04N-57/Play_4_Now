@@ -1,5 +1,6 @@
 #include "play_history.hpp"
 
+#include "app_paths.hpp"
 #include "atomic_file_replace.hpp"
 
 #include <jansson.h>
@@ -14,12 +15,18 @@ namespace opennow
 namespace
 {
 
-constexpr const char* kHistoryPath = "sdmc:/switch/SwitchNOW/play_history.json";
+std::string HistoryPath()
+{
+    return AppHomePath() + "/play_history.json";
+}
 
 void EnsureAppDirectory()
 {
+#ifdef __SWITCH__
     mkdir("sdmc:/switch", 0777);
-    mkdir("sdmc:/switch/SwitchNOW", 0777);
+#endif
+    PrepareAppStorage();
+    mkdir(AppHomePath().c_str(), 0777);
 }
 
 std::string JsonString(json_t* object, const char* key)
@@ -57,7 +64,7 @@ PlayHistory LoadPlayHistory()
 {
     PlayHistory history;
     json_error_t error {};
-    json_t* root = json_load_file(kHistoryPath, 0, &error);
+    json_t* root = json_load_file(HistoryPath().c_str(), 0, &error);
     if (!root)
         return history;
 
@@ -92,7 +99,7 @@ bool RecordGamePlayed(const std::string& game_id, const std::string& title,
 
     EnsureAppDirectory();
     json_error_t error {};
-    json_t* root = json_load_file(kHistoryPath, 0, &error);
+    json_t* root = json_load_file(HistoryPath().c_str(), 0, &error);
     if (!json_is_object(root))
     {
         if (root)
@@ -116,7 +123,7 @@ bool RecordGamePlayed(const std::string& game_id, const std::string& title,
     json_object_set_new(entries, key.c_str(), item);
     json_object_set_new(root, "schema_version", json_integer(1));
 
-    const std::string temporary = std::string(kHistoryPath) + ".tmp";
+    const std::string temporary = HistoryPath() + ".tmp";
     const bool dumped = json_dump_file(root, temporary.c_str(), JSON_INDENT(2) | JSON_SORT_KEYS) == 0;
     json_decref(root);
     if (!dumped)
@@ -124,7 +131,7 @@ bool RecordGamePlayed(const std::string& game_id, const std::string& title,
         std::remove(temporary.c_str());
         return false;
     }
-    return storage::ReplaceWithTemporaryFile(temporary, kHistoryPath);
+    return storage::ReplaceWithTemporaryFile(temporary, HistoryPath());
 }
 
 void ApplyPlayHistory(std::vector<GameInfo>& games, const PlayHistory& history)

@@ -30,7 +30,10 @@ int udp_socket_add_multicast_group(UdpSocket* udp_socket, Address* mcast_addr) {
 int udp_socket_open(UdpSocket* udp_socket, int family, int port) {
   int ret;
   int reuse = 1;
-  int receive_buffer = 2 * 1024 * 1024;
+  static const int kRcvSizes[] = {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024};
+  static const int kSndSizes[] = {512 * 1024, 256 * 1024, 128 * 1024};
+  int receive_buffer = 0;
+  int send_buffer = 0;
   struct sockaddr* sa;
   socklen_t sock_len;
 
@@ -62,15 +65,28 @@ int udp_socket_open(UdpSocket* udp_socket, int family, int port) {
   }
 
   do {
-    if (setsockopt(udp_socket->fd, SOL_SOCKET, SO_RCVBUF,
-                   &receive_buffer, sizeof(receive_buffer)) < 0) {
-      LOGW("Failed to enlarge UDP receive buffer: %s", strerror(errno));
-    } else {
-      socklen_t option_size = sizeof(receive_buffer);
-      if (getsockopt(udp_socket->fd, SOL_SOCKET, SO_RCVBUF,
-                     &receive_buffer, &option_size) == 0) {
-        LOGI("UDP receive buffer: %d bytes", receive_buffer);
+    {
+      const int saved_errno = errno;
+      for (size_t i = 0; i < sizeof(kRcvSizes) / sizeof(kRcvSizes[0]); ++i) {
+        int want = kRcvSizes[i];
+        if (setsockopt(udp_socket->fd, SOL_SOCKET, SO_RCVBUF, &want, sizeof(want)) == 0) {
+          break;
+        }
       }
+      for (size_t i = 0; i < sizeof(kSndSizes) / sizeof(kSndSizes[0]); ++i) {
+        int want = kSndSizes[i];
+        if (setsockopt(udp_socket->fd, SOL_SOCKET, SO_SNDBUF, &want, sizeof(want)) == 0) {
+          break;
+        }
+      }
+      socklen_t option_size = sizeof(receive_buffer);
+      if (getsockopt(udp_socket->fd, SOL_SOCKET, SO_RCVBUF, &receive_buffer, &option_size) != 0)
+        receive_buffer = 0;
+      option_size = sizeof(send_buffer);
+      if (getsockopt(udp_socket->fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, &option_size) != 0)
+        send_buffer = 0;
+      errno = saved_errno;
+      LOGI("UDP buffers: rcv=%d bytes snd=%d bytes", receive_buffer, send_buffer);
     }
 
     if ((ret = setsockopt(udp_socket->fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse))) < 0) {

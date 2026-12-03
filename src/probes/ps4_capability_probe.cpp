@@ -4,7 +4,7 @@
 // cannot use the GPU for colour conversion because EGL fails to initialise on this
 // firmware. Before writing more code against those limits, this probe measures
 // what the console will actually provide and writes the result to
-// /data/gfnps4/probe_report.txt so it can be copied off and analysed.
+// /data/p4ncloud/probe_report.txt so it can be copied off and analysed.
 //
 // Scope:
 //   1. Network  - link state, MTU, device type (is the LAN gigabit?).
@@ -53,8 +53,8 @@
 
 namespace {
 
-constexpr const char* kReportPath = "/data/gfnps4/probe_report.txt";
-constexpr const char* kReportTempPath = "/data/gfnps4/probe_report.tmp";
+constexpr const char* kReportPath = "/data/p4ncloud/probe_report.txt";
+constexpr const char* kReportTempPath = "/data/p4ncloud/probe_report.tmp";
 
 FILE* g_report = nullptr;
 uint32_t g_failures = 0;
@@ -510,7 +510,7 @@ void ProbeSummary() {
 int main() {
     g_start_us = NowUs();
 
-    mkdir("/data/gfnps4", 0777);
+    mkdir("/data/p4ncloud", 0777);
     // Direct open of the published path (no .tmp + rename): see the PUBLISH
     // section for why the rename approach could leave a stale report behind.
     g_report = fopen(kReportPath, "w");

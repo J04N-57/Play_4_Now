@@ -14,9 +14,11 @@ $objDir = Join-Path $build 'obj'
 $nativeDist = Join-Path $root 'build\libpeer-ps4\dist'
 $gfnArchive = Join-Path $root 'build\gfn-client-ps4\libgfn_client_ps4.a'
 $peerArchive = Join-Path $root 'build\libpeer-ps4\src\libpeer.a'
-$appVersion = '4.39'  # bump on every build
-$titleId = 'GFNP00001'
-$contentId = 'IV0000-GFNP00001_00-GFNPS4CLIENT0001'
+$appVersion = '1.27'  # v1.27: lanzamiento publico unificado (microfono nativo PS4, teclado virtual ES/EN, giroscopio DS4 estilo PSBox, rediseño Biblioteca 7 cols + Tienda con banner GFN + F2P + Cola limpia)
+$sfoVersion = '01.27'   # Formato estricto XX.XX exigido por PS4 param.sfo (APP_VER / VERSION) para evitar crasheo en Opciones -> Informacion
+if ($sfoVersion -notmatch '^\d{2}\.\d{2}$') { throw "Invalid PS4 SFO version: $sfoVersion (esperado formato XX.XX, p. ej. 01.26)" }
+$titleId = 'JOAN00001'
+$contentId = 'IV0000-JOAN00001_00-PLAY4NOWPS400001'
 # Sony permite letras Y digitos en el Title ID (A-Z0-9), 9 caracteres. La validacion
 # anterior exigia 4 letras + 5 DIGITOS, que era demasiado estricta: rechazaba nombres validos
 # como GFNAJPS4. Se comprueba el formato real y que no empiece por digito.
@@ -51,8 +53,14 @@ $pkgTool = Join-Path $winBin 'PkgTool.Core.exe'
 $peerSources = @(
     (Join-Path $root 'src\third_party\libpeer-orbis\src\rtcp.c'),
     (Join-Path $root 'src\third_party\libpeer-orbis\src\rtcp.h'),
+    (Join-Path $root 'src\third_party\libpeer-orbis\src\rtp.c'),
+    (Join-Path $root 'src\third_party\libpeer-orbis\src\rtp.h'),
+    (Join-Path $root 'src\third_party\libpeer-orbis\src\socket.c'),
+    (Join-Path $root 'src\third_party\libpeer-orbis\src\socket.h'),
     (Join-Path $root 'src\third_party\libpeer-orbis\src\peer_connection.c'),
-    (Join-Path $root 'src\third_party\libpeer-orbis\src\peer_connection.h')
+    (Join-Path $root 'src\third_party\libpeer-orbis\src\peer_connection.h'),
+    (Join-Path $root 'src\third_party\libpeer-orbis\src\sctp.c'),
+    (Join-Path $root 'src\third_party\libpeer-orbis\src\sctp.h')
 )
 $peerStale = $false
 if (Test-Path -LiteralPath $peerArchive) {
@@ -92,6 +100,28 @@ $compileArgs = @(
     $src,'-o',(Join-Path $objDir 'main.o')
 )
 Invoke-Checked $clang $compileArgs
+# Modulos de la nueva interfaz modular (Fase 1, v1.18: motor grafico PSBox en RAM + barra superior + stb_image).
+$uiSources = @('ui_canvas.cpp','ui_font.cpp','ui_pad_icons.cpp','ui_topbar.cpp','ui_image_decode.cpp','ui_image_cache.cpp','ui_profile_menu.cpp','ui_library_view.cpp','ui_store_view.cpp','ui_search_view.cpp','ui_settings_view.cpp','ui_stream_menu.cpp','ui_launch_overlay.cpp','ui_about_view.cpp','ui_account_view.cpp','ui_game_detail_view.cpp','ui_stats_hud.cpp','ui_virtual_keyboard.cpp')
+foreach ($uiFile in $uiSources) {
+    $uiSrc = Join-Path $root ('src\ps4\ui\' + $uiFile)
+    $uiObj = Join-Path $objDir ([System.IO.Path]::GetFileNameWithoutExtension($uiFile) + '.o')
+    Invoke-Checked $clang @(
+        '--target=x86_64-pc-freebsd12-elf','-std=c++20','-D__ORBIS__=1','-D_POSIX_C_SOURCE=200809L','-fPIC','-funwind-tables','-O3','-march=btver2','-c',
+        ('-DGFN_APP_VERSION="' + $appVersion + '"'),
+        '-isysroot',$tc,'-isystem',(Join-Path $tc 'include'),
+        '-isystem',(Join-Path $tc 'include\c++\v1'),
+        '-I',(Join-Path $root 'src\ps4'),
+        '-I',(Join-Path $root 'src\opennow'),
+        $uiSrc,'-o',$uiObj
+    )
+}
+Invoke-Checked $clang @(
+    '--target=x86_64-pc-freebsd12-elf','-std=c++20','-D__ORBIS__=1','-D_POSIX_C_SOURCE=200809L','-fPIC','-funwind-tables','-O3','-march=btver2','-c',
+    '-isysroot',$tc,'-isystem',(Join-Path $tc 'include'),
+    '-isystem',(Join-Path $tc 'include\c++\v1'),
+    '-I',(Join-Path $root 'src\ps4'),
+    (Join-Path $root 'src\ps4\gyro_aim.cpp'),'-o',(Join-Path $objDir 'gyro_aim.o')
+)
 Invoke-Checked $clangC @(
     '--target=x86_64-pc-freebsd12-elf','-fPIC','-funwind-tables','-O3','-march=btver2','-c',
     '-isysroot',$tc,'-isystem',(Join-Path $tc 'include'),
@@ -101,6 +131,13 @@ Invoke-Checked $clangC @(
     '--target=x86_64-pc-freebsd12-elf','-fPIC','-funwind-tables','-O3','-march=btver2','-c',
     '-isysroot',$tc,'-isystem',(Join-Path $tc 'include'),
     (Join-Path $root 'src\third_party\cJSON\cJSON.c'),'-o',(Join-Path $objDir 'cJSON.o')
+)
+# Capa ABI PS4/OpenOrbis (pthread_once, pthread_mutexattr, clock_gettime, sysconf).
+# Se enlaza como .o directo en el ejecutable para reemplazar los stubs de libkernel.
+Invoke-Checked $clangC @(
+    '--target=x86_64-pc-freebsd12-elf','-fPIC','-funwind-tables','-O3','-march=btver2','-c',
+    '-isysroot',$tc,'-isystem',(Join-Path $tc 'include'),
+    (Join-Path $root 'src\ps4\ps4_runtime_abi.c'),'-o',(Join-Path $objDir 'ps4_runtime_abi.o')
 )
 # libSceVideodec (v1) ABI: the static_asserts in its header are the test, and the
 # runtime probe it exports is called from the boot inventory.
@@ -116,8 +153,12 @@ $elf = Join-Path $objDir 'gfnps4.elf'
 $ldArgs = @(
     '-m','elf_x86_64','-pie','--script',(Join-Path $tc 'link.x'),'--eh-frame-hdr',
     '-L',(Join-Path $tc 'lib'),'-L',(Join-Path $nativeDist 'lib'),'-o',$elf,(Join-Path $tc 'lib\crt1.o'),
-    (Join-Path $objDir 'main.o'),(Join-Path $objDir 'qrcodegen.o'),(Join-Path $objDir 'cJSON.o'),
-    (Join-Path $objDir 'videodec_abi_check.o'),
+    (Join-Path $objDir 'main.o'),
+    (Join-Path $objDir 'ui_canvas.o'),(Join-Path $objDir 'ui_font.o'),(Join-Path $objDir 'ui_pad_icons.o'),
+    (Join-Path $objDir 'ui_topbar.o'),(Join-Path $objDir 'ui_image_decode.o'),
+    (Join-Path $objDir 'ui_image_cache.o'),(Join-Path $objDir 'ui_profile_menu.o'),(Join-Path $objDir 'ui_library_view.o'),(Join-Path $objDir 'ui_store_view.o'),(Join-Path $objDir 'ui_search_view.o'),(Join-Path $objDir 'ui_settings_view.o'),(Join-Path $objDir 'ui_stream_menu.o'),(Join-Path $objDir 'ui_launch_overlay.o'),(Join-Path $objDir 'ui_about_view.o'),(Join-Path $objDir 'ui_account_view.o'),(Join-Path $objDir 'ui_game_detail_view.o'),(Join-Path $objDir 'ui_stats_hud.o'),(Join-Path $objDir 'ui_virtual_keyboard.o'),(Join-Path $objDir 'gyro_aim.o'),
+    (Join-Path $objDir 'qrcodegen.o'),(Join-Path $objDir 'cJSON.o'),
+    (Join-Path $objDir 'videodec_abi_check.o'),(Join-Path $objDir 'ps4_runtime_abi.o'),
     '--start-group',$gfnArchive,$peerArchive,
     (Join-Path $nativeDist 'lib\libusrsctp.a'),(Join-Path $nativeDist 'lib\libsrtp2.a'),
     (Join-Path $nativeDist 'lib\libmbedtls.a'),(Join-Path $nativeDist 'lib\libmbedx509.a'),
@@ -125,7 +166,7 @@ $ldArgs = @(
     (Join-Path $nativeDist 'lib\libavutil.a'),(Join-Path $nativeDist 'lib\libopus.a'),
     (Join-Path $nativeDist 'lib\libjansson.a'),(Join-Path $nativeDist 'lib\libcjson.a'),'--end-group',
     '-lc','-lkernel','-lc++','-lm','-lSceUserService',
-    '-lSceVideoOut','-lSceAudioOut','-lScePad','-lSceSysmodule',
+    '-lSceVideoOut','-lSceGnmDriver','-lSceAudioOut','-lSceAudioIn','-lScePad','-lSceSysmodule',
     '-lScePigletv2VSH','-lScePrecompiledShaders',
     '-lSceNet','-lSceHttp','-lSceSsl','-lSceRandom','-lSceKeyboard','-lSceMouse','-lSceImeDialog','-lSceCommonDialog','-lSDL2',
     # Decodificador v2 (H.264 por hardware) + ARBITRACION del decodificador.
@@ -154,100 +195,10 @@ Copy-Item -LiteralPath (Join-Path $root 'assets\certs\mozilla-ca-bundle.pem') -D
 Copy-Item -LiteralPath (Join-Path $tc 'samples\system\assets\fonts\Gontserrat-Regular.ttf') -Destination (Join-Path $stage 'assets\fonts\Gontserrat-Regular.ttf') -Force
 Copy-Item -LiteralPath (Join-Path $tc 'samples\system\assets\fonts\OFL.txt') -Destination (Join-Path $stage 'assets\fonts\OFL.txt') -Force
 
-# QR codes for the "ABOUT" screen, from the repository's pngs/ folder.
-#
-# THEY GO IN assets/misc/ ON PURPOSE, NOT IN THEIR OWN assets/qr/ FOLDER.
-# `create-gp4.exe` builds the GP4 directory tree from a FIXED list of subdirectories under assets/
-# (audio, fonts, images, misc, videos). A new folder such as assets/qr is never declared as a <dir>
-# node, and then `pkg_build` fails with "Sequence contains no elements" while trying to resolve the
-# file's parent directory. Putting them in an existing folder avoids fighting that tool.
-#
-# The names here MUST match the `qrImages` table in src/ps4/main.cpp.
-#
-# SE CONVIERTEN A RGBA CRUDO EN TIEMPO DE COMPILACION, NO SE COPIAN LOS PNG.
-#
-# POR QUE: el FFmpeg de este proyecto se compila con UN UNICO decodificador (`CONFIG_H264_DECODER 1`;
-# `CONFIG_PNG_DECODER`, `CONFIG_MJPEG_DECODER` y `CONFIG_BMP_DECODER` estan a 0). Comprobado en
-# `build/ffmpeg-ps4/config_components.h`. Por eso en la consola salia siempre:
-#
-#     ABOUT_QR_LOAD_FAILED tiktoklink.png bytes=147635     <-- los bytes eran CORRECTOS
-#
-# El fichero se leia bien; lo que no existia era el DECODIFICADOR de PNG.
-#
-# Convirtiendo aqui, en el PC, se elimina esa dependencia por completo:
-#   - CERO decodificacion en la consola.
-#   - CERO librerias nuevas en el binario.
-#   - El QR se ve con bordes NITIDOS (sin artefactos de compresion que rompan los modulos).
-#   - Y el PKG encoge: los PNG suman 525 KB con pixeles que nunca se mostrarian.
-#
-# Formato del fichero .rgba (el mismo que lee `loadQrThread` en src/ps4/main.cpp):
-#     bytes 0..3 : ancho (uint32 little-endian)
-#     bytes 4..7 : alto  (uint32 little-endian)
-#     bytes 8..  : pixeles RGBA8888, fila por fila, sin relleno
-#
-# 190x190 es el tamano al que se dibuja (156 px) mas un margen para que el reescalado del renderizador
-# nunca amplie la imagen y emborrone los modulos.
-$qrRawSize = 190
-$qrAssets = @(
-    @{ Source = 'tiktoklink.png';  Target = 'tiktok_qr.rgba'  },
-    @{ Source = 'youtubelink.png'; Target = 'youtube_qr.rgba' },
-    @{ Source = 'miweblink.png';   Target = 'miweb_qr.rgba'   }
-)
-foreach ($qr in $qrAssets) {
-    $qrSource = Join-Path $root ('pngs\' + $qr.Source)
-    if (-not (Test-Path -LiteralPath $qrSource)) { throw "About-screen QR asset not found: $qrSource" }
-
-    $qrImage = [System.Drawing.Image]::FromFile($qrSource)
-    try {
-        $qrBitmap = New-Object System.Drawing.Bitmap $qrRawSize, $qrRawSize
-        try {
-            $qrGraphics = [System.Drawing.Graphics]::FromImage($qrBitmap)
-            try {
-                # HighQualityBicubic para que la rejilla del QR conserve los bordes definidos al
-                # reducir de 1584 a 190. Con NearestNeighbor se perderian modulos.
-                $qrGraphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-                $qrGraphics.SmoothingMode     = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-                $qrGraphics.PixelOffsetMode   = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-                # Fondo BLANCO explicito: el QR es negro sobre blanco y ese blanco es el "quiet zone"
-                # que el lector necesita. Si quedara un borde transparente, no se leeria.
-                $qrGraphics.Clear([System.Drawing.Color]::White)
-                $qrGraphics.DrawImage($qrImage, 0, 0, $qrRawSize, $qrRawSize)
-            } finally { $qrGraphics.Dispose() }
-
-            # Extraer los pixeles en RGBA8888. Se bloquea el bitmap para leer la memoria directamente en
-            # lugar de llamar a GetPixel pixel a pixel (que seria 36.100 llamadas por imagen).
-            $qrRect = New-Object System.Drawing.Rectangle 0, 0, $qrRawSize, $qrRawSize
-            $qrData = $qrBitmap.LockBits($qrRect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly,
-                                         [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-            try {
-                $qrStride = $qrData.Stride
-                $qrBuffer = New-Object byte[] ($qrStride * $qrRawSize)
-                [System.Runtime.InteropServices.Marshal]::Copy($qrData.Scan0, $qrBuffer, 0, $qrBuffer.Length)
-            } finally { $qrBitmap.UnlockBits($qrData) }
-        } finally { $qrBitmap.Dispose() }
-
-        # Escribir cabecera + pixeles. OJO: `Format32bppArgb` en memoria es BGRA en little-endian, hay
-        # que intercambiar los canales R y B para dejar RGBA de verdad.
-        $qrOut = New-Object byte[] (8 + $qrRawSize * $qrRawSize * 4)
-        [BitConverter]::GetBytes([uint32]$qrRawSize).CopyTo($qrOut, 0)
-        [BitConverter]::GetBytes([uint32]$qrRawSize).CopyTo($qrOut, 4)
-        $qrDst = 8
-        for ($y = 0; $y -lt $qrRawSize; $y++) {
-            $qrRow = $y * $qrStride
-            for ($x = 0; $x -lt $qrRawSize; $x++) {
-                $s = $qrRow + $x * 4
-                $qrOut[$qrDst]     = $qrBuffer[$s + 2]   # R  <- B en memoria
-                $qrOut[$qrDst + 1] = $qrBuffer[$s + 1]   # G
-                $qrOut[$qrDst + 2] = $qrBuffer[$s]       # B  <- R en memoria
-                $qrOut[$qrDst + 3] = 255                 # A opaco: el fondo ya se pinto blanco
-                $qrDst += 4
-            }
-        }
-        $qrDest = Join-Path $stage ('assets\misc\' + $qr.Target)
-        [System.IO.File]::WriteAllBytes($qrDest, $qrOut)
-        Write-Output ("QR asset: {0} -> {1} ({2}x{2} RGBA, {3} KB)" -f `
-            $qr.Source, $qr.Target, $qrRawSize, [math]::Round($qrOut.Length / 1KB, 1))
-    } finally { $qrImage.Dispose() }
+# v1.24: los 3 QR heredados de la pantalla 'Informacion de Play 4 Now' fueron eliminados.
+foreach ($staleQr in @('tiktok_qr.rgba','youtube_qr.rgba','miweb_qr.rgba')) {
+    $sqp = Join-Path $stage ('assets\misc\' + $staleQr)
+    if (Test-Path -LiteralPath $sqp) { Remove-Item -LiteralPath $sqp -Force }
 }
 
 # Scale the supplied AJ / GeForce NOW artwork to the PS4 application icon size.
@@ -256,27 +207,71 @@ $bitmap = New-Object System.Drawing.Bitmap 512,512
 $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
 $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
 $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-$sourceLogo = [System.Drawing.Image]::FromFile((Join-Path $root 'assets\branding\aj-geforce-now-ps4.png'))
+$sourceLogo = [System.Drawing.Image]::FromFile((Join-Path $root 'assets\branding\p4n_icon.png'))
 $graphics.DrawImage($sourceLogo,0,0,512,512)
 $sourceLogo.Dispose(); $graphics.Dispose()
 $icon = Join-Path $stage 'sce_sys\icon0.png'
 $bitmap.Save($icon,[System.Drawing.Imaging.ImageFormat]::Png); $bitmap.Dispose()
 
+# Preconvert official Play 4 Now logo to raw RGBA8888 (96x96) for zero-decode topbar rendering.
+$uiLogoSize = 96
+$uiLogoSrcPath = Join-Path $root 'assets\branding\p4n_icon.png'
+$uiLogoImg = [System.Drawing.Image]::FromFile($uiLogoSrcPath)
+try {
+    $uiLogoBmp = New-Object System.Drawing.Bitmap $uiLogoSize, $uiLogoSize
+    try {
+        $uiLogoG = [System.Drawing.Graphics]::FromImage($uiLogoBmp)
+        try {
+            $uiLogoG.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $uiLogoG.SmoothingMode     = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+            $uiLogoG.PixelOffsetMode   = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+            $uiLogoG.Clear([System.Drawing.Color]::Transparent)
+            $uiLogoG.DrawImage($uiLogoImg, 0, 0, $uiLogoSize, $uiLogoSize)
+        } finally { $uiLogoG.Dispose() }
+        $uiLogoRect = New-Object System.Drawing.Rectangle 0, 0, $uiLogoSize, $uiLogoSize
+        $uiLogoData = $uiLogoBmp.LockBits($uiLogoRect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly,
+                                          [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        try {
+            $uiLogoStride = $uiLogoData.Stride
+            $uiLogoBuf = New-Object byte[] ($uiLogoStride * $uiLogoSize)
+            [System.Runtime.InteropServices.Marshal]::Copy($uiLogoData.Scan0, $uiLogoBuf, 0, $uiLogoBuf.Length)
+        } finally { $uiLogoBmp.UnlockBits($uiLogoData) }
+    } finally { $uiLogoBmp.Dispose() }
+    $uiLogoOut = New-Object byte[] (8 + $uiLogoSize * $uiLogoSize * 4)
+    [BitConverter]::GetBytes([uint32]$uiLogoSize).CopyTo($uiLogoOut, 0)
+    [BitConverter]::GetBytes([uint32]$uiLogoSize).CopyTo($uiLogoOut, 4)
+    $uiDst = 8
+    for ($y = 0; $y -lt $uiLogoSize; $y++) {
+        $uiRow = $y * $uiLogoStride
+        for ($x = 0; $x -lt $uiLogoSize; $x++) {
+            $s = $uiRow + $x * 4
+            $uiLogoOut[$uiDst]     = $uiLogoBuf[$s + 2]
+            $uiLogoOut[$uiDst + 1] = $uiLogoBuf[$s + 1]
+            $uiLogoOut[$uiDst + 2] = $uiLogoBuf[$s]
+            $uiLogoOut[$uiDst + 3] = $uiLogoBuf[$s + 3]
+            $uiDst += 4
+        }
+    }
+    $uiLogoDest = Join-Path $stage 'assets\misc\p4n_logo.rgba'
+    [System.IO.File]::WriteAllBytes($uiLogoDest, $uiLogoOut)
+    Write-Output ("UI logo asset: p4n_icon.png -> p4n_logo.rgba ({0}x{0} RGBA, {1} KB)" -f $uiLogoSize, [math]::Round($uiLogoOut.Length / 1KB, 1))
+} finally { $uiLogoImg.Dispose() }
+
 $sfo = Join-Path $stage 'sce_sys\param.sfo'
 Invoke-Checked $pkgTool @('sfo_new',$sfo)
 $entries = @(
-    @('APP_TYPE','Integer','4','1'), @('APP_VER','Utf8','8',$appVersion),
+    @('APP_TYPE','Integer','4','1'), @('APP_VER','Utf8','8',$sfoVersion),
     @('ATTRIBUTE','Integer','4','0'), @('CATEGORY','Utf8','4','gd'),
     @('CONTENT_ID','Utf8','48',$contentId), @('DOWNLOAD_DATA_SIZE','Integer','4','0'),
-    @('SYSTEM_VER','Integer','4','0'), @('TITLE','Utf8','128','AJ - GeForce NOW PS4'),
-    @('TITLE_ID','Utf8','12',$titleId), @('VERSION','Utf8','8',$appVersion)
+    @('SYSTEM_VER','Integer','4','0'), @('TITLE','Utf8','128','Play 4 Now'),
+    @('TITLE_ID','Utf8','12',$titleId), @('VERSION','Utf8','8',$sfoVersion)
 )
 foreach ($entry in $entries) {
     Invoke-Checked $pkgTool @('sfo_setentry',$sfo,$entry[0],'--type',$entry[1],'--maxsize',$entry[2],'--value',$entry[3])
 }
 
 $gp4 = Join-Path $stage 'gfnps4.gp4'
-$fileList = 'eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png sce_module/libc.prx sce_module/libSceFios2.prx assets/misc/mozilla-ca-bundle.pem assets/fonts/Gontserrat-Regular.ttf assets/fonts/OFL.txt assets/misc/tiktok_qr.rgba assets/misc/youtube_qr.rgba assets/misc/miweb_qr.rgba'
+$fileList = 'eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png sce_module/libc.prx sce_module/libSceFios2.prx assets/misc/mozilla-ca-bundle.pem assets/fonts/Gontserrat-Regular.ttf assets/fonts/OFL.txt assets/misc/p4n_logo.rgba'
 Invoke-Checked $gp4Tool @('-out',$gp4,'-content-id',$contentId,'-files',$fileList) $stage
 Invoke-Checked $pkgTool @('pkg_build',$gp4,$build) $stage
 
@@ -340,3 +335,4 @@ if (Test-Path $hostTests) {
         throw "Las pruebas de host fallaron ($LASTEXITCODE). La logica de la interfaz no es correcta."
     }
 }
+

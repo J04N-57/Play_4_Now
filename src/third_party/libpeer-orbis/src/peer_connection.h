@@ -153,6 +153,7 @@ int peer_connection_datachannel_send_sid(PeerConnection* pc, char* message, size
 
 int peer_connection_datachannel_send_binary_sid(PeerConnection* pc, char* message, size_t len, uint16_t sid);
 
+void peer_connection_set_audio_tx_config(PeerConnection* pc, uint32_t ssrc, uint32_t timestamp_increment);
 int peer_connection_send_audio(PeerConnection* pc, const uint8_t* packet, size_t bytes);
 
 int peer_connection_send_video(PeerConnection* pc, const uint8_t* packet, size_t bytes);
@@ -232,3 +233,4 @@ int peer_connection_get_rtt_ms(PeerConnection* pc);
 #endif
 
 #endif  // PEER_CONNECTION_H_
+

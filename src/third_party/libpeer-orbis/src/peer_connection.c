@@ -57,11 +57,18 @@ struct PeerConnection {
   int video_has_last_nack;
   uint32_t video_nack_requests;
   uint32_t video_nack_packets_requested;
+  uint16_t video_nack_seq[RTP_REORDER_WINDOW];
+  uint8_t video_nack_used[RTP_REORDER_WINDOW];
+  uint8_t video_nack_sends[RTP_REORDER_WINDOW];
+  uint32_t video_nack_last_ms[RTP_REORDER_WINDOW];
+  uint32_t video_nack_tokens;
+  uint32_t video_nack_token_ms;
   RtcpReceiverStats video_receiver_stats;
 
   int dtls_handshake_attempts;
   uint32_t dtls_handshake_started_ms;
   int sctp_create_attempted;
+  int last_rtp_tx_result;
   int completed_udp_packets;
   int completed_rtcp_packets;
   int completed_dtls_packets;
@@ -150,29 +157,96 @@ static uint32_t peer_connection_nack_packet_count(uint16_t bitmask) {
   return count;
 }
 
-static void peer_connection_maybe_send_video_nacks(PeerConnection* pc,
-                                                   uint16_t newest_sequence) {
+static int peer_connection_nack_seq_eligible(PeerConnection* pc,
+                                             uint16_t sequence,
+                                             uint32_t now_ms,
+                                             uint32_t retry_ms) {
+  const size_t slot = sequence % RTP_REORDER_WINDOW;
+  if (!pc->video_nack_used[slot] || pc->video_nack_seq[slot] != sequence) {
+    return 1;
+  }
+  if (pc->video_nack_sends[slot] == 0)
+    return 1;
+  if (pc->video_nack_sends[slot] >= 2)
+    return 0;
+  return (uint32_t)(now_ms - pc->video_nack_last_ms[slot]) >= retry_ms;
+}
+
+static void peer_connection_nack_seq_record(PeerConnection* pc,
+                                            uint16_t sequence,
+                                            uint32_t now_ms) {
+  const size_t slot = sequence % RTP_REORDER_WINDOW;
+  if (!pc->video_nack_used[slot] || pc->video_nack_seq[slot] != sequence) {
+    pc->video_nack_used[slot] = 1;
+    pc->video_nack_seq[slot] = sequence;
+    pc->video_nack_sends[slot] = 1;
+  } else if (pc->video_nack_sends[slot] < 255) {
+    pc->video_nack_sends[slot]++;
+  }
+  pc->video_nack_last_ms[slot] = now_ms;
+}
+
+static void peer_connection_maybe_send_video_nacks(PeerConnection* pc) {
   RtpDecoder* decoder = &pc->vrtp_decoder;
-  if (!decoder->reorder_has_expected_sequence || pc->remote_vssrc == 0)
+  if (!decoder->reorder_has_expected_sequence || !decoder->reorder_gap_active ||
+      decoder->reorder_buffered_packets == 0 || pc->remote_vssrc == 0) {
     return;
+  }
+
+  const uint32_t now_ms = ports_get_epoch_time();
+  // v1.16 (estilo XCloud4): esperar 12 ms antes del primer NACK para no
+  // disparar peticiones falsas ante paquetes UDP simplemente desordenados.
+  if ((uint32_t)(now_ms - decoder->reorder_gap_started_ms) < RTP_NACK_REORDER_DELAY_MS) {
+    return;
+  }
 
   const uint16_t expected = decoder->reorder_expected_sequence;
-  int16_t distance = (int16_t)(newest_sequence - expected);
+  int16_t distance = (int16_t)(decoder->reorder_highest_sequence - expected);
   if (distance <= 0)
     return;
   if (distance > RTP_REORDER_MAX_HOLD_PACKETS)
     distance = RTP_REORDER_MAX_HOLD_PACKETS;
 
-  const uint32_t now_ms = ports_get_epoch_time();
-  if (pc->video_has_last_nack && pc->video_last_nack_expected == expected &&
-      (uint32_t)(now_ms - pc->video_last_nack_ms) < 10) {
-    return;
+  // Adaptar ventana de espera (2*RTT + 40 ms) y reintento unico (RTT + 25 ms).
+  const int rtt_ms = peer_connection_get_rtt_ms(pc);
+  uint32_t retry_ms = 65u;
+  if (rtt_ms > 0) {
+    uint32_t hold_ms = (uint32_t)(rtt_ms * 2 + 40);
+    if (hold_ms < 100u) hold_ms = 100u;
+    if (hold_ms > 260u) hold_ms = 260u;
+    rtp_decoder_set_max_hold_ms(decoder, hold_ms);
+    uint32_t r = (uint32_t)(rtt_ms + 25);
+    if (r < 45u) r = 45u;
+    if (r > 130u) r = 130u;
+    retry_ms = r;
   }
 
+  // Cubo de tokens estilo XCloud4 (512 rafaga, +1 token/ms).
+  if (pc->video_nack_token_ms == 0) {
+    pc->video_nack_token_ms = now_ms;
+    pc->video_nack_tokens = RTP_REORDER_WINDOW;
+  } else {
+    const uint32_t elapsed = (uint32_t)(now_ms - pc->video_nack_token_ms);
+    if (elapsed > 0) {
+      pc->video_nack_token_ms = now_ms;
+      if (elapsed >= RTP_REORDER_WINDOW - pc->video_nack_tokens)
+        pc->video_nack_tokens = RTP_REORDER_WINDOW;
+      else
+        pc->video_nack_tokens += elapsed;
+    }
+  }
+  if (pc->video_nack_tokens == 0)
+    return;
+
   int offset = 0;
-  while (offset < distance) {
-    while (offset < distance && peer_connection_video_packet_buffered(
-             decoder, (uint16_t)(expected + offset))) {
+  int sent_any = 0;
+  while (offset < distance && pc->video_nack_tokens > 0) {
+    while (offset < distance) {
+      const uint16_t seq = (uint16_t)(expected + offset);
+      if (!peer_connection_video_packet_buffered(decoder, seq) &&
+          peer_connection_nack_seq_eligible(pc, seq, now_ms, retry_ms)) {
+        break;
+      }
       offset++;
     }
     if (offset >= distance)
@@ -180,23 +254,45 @@ static void peer_connection_maybe_send_video_nacks(PeerConnection* pc,
 
     const uint16_t packet_id = (uint16_t)(expected + offset);
     uint16_t bitmask = 0;
+    uint32_t needed = 1u;
     for (int bit = 0; bit < 16 && offset + bit + 1 < distance; ++bit) {
+      if (needed >= pc->video_nack_tokens)
+        break;
       const uint16_t sequence = (uint16_t)(packet_id + bit + 1);
-      if (!peer_connection_video_packet_buffered(decoder, sequence))
+      if (!peer_connection_video_packet_buffered(decoder, sequence) &&
+          peer_connection_nack_seq_eligible(pc, sequence, now_ms, retry_ms)) {
         bitmask |= (uint16_t)(1u << bit);
+        needed++;
+      }
+    }
+
+    const uint32_t pkt_count = peer_connection_nack_packet_count(bitmask);
+    if (pc->video_nack_tokens >= pkt_count)
+      pc->video_nack_tokens -= pkt_count;
+    else
+      pc->video_nack_tokens = 0;
+
+    peer_connection_nack_seq_record(pc, packet_id, now_ms);
+    for (int bit = 0; bit < 16; ++bit) {
+      if (bitmask & (uint16_t)(1u << bit)) {
+        peer_connection_nack_seq_record(pc, (uint16_t)(packet_id + bit + 1), now_ms);
+      }
     }
 
     if (peer_connection_send_rtcp_nack(
           pc, pc->remote_vssrc, packet_id, bitmask) >= 0) {
       pc->video_nack_requests++;
-      pc->video_nack_packets_requested += peer_connection_nack_packet_count(bitmask);
+      pc->video_nack_packets_requested += pkt_count;
+      sent_any = 1;
     }
     offset += 17;
   }
 
-  pc->video_has_last_nack = 1;
-  pc->video_last_nack_expected = expected;
-  pc->video_last_nack_ms = now_ms;
+  if (sent_any) {
+    pc->video_has_last_nack = 1;
+    pc->video_last_nack_expected = expected;
+    pc->video_last_nack_ms = now_ms;
+  }
 }
 
 static void peer_connection_hex_preview(const uint8_t* data, int len, char* out, size_t out_len) {
@@ -293,8 +389,13 @@ static void peer_connection_log_candidate_pairs(PeerConnection* pc, const char* 
 
 static void peer_connection_outgoing_rtp_packet(uint8_t* data, size_t size, void* user_data) {
   PeerConnection* pc = (PeerConnection*)user_data;
-  dtls_srtp_encrypt_rtp_packet(&pc->dtls_srtp, data, (int*)&size);
-  agent_send(&pc->agent, data, size);
+  int out_len = (int)size;
+  const int srtp_rc = dtls_srtp_encrypt_rtp_packet(&pc->dtls_srtp, data, &out_len);
+  if (srtp_rc != 0) {
+    pc->last_rtp_tx_result = -1000 - srtp_rc;
+    return;
+  }
+  pc->last_rtp_tx_result = agent_send(&pc->agent, data, out_len);
 }
 
 static int peer_connection_dtls_srtp_recv(void* ctx, unsigned char* buf, size_t len) {
@@ -441,6 +542,8 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
 
   memcpy(&pc->config, config, sizeof(PeerConfiguration));
   pc->state = PEER_CONNECTION_NEW;
+  pc->video_nack_tokens = RTP_REORDER_WINDOW;
+  pc->video_nack_token_ms = ports_get_epoch_time();
 
   agent_create(&pc->agent);
 
@@ -483,12 +586,25 @@ void peer_connection_close(PeerConnection* pc) {
   pc->state = PEER_CONNECTION_CLOSED;
 }
 
+void peer_connection_set_audio_tx_config(PeerConnection* pc, uint32_t ssrc, uint32_t timestamp_increment) {
+  if (!pc)
+    return;
+  if (ssrc != 0)
+    pc->artp_encoder.ssrc = ssrc;
+  if (timestamp_increment != 0)
+    pc->artp_encoder.timestamp_increment = timestamp_increment;
+}
+
 int peer_connection_send_audio(PeerConnection* pc, const uint8_t* buf, size_t len) {
-  if (pc->state != PEER_CONNECTION_COMPLETED) {
+  if (!pc || pc->state != PEER_CONNECTION_COMPLETED) {
     // LOGE("dtls_srtp not connected");
     return -1;
   }
-  return rtp_encoder_encode(&pc->artp_encoder, buf, len);
+  pc->last_rtp_tx_result = 0;
+  const int rc = rtp_encoder_encode(&pc->artp_encoder, buf, len);
+  if (rc < 0)
+    return rc;
+  return pc->last_rtp_tx_result;
 }
 
 int peer_connection_send_video(PeerConnection* pc, const uint8_t* buf, size_t len) {
@@ -787,12 +903,10 @@ int peer_connection_loop(PeerConnection* pc) {
               pc->remote_vssrc = ssrc;
               LOGI("Learned remote video SSRC from RTP: %" PRIu32, pc->remote_vssrc);
             }
-            const uint16_t sequence =
-                (uint16_t)(((uint16_t)pc->agent_buf[2] << 8) | pc->agent_buf[3]);
             rtcp_receiver_record_rtp(&pc->video_receiver_stats,
                                      pc->agent_buf, pc->agent_ret, ports_get_monotonic_time());
-            peer_connection_maybe_send_video_nacks(pc, sequence);
             rtp_decoder_decode(&pc->vrtp_decoder, pc->agent_buf, pc->agent_ret);
+            peer_connection_maybe_send_video_nacks(pc);
             if (pc->completed_rtp_packets % 6000 == 0) {
               peer_connection_diag_log(
                   "rtp_h264 packets=%u gaps=%u reordered=%u late=%u forced=%u buffered=%u nalus=%u auOk=%u auDrop=%u",
@@ -835,6 +949,7 @@ int peer_connection_loop(PeerConnection* pc) {
         pc->agent.binding_request_time = ports_get_epoch_time();
       }
       rtp_decoder_poll(&pc->vrtp_decoder);
+      peer_connection_maybe_send_video_nacks(pc);
       peer_connection_maybe_send_receiver_report(pc);
 
       break;
@@ -1017,6 +1132,18 @@ static const char* peer_connection_create_sdp(PeerConnection* pc, SdpType sdp_ty
   agent_gather_candidate(&pc->agent, NULL, NULL, NULL);  // host address
   for (int i = 0; i < sizeof(pc->config.ice_servers) / sizeof(pc->config.ice_servers[0]); ++i) {
     if (pc->config.ice_servers[i].urls) {
+      if (strncmp(pc->config.ice_servers[i].urls, "stun:", 5) == 0) {
+        int have_srflx = 0;
+        for (int j = 0; j < pc->agent.local_candidates_count; ++j) {
+          if (pc->agent.local_candidates[j].type == ICE_CANDIDATE_TYPE_SRFLX) {
+            have_srflx = 1;
+            break;
+          }
+        }
+        if (have_srflx) {
+          continue;
+        }
+      }
       LOGI("ice server: %s", pc->config.ice_servers[i].urls);
       agent_gather_candidate(&pc->agent, pc->config.ice_servers[i].urls, pc->config.ice_servers[i].username, pc->config.ice_servers[i].credential);
     }
@@ -1224,6 +1351,15 @@ int peer_connection_get_rtt_ms(PeerConnection* pc) {
   if (!pc)
     return -1;
 
+  // v1.25.2: ICE solo mide RTT durante el connectivity check inicial y queda congelado
+  // toda la partida. Cuando SCTP esta conectado, usrsctp actualiza el SRTT continuamente
+  // con los paquetes de entrada y heartbeats cada 2 s.
+  if (sctp_is_connected(&pc->sctp)) {
+    const int sctp_rtt_ms = sctp_get_rtt_ms(&pc->sctp);
+    if (sctp_rtt_ms > 0)
+      return sctp_rtt_ms;
+  }
+
   const int ice_rtt_ms = agent_get_rtt_ms(&pc->agent);
   return ice_rtt_ms >= 0 ? ice_rtt_ms : sctp_get_rtt_ms(&pc->sctp);
 }
@@ -1243,3 +1379,4 @@ int peer_connection_get_video_rtp_stats(PeerConnection* pc, PeerVideoRtpStats* s
   stats->nack_packets_requested = pc->video_nack_packets_requested;
   return 0;
 }
+

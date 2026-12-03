@@ -14,6 +14,9 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#ifdef __ORBIS__
+#include <pthread.h>
+#endif
 #include <vector>
 #include <chrono>
 #include "peer_connection.h"
@@ -28,6 +31,7 @@
 #include "stream/OpenGL/GLVideoRenderer.hpp"
 #endif
 #include "stream/audio/AudioPipeline.hpp"
+#include "stream/audio/AudioInputPipeline.hpp"
 
 typedef struct json_t json_t;
 
@@ -44,6 +48,14 @@ struct VideoPerformanceCounters {
     uint64_t render_us_max = 0;
     size_t decode_queue_size = 0;
     size_t decode_queue_high_water = 0;
+    uint64_t decode_queue_drops = 0;
+};
+
+struct GamepadRumbleState {
+    uint8_t large_motor = 0;
+    uint8_t small_motor = 0;
+    uint16_t sequence = 0;
+    uint32_t updated_ms = 0;
 };
 
 struct StreamTransportHealth {
@@ -121,10 +133,22 @@ public:
     int get_network_rtt_ms() const;
     StreamNetworkCounters get_network_counters() const;
     StreamTransportHealth get_transport_health() const;
+    GamepadRumbleState get_gamepad_rumble() const;
+    void set_microphone_enabled(bool enabled);
+    bool is_microphone_enabled() const;
+    bool is_microphone_device_open() const;
+    int get_microphone_level() const;
+    uint32_t get_microphone_rate() const;
     std::string get_debug_info() const;
     std::string get_audio_debug_info() const;
     bool is_terminal() const { return peer_terminal_.load(std::memory_order_acquire); }
     void record_ui_event(const std::string& event);
+    void request_manual_keyframe() {
+        std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+        if (pc_ && peer_connection_get_state(pc_) == PEER_CONNECTION_COMPLETED) {
+            request_keyframe("user_menu");
+        }
+    }
 
 private:
     std::string signaling_url_;
@@ -152,12 +176,23 @@ private:
     std::atomic<int> rendered_video_width_ {0};
     std::atomic<int> rendered_video_height_ {0};
     std::unique_ptr<AudioPipeline> audio_;
+    std::unique_ptr<AudioInputPipeline> mic_;
+    std::atomic<bool> mic_enabled_{false};
+    std::atomic<uint64_t> mic_srtp_ok_{0};
+    std::atomic<uint64_t> mic_srtp_fail_{0};
     int decoder_setup_result_ = -1;
     bool decoder_fallback_used_ = false;
     bool auto_safe_mode_used_ = false;
     bool nvdec_marker_owned_ = false;
     std::string video_backend_name_ = "uninitialized";
+#ifdef __ORBIS__
+    static void* network_thread_entry(void* arg);
+    static void* decoder_thread_entry(void* arg);
+    pthread_t network_pthread_{};
+    bool network_pthread_active_ = false;
+#else
     std::thread network_thread_;
+#endif
     std::atomic<bool> network_running_ {false};
     std::atomic<bool> stop_requested_ {false};
     std::atomic<bool> peer_terminal_ {false};
@@ -172,7 +207,12 @@ private:
         std::chrono::steady_clock::time_point enqueued_at {};
         opennow::webrtc::DecodeRecoveryState::Generation generation = 0;
     };
+#ifdef __ORBIS__
+    pthread_t decoder_pthread_{};
+    bool decoder_pthread_active_ = false;
+#else
     std::thread decoder_thread_;
+#endif
     std::atomic<bool> decoder_running_ {false};
     opennow::webrtc::DecodeRecoveryState decoder_recovery_;
     mutable std::mutex decoder_queue_mutex_;
@@ -220,9 +260,16 @@ private:
     bool reliable_input_channel_requested_ = false;
     bool partial_input_channel_requested_ = false;
     bool input_ready_ = false;
+    std::atomic<bool> input_ready_atomic_{false};
+    // Empaquetado lock-free de vibracion DS4: [0..7]=lg, [8..15]=sm, [16..31]=seq, [32..63]=updated_ms
+    std::atomic<uint64_t> rumble_packed_{0};
+    uint32_t rumble_rx_count_ = 0;
     bool startup_control_sent_ = false;
     int datachannel_open_attempts_ = 0;
     int input_protocol_version_ = 2;
+    bool input_handshake_ack_pending_ = false;
+    bool input_handshake_ack_sent_ = false;
+    std::array<uint8_t, 4> input_handshake_echo_ {0x0e, 0x02, 0x03, 0x00};
     int partial_reliable_threshold_ms_ = 16;
     int input_heartbeat_tx_count_ = 0;
     int gamepad_tx_count_ = 0;
@@ -232,6 +279,19 @@ private:
     int consecutive_input_send_failures_ = 0;
     int mouse_tx_count_ = 0;
     std::array<uint16_t, 4> gamepad_sequences_ {1, 1, 1, 1};
+    struct LastGamepadReport {
+        bool valid = false;
+        uint16_t controller_bitmap = 0;
+        uint16_t buttons = 0;
+        uint8_t left_trigger = 0;
+        uint8_t right_trigger = 0;
+        int16_t lx = 0;
+        int16_t ly = 0;
+        int16_t rx = 0;
+        int16_t ry = 0;
+        std::chrono::steady_clock::time_point sent_at {};
+    };
+    std::array<LastGamepadReport, 4> last_gamepad_reports_ {};
     bool first_video_packet_logged_ = false;
     bool first_decoded_frame_logged_ = false;
     int last_logged_packet_count_ = 0;
@@ -265,6 +325,17 @@ private:
     uint32_t video_sr_rtp_timestamp_ = 0;
     bool have_video_sender_report_ = false;
     uint32_t last_rtp_access_units_dropped_ = 0;
+    int rtp_damage_burst_count_ = 0;
+    std::chrono::steady_clock::time_point rtp_damage_burst_started_at_ {};
+    std::chrono::steady_clock::time_point next_remb_at_ {};
+    uint32_t remb_current_kbps_ = 0;
+    uint32_t remb_last_rtp_packets_ = 0;
+    uint32_t remb_last_gaps_ = 0;
+    uint32_t remb_last_au_dropped_ = 0;
+    int remb_clean_ticks_ = 0;
+    int remb_ok_count_ = 0;
+    int remb_fail_count_ = 0;
+    bool signaling_reconnect_attempted_ = false;
 
     void handle_signaling_message(const std::string& msg);
     void setup_peer_connection();
@@ -291,6 +362,7 @@ private:
     void maybe_send_startup_control_messages();
     void send_datachannel_text(const std::string& label, const std::string& payload);
     int send_datachannel_binary(uint16_t sid, const std::string& label, const uint8_t* payload, size_t size);
+    void maybe_send_input_handshake_ack();
     void maybe_send_input_heartbeat();
     void maybe_activate_input();
     void maybe_request_startup_keyframe_retry();
@@ -298,5 +370,6 @@ private:
     void maybe_recover_rtp_damage();
     void log_stream_summary(const char* reason);
     void request_keyframe(const char* reason);
+    void send_microphone_opus(const uint8_t* data, size_t size);
     int next_ack_id();
 };

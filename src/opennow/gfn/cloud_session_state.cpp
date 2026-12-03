@@ -32,7 +32,7 @@ std::string SessionTraceHint()
     if (!StreamDiagnosticsEnabled())
         return "";
 #ifdef __ORBIS__
-    return "\nDetalles: /data/gfnps4/diagnostic.log";
+    return "\nDetalles: /data/p4ncloud/diagnostic.log";
 #else
     return "\nDetails: sdmc:/switch/SwitchNOW/session_trace.log";
 #endif
@@ -178,17 +178,17 @@ void ApplySeatSetupInfo(json_t* sess, SessionInfo& info)
     if (!seat_setup || !json_is_object(seat_setup))
         return;
 
-    json_t* queue_position = json_object_get(seat_setup, "queuePosition");
-    if (queue_position && json_is_integer(queue_position))
-        info.queue_position = json_integer_value(queue_position);
+    const int queue_position = WireInteger(json_object_get(seat_setup, "queuePosition"), -1);
+    if (queue_position >= 0)
+        info.queue_position = queue_position;
 
-    json_t* setup_step = json_object_get(seat_setup, "seatSetupStep");
-    if (setup_step && json_is_integer(setup_step))
-        info.seat_setup_step = static_cast<int>(json_integer_value(setup_step));
+    const int setup_step = WireInteger(json_object_get(seat_setup, "seatSetupStep"), -1);
+    if (setup_step >= 0)
+        info.seat_setup_step = setup_step;
 
-    json_t* setup_eta = json_object_get(seat_setup, "seatSetupEta");
-    if (setup_eta && json_is_integer(setup_eta))
-        info.seat_setup_eta_ms = static_cast<int>(json_integer_value(setup_eta));
+    const int setup_eta = WireInteger(json_object_get(seat_setup, "seatSetupEta"), -1);
+    if (setup_eta >= 0)
+        info.seat_setup_eta_ms = setup_eta;
 }
 
 namespace
@@ -250,6 +250,33 @@ std::string LoadActiveCloudSessionStreamingBaseUrl(
     }
 }
 
+void UpdateActiveCloudSessionStreamingBaseUrl(
+    const AuthSession& auth, const std::string& session_id, const std::string& base_url)
+{
+    const std::string normalized = server_location::NormalizeStreamingBaseUrl(base_url);
+    if (normalized.empty())
+        return;
+
+    const std::string body = ReadTextFile(GetActiveCloudSessionPath());
+    if (body.empty())
+        return;
+
+    try
+    {
+        JsonPtr root = LoadJson(body);
+        if (GetString(root.get(), "user_id") != auth.user.user_id ||
+            GetString(root.get(), "session_id") != session_id ||
+            GetString(root.get(), "streaming_base_url") == normalized)
+            return;
+        json_object_set_new(root.get(), "streaming_base_url", json_string(normalized.c_str()));
+        WriteJsonToFile(GetActiveCloudSessionPath(), root.get());
+    }
+    catch (const std::exception& e)
+    {
+        AppendAuthLog("session: unable to update CloudMatch control endpoint error=" + std::string(e.what()));
+    }
+}
+
 std::string ResolveConfiguredStreamingBaseUrl(const AuthSession& session)
 {
     const StreamSettings settings = LoadStreamSettings();
@@ -305,6 +332,9 @@ std::string SessionInfoTraceSummary(const SessionInfo& info)
         << " seatSetupStep=" << info.seat_setup_step
         << " seatSetupEtaMs=" << info.seat_setup_eta_ms
         << " appPatching=" << (info.app_patching ? 1 : 0)
+        << " adsPending=" << (info.ads_pending ? 1 : 0)
+        << " adIds=" << info.queue_ad_ids.size()
+        << " controlBase=" << info.streaming_base_url
         << " serverIp=" << info.server_ip
         << " signalingUrl=" << info.signaling_url
         << " media=" << info.media_ip << ":" << info.media_port

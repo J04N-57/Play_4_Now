@@ -3,10 +3,10 @@
 # QUE SON LAS PRUEBAS DE HOST
 # ---------------------------
 # Son programas que se compilan y ejecutan EN EL PC, no en la PS4. Sirven para verificar la LOGICA que
-# no depende del hardware: la rejilla del menu, el parseo de JSON, el QR. Corren en segundos y no
-# necesitan consola, asi que se pueden ejecutar en cada build.
+# no depende del hardware: la rejilla del menu, el parseo de JSON, el QR, el teclado virtual y el menu
+# lateral. Corren en segundos y no necesitan consola, asi que se pueden ejecutar en cada build.
 #
-# POR QUE `-static`
+# POR QUE -static
 # ----------------
 # Los ejecutables de mingw necesitan sus DLLs en el PATH, que no lo estan. Con enlazado estatico el
 # binario es autonomo y se ejecuta siempre. Sin esto, la prueba muere con 0xC0000135
@@ -14,8 +14,7 @@
 #
 # USO
 # ---
-#     pwsh -File scripts/run-host-tests.ps1
-#
+# pwsh -File scripts/run-host-tests.ps1
 # Devuelve 0 si todas pasan, 1 si alguna falla.
 
 $ErrorActionPreference = 'Stop'
@@ -23,8 +22,11 @@ $root = Split-Path -Parent $PSScriptRoot
 
 # El compilador de host: el de x86_64 (NO el i686, que es para el toolchain de 32 bits).
 $clang = Get-ChildItem (Join-Path $root 'tools') -Recurse -File -Filter 'clang++.exe' -ErrorAction SilentlyContinue |
-         Where-Object { $_.FullName -notmatch 'i686' } | Select-Object -First 1
-if (-not $clang) { throw 'No se encontro clang++ de host en tools/' }
+    Where-Object { $_.FullName -notmatch 'i686' } |
+    Select-Object -First 1
+if (-not $clang) {
+    throw 'No se encontro clang++ de host en tools/'
+}
 
 $outDir = Join-Path $root 'build\host-tests'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -34,40 +36,41 @@ $env:TMP = Join-Path $root 'build\tmp'
 $env:TEMP = $env:TMP
 New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
 
-# Cada prueba: nombre visible y fichero fuente.
-#
-# OJO CON LA ESTRUCTURA: un array de arrays en PowerShell se APLANA, asi que `$t[0]` devolvia el primer
-# CARACTER en lugar del primer elemento (salio "[FALTA] R"). Se usan objetos con nombre de campo, que
-# no tienen ese problema.
 $tests = @(
     [pscustomobject]@{ Name = 'Rejilla y navegacion del centro de juego'; File = 'ps4_menu_grid_test.cpp' }
-    # La segunda prueba necesita ademas `color_simd.cpp` (el conversor vive ahi). Se declara su fuente
-    # extra en `Extra`; las pruebas que no la necesiten lo dejan vacio.
     [pscustomobject]@{
         Name  = 'Conversor de color de la ruta de video (NV12/YUV420P -> BGRA)'
         File  = 'video_color_path_test.cpp'
         Extra = 'src\opennow\stream\color_simd.cpp'
     }
-    # Esta no necesita `color_simd.cpp`: comprueba la LOGICA DEL DESTINO (que el video se estire
-    # siempre al lienzo y no al tamanio del frame). Es la prueba que impide que vuelva el fallo del
-    # video encogido en la esquina con la resolucion dinamica de GeForce NOW.
     [pscustomobject]@{ Name = 'Blit del video: 1:1 con escalado en la conversion'; File = 'video_destination_test.cpp' }
-    # Esta comprueba que el blit del MENU EN PARTIDA no escribe fuera del framebuffer. Usa canarios
-    # alrededor del buffer en vez de calcular indices a mano: un byte de canario cambiado es prueba de
-    # escritura fuera, sin depender de que la aritmetica del test sea correcta.
     [pscustomobject]@{ Name = 'Blit del menu en partida: sin escrituras fuera del framebuffer'; File = 'menu_overlay_clip_test.cpp' }
-    # ESTA ES LA PRUEBA DEL ERROR DE LA v4.15, y por eso existe.
-    #
-    # En la v4.15 sustitui `SDL_RenderCopy` por un `memcpy` por filas razonando que "el orden de bytes ya
-    # era el correcto". **Era falso**: `SDL_RenderCopy` **convertia** de formato, y esa conversion era la
-    # que dejaba los bytes en el orden que el driver necesita. El usuario lo vio en pantalla (colores
-    # alterados).
-    #
-    # La correccion deshace el intercambio R<->B dentro de la copia, con SSE2. **Razonar sobre rotaciones
-    # de bits es justo lo que ha estado mal varias veces en este proyecto**, asi que aqui se comprueba
-    # byte a byte contra una referencia escalar escrita de otra forma, con el camino vectorizado y el de
-    # cola, y con la propiedad de que la rotacion es su propia inversa.
     [pscustomobject]@{ Name = 'Copia por filas: rotacion R<->B exacta (SSE2 vs referencia)'; File = 'video_row_swap_test.cpp' }
+    [pscustomobject]@{
+        Name  = 'Interfaz modular Play 4 Now (Biblioteca PSBox, Tienda, Configuracion, Giroscopio DS4, Menu lateral y Teclado virtual v1.27)'
+        File  = 'ui_canvas_test.cpp'
+        Extra = @(
+            'src\ps4\ui\ui_canvas.cpp',
+            'src\ps4\ui\ui_font.cpp',
+            'src\ps4\ui\ui_pad_icons.cpp',
+            'src\ps4\ui\ui_topbar.cpp',
+            'src\ps4\ui\ui_image_decode.cpp',
+            'src\ps4\ui\ui_image_cache.cpp',
+            'src\ps4\ui\ui_profile_menu.cpp',
+            'src\ps4\ui\ui_library_view.cpp',
+            'src\ps4\ui\ui_store_view.cpp',
+            'src\ps4\ui\ui_search_view.cpp',
+            'src\ps4\ui\ui_settings_view.cpp',
+            'src\ps4\ui\ui_stream_menu.cpp',
+            'src\ps4\ui\ui_launch_overlay.cpp',
+            'src\ps4\ui\ui_about_view.cpp',
+            'src\ps4\ui\ui_account_view.cpp',
+            'src\ps4\ui\ui_game_detail_view.cpp',
+            'src\ps4\ui\ui_stats_hud.cpp',
+            'src\ps4\ui\ui_virtual_keyboard.cpp',
+            'src\ps4\gyro_aim.cpp'
+        )
+    }
 )
 
 $fail = 0
@@ -83,12 +86,14 @@ foreach ($t in $tests) {
         continue
     }
     $exe = Join-Path $outDir ([System.IO.Path]::GetFileNameWithoutExtension($t.File) + '.exe')
-    # Fuentes adicionales opcionales (por ejemplo color_simd.cpp para la prueba del conversor).
     $extraSources = @()
     if ($t.PSObject.Properties.Name -contains 'Extra' -and $t.Extra) {
-        $extraSources += (Join-Path $root $t.Extra)
+        foreach ($ex in @($t.Extra)) {
+            $extraSources += (Join-Path $root $ex)
+        }
     }
-    & $clang.FullName '-std=c++20' '-O1' '-static' '-I' $root $src $extraSources '-o' $exe 2>&1 | ForEach-Object { Write-Host ("      {0}" -f $_) }
+    & $clang.FullName '-std=c++20' '-O1' '-static' '-I' $root $src $extraSources '-o' $exe 2>&1 |
+        ForEach-Object { Write-Host ("      {0}" -f $_) }
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
         Write-Host ("    [FALLO] {0}: no compila" -f $name) -ForegroundColor Red
         $fail++

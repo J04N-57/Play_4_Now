@@ -281,7 +281,8 @@ void rtp_encoder_init(RtpEncoder* rtp_encoder, MediaCodec codec, RtpOnPacket on_
     case CODEC_OPUS:
       rtp_encoder->type = PT_OPUS;
       rtp_encoder->ssrc = SSRC_OPUS;
-      rtp_encoder->timestamp_increment = CONFIG_AUDIO_DURATION * 48000 / 1000;
+      /* v1.26.7: NVIDIA negocia ptime=10 / mic.frameSize=10 (480 muestras @ 48 kHz) */
+      rtp_encoder->timestamp_increment = 480;
       rtp_encoder->encode_func = rtp_encoder_encode_generic;
       break;
     default:
@@ -658,6 +659,7 @@ void rtp_decoder_init(RtpDecoder* rtp_decoder, MediaCodec codec, RtpOnPacket on_
         rtp_decoder->au_capacity = 0;
         break;
       }
+      rtp_decoder->reorder_max_hold_ms = RTP_REORDER_MAX_HOLD_MS;
       rtp_decoder->decode_func = rtp_decode_h264;
       break;
     case CODEC_PCMA:
@@ -726,6 +728,8 @@ static void rtp_decoder_update_gap_timer(RtpDecoder* rtp_decoder, uint32_t now_m
   if (rtp_decoder->reorder_buffered_packets == 0 ||
       rtp_decoder_expected_packet_buffered(rtp_decoder)) {
     rtp_decoder->reorder_gap_active = 0;
+    if (rtp_decoder->reorder_buffered_packets == 0)
+      rtp_decoder->reorder_highest_sequence = rtp_decoder->reorder_expected_sequence;
     return;
   }
   if (!rtp_decoder->reorder_gap_active) {
@@ -734,20 +738,34 @@ static void rtp_decoder_update_gap_timer(RtpDecoder* rtp_decoder, uint32_t now_m
   }
 }
 
+void rtp_decoder_set_max_hold_ms(RtpDecoder* rtp_decoder, uint32_t max_hold_ms) {
+  if (!rtp_decoder)
+    return;
+  if (max_hold_ms < 60u)
+    max_hold_ms = 60u;
+  else if (max_hold_ms > 260u)
+    max_hold_ms = 260u;
+  rtp_decoder->reorder_max_hold_ms = max_hold_ms;
+}
+
 static void rtp_decoder_expire_gap(RtpDecoder* rtp_decoder, uint32_t now_ms) {
+  const uint32_t max_hold_ms =
+      rtp_decoder->reorder_max_hold_ms > 0 ? rtp_decoder->reorder_max_hold_ms : RTP_REORDER_MAX_HOLD_MS;
   if (!rtp_decoder->reorder_gap_active ||
-      (uint32_t)(now_ms - rtp_decoder->reorder_gap_started_ms) < RTP_REORDER_MAX_HOLD_MS) {
+      (uint32_t)(now_ms - rtp_decoder->reorder_gap_started_ms) < max_hold_ms) {
     return;
   }
 
-  while (rtp_decoder->reorder_buffered_packets > 0) {
-    rtp_decoder_drain_reorder_buffer(rtp_decoder);
-    if (rtp_decoder->reorder_buffered_packets == 0)
-      break;
-    if (rtp_decoder_expected_packet_buffered(rtp_decoder))
-      continue;
+  // v1.15: saltar SOLO el hueco vencido actual hasta el siguiente paquete ya presente
+  // en el buffer y drenar la racha contigua. No barrer huecos mas recientes que aun
+  // pueden recuperarse por NACK.
+  size_t skipped = 0;
+  while (rtp_decoder->reorder_buffered_packets > 0 &&
+         !rtp_decoder_expected_packet_buffered(rtp_decoder) &&
+         skipped < RTP_REORDER_WINDOW) {
     rtp_decoder->reorder_expected_sequence++;
     rtp_decoder->forced_sequence_skips++;
+    skipped++;
   }
   rtp_decoder_drain_reorder_buffer(rtp_decoder);
   rtp_decoder->reorder_gap_active = 0;
@@ -770,6 +788,9 @@ static int rtp_decoder_decode_reordered(RtpDecoder* rtp_decoder, const uint8_t* 
   if (!rtp_decoder->reorder_has_expected_sequence) {
     rtp_decoder->reorder_has_expected_sequence = 1;
     rtp_decoder->reorder_expected_sequence = sequence;
+    rtp_decoder->reorder_highest_sequence = sequence;
+  } else if ((int16_t)(sequence - rtp_decoder->reorder_highest_sequence) > 0) {
+    rtp_decoder->reorder_highest_sequence = sequence;
   }
 
   int16_t distance = (int16_t)(sequence - rtp_decoder->reorder_expected_sequence);
@@ -823,3 +844,4 @@ int rtp_decoder_decode(RtpDecoder* rtp_decoder, const uint8_t* buf, size_t size)
 
   return rtp_decoder->decode_func(rtp_decoder, (uint8_t*)buf, size);
 }
+

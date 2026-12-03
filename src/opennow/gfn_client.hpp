@@ -4,6 +4,7 @@
 #include "models.hpp"
 
 #include <functional>
+#include <map>
 #include <stdexcept>
 #include <vector>
 
@@ -20,6 +21,9 @@ class GfnClient
 {
   public:
     GfnClient();
+
+    static void SetCatalogLocale(const std::string& locale);
+    static std::string CatalogLocale();
 
     std::vector<LoginProvider> FetchLoginProviders() const;
     std::vector<PublicGame> FetchPublicGames() const;
@@ -51,6 +55,7 @@ class GfnClient
                              const std::string& launch_store = "",
                              const std::string& internal_title = "") const;
     SessionInfo PollSession(AuthSession& session, const std::string& session_id) const;
+    std::vector<SessionInfo> FetchActiveSessions(AuthSession& session) const;
     void StopSession(AuthSession& session, const std::string& session_id) const;
     void CleanupStaleCloudSession(AuthSession& session) const;
 
@@ -71,6 +76,17 @@ class GfnClient
         "NVIDIACEFClient/HEAD/debb5919f6 GFN-PC/2.0.80.173";
 
   private:
+    void AnswerQueueAds(
+        AuthSession& session, SessionInfo& info,
+        std::vector<std::string> headers, const std::string& proxy_url) const;
+
+    mutable std::string ad_session_key_;
+    mutable std::map<std::string, int> ad_attempts_;
+    mutable int ad_pending_polls_ = 0;
+    mutable int poll_count_ = 0;
+    mutable int last_logged_queue_position_ = -1;
+    mutable int last_logged_status_ = -999;
+    mutable bool last_logged_ads_pending_ = false;
     HttpClient http_client_;
     std::string client_id_;
 };

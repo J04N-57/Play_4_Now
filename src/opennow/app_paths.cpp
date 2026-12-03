@@ -7,13 +7,13 @@ namespace opennow
 {
 const std::string& AppHomePath()
 {
-    static const std::string path = "/data/gfnps4";
+    static const std::string path = "/data/p4ncloud";
     return path;
 }
 
 const std::string& LegacyAppHomePath()
 {
-    static const std::string path = "/data/gfnps4";
+    static const std::string path = "/data/p4ncloud";
     return path;
 }
 

@@ -94,17 +94,25 @@ struct GameVariant
     bool library_selected = false;
 };
 
+inline constexpr std::uint8_t kControlFlagGamepad       = 0x01u;
+inline constexpr std::uint8_t kControlFlagKeyboardMouse = 0x02u;
+
 struct PublicGame
 {
     std::string id;
     std::string uuid;
     std::string launch_app_id;
     std::string title;
+    std::string description;
     std::string store;
     std::string publisher;
     std::string image_url;
+    std::string hero_image_url;
+    std::string store_url;
     std::string membership_tier_label;
+    std::vector<std::string> genres;
     bool is_in_library = false;
+    std::uint8_t supported_controls = 0;
     std::vector<GameVariant> variants;
 };
 
@@ -124,9 +132,13 @@ struct GameInfo
     std::string description;
     std::string publisher;
     std::string image_url;
+    std::string hero_image_url;
+    std::string store_url;
     std::string membership_tier_label;
+    std::vector<std::string> genres;
     std::string last_played;
     bool is_in_library          = false;
+    std::uint8_t supported_controls = 0;
     size_t selected_variant_index = 0;
     std::vector<std::string> available_stores;
     std::vector<GameVariant> variants;
@@ -149,12 +161,19 @@ struct StreamRegion
 struct SessionInfo
 {
     std::string session_id;
+    std::string app_id;
     int status = 0;
     int queue_position = 0;
     int seat_setup_step = -1;
     int seat_setup_eta_ms = 0;
     bool app_patching = false;
-    
+
+    // CloudMatch queue-ad state and the trusted base URL returned by the
+    // session control descriptor. These are separate from WebRTC endpoints.
+    std::string streaming_base_url;
+    std::vector<std::string> queue_ad_ids;
+    bool ads_pending = false;
+
     // WebRTC / GFN Streaming details
     std::string session_token;
     std::string server_ip;

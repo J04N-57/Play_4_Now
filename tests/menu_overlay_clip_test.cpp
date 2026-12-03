@@ -69,14 +69,15 @@ static const size_t kCanaryBytes = 64 * 1024;
 struct BlitResult { size_t corrompidos; long escritos; };
 
 static BlitResult EjecutarBlitConCanarios(int width, int height, int pitch,
-                                          int box_w, int box_h) {
+                                          int box_w, int box_h,
+                                          int pos_x = -1, int pos_y = -1) {
     BlitResult res{0, 0};
     const size_t fbBytes = static_cast<size_t>(pitch) * height;
     std::vector<unsigned char> buf(kCanaryBytes + fbBytes + kCanaryBytes, kCanary);
     unsigned char* fb = buf.data() + kCanaryBytes;      // inicio del framebuffer logico
 
-    const int box_x = (width - box_w) / 2;
-    const int box_y = (height - box_h) / 2;
+    const int box_x = (pos_x >= 0) ? pos_x : (width - box_w) / 2;
+    const int box_y = (pos_y >= 0) ? pos_y : (height - box_h) / 2;
 
     // Se aplica SIEMPRE el recorte corregido: es el codigo que se esta verificando.
     Clip c{};
@@ -180,6 +181,27 @@ int main() {
         char det[128];
         std::snprintf(det, sizeof(det), "%d de %d casos corrompieron canarios", fallos, casos);
         Check("ninguna de las geometrias del barrido escribe fuera", fallos == 0, det);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 4. Panel lateral anclado a la izquierda (v1.22: 580x1040 en 1080p y 392x692 en 720p)
+    // ---------------------------------------------------------------------------------------------
+    std::printf("\n  4. Panel lateral anclado (v1.22) en 1080p, 720p y recorte extremo\n");
+    {
+        const BlitResult r1080 = EjecutarBlitConCanarios(1920, 1080, 1920 * 4, 580, 1040, 20, 20);
+        Check("panel lateral 580x1040 en 1920x1080 @(20,20) no toca canarios",
+              r1080.corrompidos == 0 && r1080.escritos == static_cast<long>(580) * 1040 * 4,
+              std::to_string(r1080.corrompidos) + " bytes corrompidos");
+
+        const BlitResult r720 = EjecutarBlitConCanarios(1280, 720, 1280 * 4, 392, 692, 14, 14);
+        Check("panel lateral 392x692 en 1280x720 @(14,14) no toca canarios",
+              r720.corrompidos == 0 && r720.escritos == static_cast<long>(392) * 692 * 4,
+              std::to_string(r720.corrompidos) + " bytes corrompidos");
+
+        const BlitResult rClip = EjecutarBlitConCanarios(640, 480, 640 * 4, 580, 1040, 200, 20);
+        Check("panel lateral desplazado que excede ancho/alto en 640x480 no toca canarios",
+              rClip.corrompidos == 0 && rClip.escritos > 0,
+              std::to_string(rClip.corrompidos) + " bytes corrompidos");
     }
 
     std::printf("\n  ---------------------------------------------\n");

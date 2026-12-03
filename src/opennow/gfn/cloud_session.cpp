@@ -13,6 +13,61 @@ namespace opennow
 using namespace gfn::detail;
 using namespace gfn::cloud_session;
 
+namespace
+{
+
+std::string ExtractSessionAppId(json_t* sess)
+{
+    if (!sess || !json_is_object(sess))
+        return {};
+    json_t* req = json_object_get(sess, "sessionRequestData");
+    if (req && json_is_object(req))
+    {
+        json_t* ext = json_object_get(req, "externalAppId");
+        if (ext && json_is_string(ext) && json_string_value(ext)[0] != '\0')
+            return json_string_value(ext);
+        json_t* app = json_object_get(req, "appId");
+        if (app && json_is_integer(app))
+            return std::to_string(json_integer_value(app));
+        if (app && json_is_string(app) && json_string_value(app)[0] != '\0')
+            return json_string_value(app);
+    }
+    json_t* app = json_object_get(sess, "appId");
+    if (app && json_is_integer(app))
+        return std::to_string(json_integer_value(app));
+    if (app && json_is_string(app))
+        return json_string_value(app);
+    return {};
+}
+
+bool ParseSessionObjectToInfo(json_t* sess, const std::string& fallback_base_url, SessionInfo& out)
+{
+    if (!sess || !json_is_object(sess))
+        return false;
+    json_t* s_id = json_object_get(sess, "sessionId");
+    if (!s_id || !json_is_string(s_id) || json_string_value(s_id)[0] == '\0')
+        return false;
+
+    out = SessionInfo{};
+    out.session_id = json_string_value(s_id);
+    out.app_id = ExtractSessionAppId(sess);
+    json_t* status = json_object_get(sess, "status");
+    if (status)
+        out.status = ParseSessionStatus(status);
+    json_t* qp = json_object_get(sess, "queuePosition");
+    if (qp && json_is_integer(qp))
+        out.queue_position = static_cast<int>(json_integer_value(qp));
+    ApplySeatSetupInfo(sess, out);
+    ApplySessionNetworkInfo(sess, out);
+    ApplyQueueAdInfo(sess, out);
+    out.streaming_base_url = ResolveSessionControlBaseUrl(sess, fallback_base_url);
+    if (out.streaming_base_url.empty())
+        out.streaming_base_url = fallback_base_url;
+    return true;
+}
+
+} // namespace
+
 SessionInfo GfnClient::StartSession(AuthSession& session, const std::string& launch_app_id,
                                     const std::string& launch_store,
                                     const std::string& internal_title) const
@@ -75,9 +130,9 @@ SessionInfo GfnClient::StartSession(AuthSession& session, const std::string& lau
         "Content-Type: application/json",
         "nv-client-id: " + client_id_,
         "nv-browser-type: CHROME",
-        "nv-client-streamer: NVIDIA-CLASSIC",
-        "nv-client-type: NATIVE",
-        "nv-client-version: 2.0.80.173",
+        "nv-client-streamer: WEBRTC",
+        "nv-client-type: BROWSER",
+        "nv-client-version: " + std::string(kBrowserClientVersion),
         "nv-device-make: UNKNOWN",
         "nv-device-model: UNKNOWN",
         "nv-device-os: WINDOWS",
@@ -132,14 +187,14 @@ SessionInfo GfnClient::StartSession(AuthSession& session, const std::string& lau
     AppendSessionTraceLog("START headers:\n" + HeadersForTrace(headers));
     AppendSessionTraceLog("START request body:\n" + JsonForTrace(body));
 
-    HttpResponse response = http_client_.Post(url, kUserAgent, headers, body, proxy_url);
+    HttpResponse response = http_client_.Post(url, kBrowserUserAgent, headers, body, proxy_url);
     if (response.status_code == 401)
     {
         session = ForceRefreshSavedSession(session);
         jwt_token = ResolveSessionJwt(session);
         headers[0] = "Authorization: GFNJWT " + jwt_token;
         AppendSessionTraceLog("START authorization rejected; refreshed token and retrying once");
-        response = http_client_.Post(url, kUserAgent, headers, body, proxy_url);
+        response = http_client_.Post(url, kBrowserUserAgent, headers, body, proxy_url);
     }
     AppendSessionTraceLog("START response HTTP " + std::to_string(response.status_code));
     AppendSessionTraceLog("START response body:\n" + JsonForTrace(response.body));
@@ -185,6 +240,8 @@ SessionInfo GfnClient::StartSession(AuthSession& session, const std::string& lau
         json_t* s_id = json_object_get(sess, "sessionId");
         if (s_id && json_is_string(s_id))
             info.session_id = json_string_value(s_id);
+        info.app_id = ExtractSessionAppId(sess);
+        if (info.app_id.empty()) info.app_id = launch_app_id;
 
         json_t* status = json_object_get(sess, "status");
         if (status)
@@ -197,13 +254,20 @@ SessionInfo GfnClient::StartSession(AuthSession& session, const std::string& lau
         ApplySeatSetupInfo(sess, info);
 
         ApplySessionNetworkInfo(sess, info);
+        ApplyQueueAdInfo(sess, info);
+        info.streaming_base_url = ResolveSessionControlBaseUrl(sess, streaming_base_url);
     }
 
-    // Check root for queuePosition
-    json_t* root_qp = json_object_get(root.get(), "queuePosition");
-    if (root_qp && json_is_integer(root_qp)) {
-        info.queue_position = json_integer_value(root_qp);
-    }
+    // CloudMatch sometimes places this field at the root. Preserve that
+    // compatibility, but trace both sources so future queue jumps are auditable.
+    const int start_session_queue = WireInteger(json_object_get(sess, "queuePosition"), -1);
+    const int start_seat_queue = WireInteger(
+        json_object_get(json_object_get(sess, "seatSetupInfo"), "queuePosition"), -1);
+    const int start_root_queue = WireInteger(json_object_get(root.get(), "queuePosition"), -1);
+    if (start_root_queue >= 0)
+        info.queue_position = start_root_queue;
+    if (info.streaming_base_url.empty())
+        info.streaming_base_url = streaming_base_url;
 
     if (info.session_id.empty()) {
         AppendSessionTraceLog("START failed: session ID missing after successful response");
@@ -213,8 +277,22 @@ SessionInfo GfnClient::StartSession(AuthSession& session, const std::string& lau
     if (app_patching)
         AppendSessionTraceLog("START pending reason=app_patching; polling created session");
     RememberActiveCloudSession(
-        session, info.session_id, launch_app_id, streaming_base_url);
+        session, info.session_id, launch_app_id, info.streaming_base_url);
+    AppendSessionTraceLog(
+        "START queue_sources session=" + std::to_string(start_session_queue) +
+        " seatSetup=" + std::to_string(start_seat_queue) +
+        " root=" + std::to_string(start_root_queue) +
+        " selected=" + std::to_string(info.queue_position));
     AppendSessionTraceLog("START parsed: " + SessionInfoTraceSummary(info));
+    try
+    {
+        AnswerQueueAds(session, info, headers, proxy_url);
+    }
+    catch (...)
+    {
+        try { StopSession(session, info.session_id); } catch (...) {}
+        throw;
+    }
     return info;
 }
 
@@ -234,9 +312,9 @@ SessionInfo GfnClient::PollSession(AuthSession& session, const std::string& sess
         "Authorization: GFNJWT " + jwt_token,
         "nv-client-id: " + client_id_,
         "nv-browser-type: CHROME",
-        "nv-client-streamer: NVIDIA-CLASSIC",
-        "nv-client-type: NATIVE",
-        "nv-client-version: 2.0.80.173",
+        "nv-client-streamer: WEBRTC",
+        "nv-client-type: BROWSER",
+        "nv-client-version: " + std::string(kBrowserClientVersion),
         "nv-device-make: UNKNOWN",
         "nv-device-model: UNKNOWN",
         "nv-device-os: WINDOWS",
@@ -249,14 +327,14 @@ SessionInfo GfnClient::PollSession(AuthSession& session, const std::string& sess
     // headers and the full JSON response on every successful poll: on PS4 this
     // caused hundreds of file opens/flushes and made the diagnostic itself a
     // source of stalls. Keep detailed bodies for error branches only.
-    HttpResponse response = http_client_.Get(url, kUserAgent, headers, proxy_url);
+    HttpResponse response = http_client_.Get(url, kBrowserUserAgent, headers, proxy_url);
     if (response.status_code == 401)
     {
         session = ForceRefreshSavedSession(session);
         jwt_token = ResolveSessionJwt(session);
         headers[0] = "Authorization: GFNJWT " + jwt_token;
         AppendSessionTraceLog("POLL authorization rejected; refreshed token and retrying once");
-        response = http_client_.Get(url, kUserAgent, headers, proxy_url);
+        response = http_client_.Get(url, kBrowserUserAgent, headers, proxy_url);
     }
     JsonPtr root(nullptr, &json_decref);
     try {
@@ -302,33 +380,335 @@ SessionInfo GfnClient::PollSession(AuthSession& session, const std::string& sess
     SessionInfo info;
     info.session_id = session_id;
     info.app_patching = app_patching;
+    info.streaming_base_url = streaming_base_url;
     CollectIceServersFromObject(root.get(), info);
 
     json_t* sess = json_object_get(root.get(), "session");
     if (sess)
     {
+        info.app_id = ExtractSessionAppId(sess);
         json_t* status = json_object_get(sess, "status");
         if (status)
             info.status = ParseSessionStatus(status);
 
-        json_t* qp = json_object_get(sess, "queuePosition");
-        if (qp && json_is_integer(qp))
-            info.queue_position = json_integer_value(qp);
-
+        info.queue_position = WireInteger(json_object_get(sess, "queuePosition"), 0);
         ApplySeatSetupInfo(sess, info);
-
         ApplySessionNetworkInfo(sess, info);
+        ApplyQueueAdInfo(sess, info);
+        info.streaming_base_url = ResolveSessionControlBaseUrl(sess, streaming_base_url);
+    }
+    else
+    {
+        AppendSessionTraceLog("POLL response missing session object");
+        throw std::runtime_error("PollSession returned no session object" + SessionTraceHint());
     }
 
-    // Sometimes queuePosition is at the root level!
-    json_t* root_qp = json_object_get(root.get(), "queuePosition");
-    if (root_qp && json_is_integer(root_qp)) {
-        info.queue_position = json_integer_value(root_qp);
+    const int session_queue = WireInteger(json_object_get(sess, "queuePosition"), -1);
+    const int seat_queue = WireInteger(
+        json_object_get(json_object_get(sess, "seatSetupInfo"), "queuePosition"), -1);
+    const int root_queue = WireInteger(json_object_get(root.get(), "queuePosition"), -1);
+    if (root_queue >= 0)
+        info.queue_position = root_queue;
+    if (info.streaming_base_url.empty())
+        info.streaming_base_url = streaming_base_url;
+
+    UpdateActiveCloudSessionStreamingBaseUrl(session, session_id, info.streaming_base_url);
+
+    const int poll_number = ++poll_count_;
+    const bool notable = poll_number == 1 || poll_number % 10 == 0 ||
+        info.status != last_logged_status_ || info.queue_position != last_logged_queue_position_ ||
+        info.ads_pending != last_logged_ads_pending_ || !info.queue_ad_ids.empty() || info.status >= 2;
+    if (notable)
+    {
+        AppendSessionTraceLog(
+            "POLL_DIAG poll=" + std::to_string(poll_number) +
+            " status=" + std::to_string(info.status) +
+            " queue.session=" + std::to_string(session_queue) +
+            " queue.seatSetup=" + std::to_string(seat_queue) +
+            " queue.root=" + std::to_string(root_queue) +
+            " queue.selected=" + std::to_string(info.queue_position) +
+            " adsPending=" + std::to_string(info.ads_pending ? 1 : 0) +
+            " adIds=" + std::to_string(info.queue_ad_ids.size()) +
+            " controlBase=" + info.streaming_base_url +
+            " signaling=" + (info.signaling_url.empty() ? "missing" : "valid") +
+            " media=" + (info.media_ip.empty() ? "missing" : info.media_ip) +
+            ":" + std::to_string(info.media_port));
+        // v1.22.2: volcar el JSON completo solo en el primer sondeo, al aparecer anuncios
+        // o al cambiar a estado listo (status >= 2), evitando saturar diagnostic.log en cola.
+        if (poll_number == 1 || !info.queue_ad_ids.empty() ||
+            (info.status >= 2 && info.status != last_logged_status_))
+            AppendSessionTraceLog("POLL response body:\n" + JsonForTrace(response.body));
+        last_logged_status_ = info.status;
+        last_logged_queue_position_ = info.queue_position;
+        last_logged_ads_pending_ = info.ads_pending;
     }
 
     if (app_patching)
         AppendSessionTraceLog("POLL pending reason=app_patching");
+
+    AnswerQueueAds(session, info, headers, proxy_url);
+    AppendSessionTraceLog("POLL parsed: " + SessionInfoTraceSummary(info));
     return info;
+}
+
+void GfnClient::AnswerQueueAds(
+    AuthSession& session, SessionInfo& info,
+    std::vector<std::string> headers, const std::string& proxy_url) const
+{
+    if (info.status > 3 && info.status != 6)
+        return;
+
+    const std::string key = session.user.user_id + ":" + info.session_id;
+    if (ad_session_key_ != key)
+    {
+        ad_session_key_ = key;
+        ad_attempts_.clear();
+        ad_pending_polls_ = 0;
+        poll_count_ = 0;
+        last_logged_queue_position_ = -1;
+        last_logged_status_ = -999;
+        last_logged_ads_pending_ = false;
+    }
+
+    for (const std::string& id : info.queue_ad_ids)
+    {
+        if (ad_attempts_.size() >= 32 && ad_attempts_.find(id) == ad_attempts_.end())
+            throw std::runtime_error("NVIDIA returned too many queue ads.");
+        ad_attempts_.try_emplace(id, 0);
+    }
+
+    bool pending = info.ads_pending && ad_attempts_.empty();
+    const std::string base_url = info.streaming_base_url.empty()
+        ? ResolveConfiguredStreamingBaseUrl(session) : info.streaming_base_url;
+
+    for (auto& entry : ad_attempts_)
+    {
+        const std::string& id = entry.first;
+        int& attempts = entry.second;
+        if (attempts < 0)
+            continue;
+        if (attempts >= 3)
+            throw std::runtime_error("Unable to report unsupported NVIDIA queue ad playback. Please try again.");
+
+        ++attempts;
+        const std::string body = BuildQueueAdCancellationBody(id);
+        const std::string url = base_url + "v2/session/" + info.session_id;
+        HttpResponse response;
+        try
+        {
+            AppendSessionTraceLog("QUEUEAD report begin adId=" + id + " attempt=" + std::to_string(attempts));
+            response = http_client_.Request("PUT", url, kBrowserUserAgent, headers, body, proxy_url);
+        }
+        catch (const std::exception& ex)
+        {
+            AppendSessionTraceLog("QUEUEAD transport error=" + std::string(ex.what()));
+            pending = true;
+            break;
+        }
+
+        if (response.status_code == 401)
+        {
+            session = ForceRefreshSavedSession(session);
+            headers[0] = "Authorization: GFNJWT " + ResolveSessionJwt(session);
+            try
+            {
+                response = http_client_.Request("PUT", url, kBrowserUserAgent, headers, body, proxy_url);
+            }
+            catch (const std::exception& ex)
+            {
+                AppendSessionTraceLog("QUEUEAD retry transport error=" + std::string(ex.what()));
+                pending = true;
+                break;
+            }
+        }
+
+        AppendSessionTraceLog("QUEUEAD response HTTP " + std::to_string(response.status_code) +
+            " bytes=" + std::to_string(response.body.size()));
+        if (CloudMatchResponseSucceeded(response))
+        {
+            attempts = -1;
+            AppendSessionTraceLog("QUEUEAD reported unsupported playback adId=" + id);
+            continue;
+        }
+        if (response.status_code >= 400 && response.status_code < 500 && response.status_code != 429)
+            throw std::runtime_error("NVIDIA rejected queue-ad cancellation (HTTP " +
+                std::to_string(response.status_code) + ").");
+
+        pending = true;
+        break;
+    }
+
+    const bool outstanding = std::any_of(ad_attempts_.begin(), ad_attempts_.end(),
+        [](const auto& item) { return item.second >= 0; });
+    info.ads_pending = pending || outstanding;
+    if (std::any_of(ad_attempts_.begin(), ad_attempts_.end(),
+        [](const auto& item) { return item.second >= 3; }))
+        throw std::runtime_error("Unable to report unsupported NVIDIA queue ad playback. Please try again.");
+
+    if (info.ads_pending)
+    {
+        // v1.14: NVIDIA a menudo mantiene sessionAdsRequired=true con sessionAds=[]
+        // mientras la sesion avanza en cola (ej. queuePosition=1, seatSetupStep=5).
+        // Abortar a los 12 polls mataba sesiones sanas a punto de conectar.
+        if (info.status == 1 && ad_attempts_.empty())
+        {
+            ad_pending_polls_ = 0;
+        }
+        else if ((info.status == 2 || info.status == 3) && ad_attempts_.empty() &&
+                 !info.signaling_url.empty() && !info.media_ip.empty() && info.media_port > 0)
+        {
+            if (++ad_pending_polls_ >= 4)
+            {
+                AppendSessionTraceLog("QUEUEAD clearing stale ads_pending flag on ready session");
+                info.ads_pending = false;
+                ad_pending_polls_ = 0;
+            }
+        }
+        else if (++ad_pending_polls_ >= 60)
+        {
+            throw std::runtime_error("NVIDIA queue ads did not become available for cancellation in time.");
+        }
+    }
+    else
+    {
+        ad_pending_polls_ = 0;
+    }
+}
+
+std::vector<SessionInfo> GfnClient::FetchActiveSessions(AuthSession& session) const
+{
+    std::vector<SessionInfo> results;
+    session = EnsureFreshSavedSession(session);
+    std::string jwt_token = ResolveSessionJwt(session);
+    const std::string device_id = GenerateDeviceId();
+    const StreamSettings stream_settings = LoadStreamSettings();
+    const std::string proxy_url = community_proxy::EnabledUrl(stream_settings);
+
+    std::vector<std::string> candidate_bases;
+    // v1.22.2: consultar primero el controlBase real donde NVIDIA alojo la sesion
+    // (p. ej. np-atl-04 tras migracion desde us-virginia) para no perder reanudaciones.
+    const std::string remembered_id = LoadActiveCloudSessionId(session);
+    if (!remembered_id.empty())
+    {
+        const std::string remembered_base =
+            server_location::NormalizeStreamingBaseUrl(
+                LoadActiveCloudSessionStreamingBaseUrl(session, remembered_id));
+        if (!remembered_base.empty())
+            candidate_bases.push_back(remembered_base);
+    }
+    const std::string configured_base = ResolveConfiguredStreamingBaseUrl(session);
+    if (!configured_base.empty() &&
+        std::find(candidate_bases.begin(), candidate_bases.end(), configured_base) == candidate_bases.end())
+        candidate_bases.push_back(configured_base);
+    const std::string provider_base =
+        server_location::NormalizeStreamingBaseUrl(session.provider.streaming_service_url);
+    if (!provider_base.empty() &&
+        std::find(candidate_bases.begin(), candidate_bases.end(), provider_base) == candidate_bases.end())
+        candidate_bases.push_back(provider_base);
+
+    std::vector<std::string> headers = {
+        "Authorization: GFNJWT " + jwt_token,
+        "nv-client-id: " + client_id_,
+        "nv-browser-type: CHROME",
+        "nv-client-streamer: WEBRTC",
+        "nv-client-type: BROWSER",
+        "nv-client-version: " + std::string(kBrowserClientVersion),
+        "nv-device-make: UNKNOWN",
+        "nv-device-model: UNKNOWN",
+        "nv-device-os: WINDOWS",
+        "nv-device-type: DESKTOP",
+        "x-device-id: " + device_id,
+        "Origin: https://play.geforcenow.com",
+        "Referer: https://play.geforcenow.com/"
+    };
+
+    auto append_unique = [&](const SessionInfo& candidate) {
+        if (candidate.session_id.empty()) return;
+        if (candidate.status != 1 && candidate.status != 2 && candidate.status != 3) return;
+        for (const auto& existing : results)
+            if (existing.session_id == candidate.session_id)
+                return;
+        results.push_back(candidate);
+    };
+
+    for (const std::string& base_url : candidate_bases)
+    {
+        const std::string url = base_url + "v2/session";
+        HttpResponse response;
+        try
+        {
+            response = http_client_.Request("GET", url, kBrowserUserAgent, headers, {}, proxy_url);
+            if (response.status_code == 401)
+            {
+                session = ForceRefreshSavedSession(session);
+                jwt_token = ResolveSessionJwt(session);
+                headers[0] = "Authorization: GFNJWT " + jwt_token;
+                response = http_client_.Request("GET", url, kBrowserUserAgent, headers, {}, proxy_url);
+            }
+        }
+        catch (...)
+        {
+            continue;
+        }
+        if (response.status_code < 200 || response.status_code >= 300 || response.body.empty())
+            continue;
+
+        JsonPtr root = LoadJson(response.body);
+        if (!root || !json_is_object(root.get()))
+            continue;
+
+        const char* array_keys[] = {"sessions", "otherUserSessions"};
+        for (const char* key : array_keys)
+        {
+            json_t* arr = json_object_get(root.get(), key);
+            if (!arr || !json_is_array(arr)) continue;
+            size_t idx = 0;
+            json_t* item = nullptr;
+            json_array_foreach(arr, idx, item)
+            {
+                SessionInfo parsed;
+                if (ParseSessionObjectToInfo(item, base_url, parsed))
+                {
+                    CollectIceServersFromObject(root.get(), parsed);
+                    append_unique(parsed);
+                }
+            }
+        }
+        json_t* single = json_object_get(root.get(), "session");
+        if (single && json_is_object(single))
+        {
+            SessionInfo parsed;
+            if (ParseSessionObjectToInfo(single, base_url, parsed))
+            {
+                CollectIceServersFromObject(root.get(), parsed);
+                append_unique(parsed);
+            }
+        }
+        if (!results.empty())
+            break;
+    }
+
+    for (auto& info : results)
+    {
+        if (!info.streaming_base_url.empty())
+            RememberActiveCloudSession(session, info.session_id, info.app_id, info.streaming_base_url);
+        if ((info.status == 2 || info.status == 3) &&
+            (info.signaling_url.empty() || info.media_ip.empty() || info.media_port <= 0))
+        {
+            try
+            {
+                SessionInfo refreshed = PollSession(session, info.session_id);
+                if (!refreshed.session_id.empty())
+                {
+                    if (refreshed.app_id.empty()) refreshed.app_id = info.app_id;
+                    info = std::move(refreshed);
+                }
+            }
+            catch (...) {}
+        }
+    }
+
+    return results;
 }
 
 void GfnClient::StopSession(AuthSession& session, const std::string& session_id) const
@@ -347,9 +727,9 @@ void GfnClient::StopSession(AuthSession& session, const std::string& session_id)
         "Authorization: GFNJWT " + jwt_token,
         "nv-client-id: " + client_id_,
         "nv-browser-type: CHROME",
-        "nv-client-streamer: NVIDIA-CLASSIC",
-        "nv-client-type: NATIVE",
-        "nv-client-version: 2.0.80.173",
+        "nv-client-streamer: WEBRTC",
+        "nv-client-type: BROWSER",
+        "nv-client-version: " + std::string(kBrowserClientVersion),
         "nv-device-make: UNKNOWN",
         "nv-device-model: UNKNOWN",
         "nv-device-os: WINDOWS",
@@ -361,7 +741,7 @@ void GfnClient::StopSession(AuthSession& session, const std::string& session_id)
     AppendSessionTraceLog("STOP url=" + url);
     AppendSessionTraceLog("STOP headers:\n" + HeadersForTrace(headers));
     HttpResponse response = http_client_.Request(
-        "DELETE", url, kUserAgent, headers, {}, proxy_url);
+        "DELETE", url, kBrowserUserAgent, headers, {}, proxy_url);
     if (response.status_code == 401)
     {
         session = ForceRefreshSavedSession(session);
@@ -369,13 +749,23 @@ void GfnClient::StopSession(AuthSession& session, const std::string& session_id)
         headers[0] = "Authorization: GFNJWT " + jwt_token;
         AppendSessionTraceLog("STOP authorization rejected; refreshed token and retrying once");
         response = http_client_.Request(
-            "DELETE", url, kUserAgent, headers, {}, proxy_url);
+            "DELETE", url, kBrowserUserAgent, headers, {}, proxy_url);
     }
     AppendSessionTraceLog("STOP response HTTP " + std::to_string(response.status_code));
     AppendSessionTraceLog("STOP response body:\n" + JsonForTrace(response.body));
-    if ((response.status_code >= 200 && response.status_code < 300) || response.status_code == 404)
+    if (CloudMatchResponseSucceeded(response) || response.status_code == 404)
     {
         ForgetActiveCloudSession(session_id);
+        if (ad_session_key_ == session.user.user_id + ":" + session_id)
+        {
+            ad_session_key_.clear();
+            ad_attempts_.clear();
+            ad_pending_polls_ = 0;
+            poll_count_ = 0;
+            last_logged_queue_position_ = -1;
+            last_logged_status_ = -999;
+            last_logged_ads_pending_ = false;
+        }
         return;
     }
 

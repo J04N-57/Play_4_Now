@@ -1,6 +1,13 @@
 #pragma once
 #include "IFFmpegVideoDecoder.hpp"
 #include "AVFrameHolder.hpp"
+#include <memory>
+
+#ifdef __ORBIS__
+namespace opennow::videodec2 {
+class Ps4Videodec2Decoder;
+}
+#endif
 
 class FFmpegVideoDecoder : public IFFmpegVideoDecoder {
   public:
@@ -41,4 +48,8 @@ class FFmpegVideoDecoder : public IFFmpegVideoDecoder {
 
     AVFrame* m_frame = nullptr;
     bool m_uses_hardware_frames = false;
+#ifdef __ORBIS__
+    std::unique_ptr<opennow::videodec2::Ps4Videodec2Decoder> m_ps4_hw_decoder;
+    AVFrame* m_hw_frame = nullptr;
+#endif
 };

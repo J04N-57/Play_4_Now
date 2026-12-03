@@ -51,7 +51,7 @@ int main() {
     };
     const int n = static_cast<int>(sizeof(syms) / sizeof(syms[0]));
 
-    FILE* f = fopen("/data/gfnps4/sctp_link_test.txt", "w");
+    FILE* f = fopen("/data/p4ncloud/sctp_link_test.txt", "w");
     if (f) {
         fprintf(f, "USRSCTP_LINK_TEST resolved=%d\n", n);
         for (int i = 0; i < n; ++i) {

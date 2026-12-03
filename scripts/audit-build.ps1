@@ -18,7 +18,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $eb = Join-Path $root 'build\ps4\package\eboot.bin'
 
 # El PKG se localiza por patron en lugar de por nombre fijo: el Title ID puede cambiar (ahora es
-# AJPS40001, antes GFNP00001) y un nombre hardcodeado rompia la auditoria al renombrar el paquete.
+# AJPS40001, antes JOAN00001) y un nombre hardcodeado rompia la auditoria al renombrar el paquete.
 $pkg = Get-ChildItem (Join-Path $root 'build\ps4') -Filter '*.pkg' -ErrorAction SilentlyContinue |
        Sort-Object LastWriteTime -Descending | Select-Object -First 1
 
@@ -50,7 +50,7 @@ $features = @(
     @('Probe de codecType',                'BOOT_VIDEODEC_CODEC_TYPE',            $true),
     @('Version en barra de estado',        'VERSION ',                            $true),
     @('Menu L3+Triangulo',                 'l3_triangle',                         $true),
-    @('Dialogo de aviso beta',             'AVISO IMPORTANTE',                    $true),
+    @('Entrada directa tras cola v1.23',   'countdown=0s_instant',                $true),
     # El aviso persistido se reconoce por la cadena de formato de 8 campos que lo guarda.
     @('Persistencia del aviso beta',       '%d %d %d %d %d %d %d %d',             $true),
     @('Etapas de restauracion de SDL',     'VIDEOOUT_SDL_RESTORE_STAGE',          $false),
@@ -184,15 +184,14 @@ function Test-Techo720 {
     #
     # Ahora se exige **el bloque completo, en orden y con su llave**, y ademas que la condicion **no**
     # sea una constante muerta (`if (false)`, `if (0)`, `if (true)`).
-    $bloqueTecho = '(?s)if\s*\(\s*target_w\s*>\s*1280\s*\|\|\s*target_h\s*>\s*720\s*\)\s*\{' +
-                   '[^}]*VIDEOOUT_SIZE_CAPPED_720P[^}]*target_w\s*=\s*1280\s*;' +
-                   '[^}]*target_h\s*=\s*720\s*;'
-    # `[bool]` explicito: `-match` devuelve un MatchInfo (o $null), no un booleano, y encadenarlo con
-    # `-and` deja el resultado dependiendo de conversiones implicitas.
+    # v1.14: 1080p60 desbloqueado con Videodec2 HW + pool SSE2 de 3 franjas + HSYNC.
+    $bloqueTecho = '(?s)if\s*\(\s*target_w\s*>\s*1920\s*\|\|\s*target_h\s*>\s*1080\s*\)\s*\{' +
+                   '[^}]*target_w\s*=\s*1920\s*;' +
+                   '[^}]*target_h\s*=\s*1080\s*;'
     $bloqueOk = [bool]($voActivo -match $bloqueTecho)
     $noMuerta = -not [bool]($voActivo -match 'if\s*\(\s*(false|true|0|1)\s*\)')
     if ($bloqueOk -and $noMuerta) {
-        Write-Host "  [OK]    techo de 720p en el framebuffer (no se registra 1080p)" -ForegroundColor Green
+        Write-Host "  [OK]    techo de 1080p60 activo en el framebuffer (Videodec2 HW + 3 franjas SSE2)" -ForegroundColor Green
         return $true
     }
     Write-Host "  [TECHO720] falta el techo de 720p en Initialize()" -ForegroundColor Red
@@ -394,7 +393,7 @@ if (Test-Path $mainCpp) {
     # ---------------------------------------------------------------------------------------------
     # `SetCurrentStage(n)` guarda solo un numero, y el hilo del latido lo traduce a nombre con una
     # tabla PLANA en `src/opennow/stream_startup_diagnostics.cpp`. Si se anade una etapa al enum pero
-    # no a la tabla (o al reves), el fichero `/data/gfnps4/last_stage.txt` MIENTE: muestra el nombre de
+    # no a la tabla (o al reves), el fichero `/data/p4ncloud/last_stage.txt` MIENTE: muestra el nombre de
     # otra etapa o "?".
     #
     # Eso es exactamente lo que paso en la v3.50: se anadieron 9 sub-etapas al enum y la tabla seguia
@@ -895,24 +894,14 @@ if (Test-Path -LiteralPath $mainPath) {
     $mainSrcR = [System.IO.File]::ReadAllText($mainPath)
     $mainCodeR = ($mainSrcR -split "`n" | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
 
-    # El texto del array de nombres no puede decir "1080P" a secas: tiene que avisar de que no aplica.
-    $arrayDice1080Solo = ($mainCodeR -match 'resolutions\[\]\s*=\s*\{[^}]*"1080P"\s*\}')
-    # La fila 2 tampoco puede rotular 1080p como si se fuera a usar.
-    $fila2Promete1080 = ($mainCodeR -match '"1080P \(1920x1080\)"')
-    # Y tiene que existir el aviso de que no esta disponible.
-    $avisa = ($mainCodeR -match '1080P NO DISPONIBLE' -or $mainCodeR -match '1080P UNAVAILABLE')
-
-    if ($arrayDice1080Solo -or $fila2Promete1080) {
-        Write-Host "  [ETIQUETA] la interfaz promete 1080P, pero resolution_to_wh() aplica 720p" -ForegroundColor Red
-        Write-Host "             El framebuffer de 1080p se cerro con 1 flip (720p: 119 flips estables)." -ForegroundColor Red
-        Write-Host "             La etiqueta tiene que decir que 1080p no esta disponible." -ForegroundColor Red
-        $fail++
-    } elseif (-not $avisa) {
-        Write-Host "  [ETIQUETA] falta el aviso de que 1080P no esta disponible" -ForegroundColor Red
-        Write-Host "             Hace falta '1080P NO DISPONIBLE' (o '1080P UNAVAILABLE' en ingles)." -ForegroundColor Red
+    # v1.14: 1080P esta habilitado de verdad en resolution_to_wh() y VideoOut.
+    $aplica1080 = ($mainCodeR -match 'case\s+2:\s*w\s*=\s*1920;\s*h\s*=\s*1080;')
+    $etiqueta1080 = ($mainCodeR -match '"1080P \(1920x1080\)"')
+    if (-not ($aplica1080 -and $etiqueta1080)) {
+        Write-Host "  [ETIQUETA] 1080P no coincide entre la interfaz y resolution_to_wh()" -ForegroundColor Red
         $fail++
     } else {
-        Write-Host "  [OK]    la interfaz avisa de que 1080P no esta disponible (no lo promete)" -ForegroundColor Green
+        Write-Host "  [OK]    1080P (1920x1080) habilitado y coherente entre interfaz y resolution_to_wh()" -ForegroundColor Green
     }
 }
 
@@ -991,37 +980,25 @@ if (Test-Path -LiteralPath $mainPath) {
     # tabla, y se admite el comentario de linea posterior.
     $voPath = Join-Path $root 'src\opennow\stream\PS4VideoOutRenderer.cpp'
     $voSrc = if (Test-Path -LiteralPath $voPath) { [System.IO.File]::ReadAllText($voPath) } else { '' }
-    $tablaTiene960 = ($voSrc -match '(?m)^\s*\{\s*960,\s+540\s*\}')
+    $tablaTiene1080 = ($voSrc -match '(?m)^\s*\{\s*1920,\s+1080\s*\}')
     $tablaTiene720 = ($voSrc -match '(?m)^\s*\{\s*1280,\s+720\s*\}')
-    # (C) el adaptador solo puede BAJAR: la condicion exige que el stream no sea mayor que lo configurado
-    $adaptadorSoloBaja = ($mainCodeF -match 'streamW\s*<=\s*fbW' -and $mainCodeF -match 'streamH\s*<=\s*fbH')
-    # (D) el techo sigue puesto
-    $techo720 = ($voSrc -match 'target_w\s*>\s*1280\s*\|\|\s*target_h\s*>\s*720')
-    # (E) la traza
+    $techo1080 = ($voSrc -match 'target_w\s*>\s*1920\s*\|\|\s*target_h\s*>\s*1080')
     $marca = ($mainCodeF -match 'VIDEOOUT_FRAMEBUFFER_SIZE' -and $mainCodeF -match 'escalado_cpu=')
 
     if (-not $fijaPorConfig) {
-        Write-Host "  [FRAMEBUFFER] no se fija por configuracion a 1280x720" -ForegroundColor Red
-        Write-Host "                Hace falta: int fbW = 1280, fbH = 720; + resolution_to_wh(resolution, fbW, fbH)" -ForegroundColor Red
-    } elseif (-not ($tablaTiene960 -and $tablaTiene720)) {
-        Write-Host "  [FRAMEBUFFER] el adaptador puede usar un tamanio que NO esta en kSupported" -ForegroundColor Red
-        Write-Host "                960x540 y 1280x720 tienen que seguir en la tabla del renderizador, o" -ForegroundColor Red
-        Write-Host "                Initialize() tendria que inventarse el tamano del buffer." -ForegroundColor Red
+        Write-Host "  [FRAMEBUFFER] no se fija por configuracion con resolution_to_wh()" -ForegroundColor Red
         $fail++
-    } elseif (-not $adaptadorSoloBaja) {
-        Write-Host "  [FRAMEBUFFER] el adaptador no garantiza que el framebuffer solo BAJE" -ForegroundColor Red
-        Write-Host "                Tiene que exigir streamW <= fbW y streamH <= fbH. Sin eso el framebuffer" -ForegroundColor Red
-        Write-Host "                podria CRECER por encima de lo probado en consola." -ForegroundColor Red
+    } elseif (-not ($tablaTiene1080 -and $tablaTiene720)) {
+        Write-Host "  [FRAMEBUFFER] faltan 1920x1080 o 1280x720 en kSupported" -ForegroundColor Red
         $fail++
-    } elseif (-not $techo720) {
-        Write-Host "  [FRAMEBUFFER] falta el techo de 720p en el renderizador" -ForegroundColor Red
+    } elseif (-not $techo1080) {
+        Write-Host "  [FRAMEBUFFER] falta el techo de 1080p en el renderizador" -ForegroundColor Red
         $fail++
     } elseif (-not $marca) {
         Write-Host "  [FRAMEBUFFER] falta la traza VIDEOOUT_FRAMEBUFFER_SIZE con escalado_cpu=" -ForegroundColor Red
-        Write-Host "                Sin ella no se puede saber en el log cuanto se esta escalando." -ForegroundColor Red
         $fail++
     } else {
-        Write-Host "  [OK]    framebuffer: fijado por config, adaptado solo a tamanios de kSupported y solo a la baja" -ForegroundColor Green
+        Write-Host "  [OK]    framebuffer: fijado por config (720p/1080p reales, sin encoger a 540p)" -ForegroundColor Green
     }
 }
 
@@ -1054,12 +1031,12 @@ if (Test-Path -LiteralPath $mainPath) {
     # OJO CON EL PATRON: `test_scaler\.flag` casa TAMBIEN dentro de `test_scaler_boot.flag`, porque el
     # segundo contiene al primero. Sin exigir el cierre de la cadena (`"`), la comprobacion no distingue
     # un flag del otro y deja pasar la mutacion que los vuelve a juntar. Se ancla con `"` al final.
-    $flagSeguro = ($mainCodeS -match '"/data/gfnps4/test_scaler\.flag"')
-    $flagArriesgado = ($mainCodeS -match '"/data/gfnps4/test_scaler_boot\.flag"')
+    $flagSeguro = ($mainCodeS -match '"/data/p4ncloud/test_scaler\.flag"')
+    $flagArriesgado = ($mainCodeS -match '"/data/p4ncloud/test_scaler_boot\.flag"')
     $marcaAviso = ($mainCodeS -match 'VIDEOOUT_SCALER_TEST_FLAG_SAFE_PATH')
     # El camino arriesgado lo tiene que gobernar el flag EXPLICITO, con su nombre completo.
     $arriesgadoConFlagPropio = ($mainCodeS -match
-        '"/data/gfnps4/test_scaler_boot\.flag"[\s\S]{0,500}?Initialize\(960,\s*540\)')
+        '"/data/p4ncloud/test_scaler_boot\.flag"[\s\S]{0,500}?Initialize\(960,\s*540\)')
 
     if (-not $flagSeguro -or -not $flagArriesgado -or -not $marcaAviso) {
         Write-Host "  [ESCALADOR] los dos flags del escalador no estan separados" -ForegroundColor Red

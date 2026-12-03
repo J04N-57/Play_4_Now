@@ -12,7 +12,7 @@ $jansson = Join-Path $root 'src\third_party\jansson'
 $opus = Join-Path $root 'src\third_party\opus'
 $toolchain = Join-Path $PSScriptRoot 'cmake\orbis-ps4-x64.cmake'
 $build = Join-Path $root 'build\libpeer-ps4'
-$pythonRuntime = Join-Path $env:USERPROFILE '.cache\codex-runtimes\codex-primary-runtime\dependencies\python'
+$pythonRuntime = 'C:\Users\USUARIO\AppData\Local\Programs\Python\Python314'
 
 foreach ($required in @($cmake,$make,$libpeer,$jansson,$opus,$toolchain)) {
     if (-not (Test-Path -LiteralPath $required)) { throw "Required port dependency not found: $required" }

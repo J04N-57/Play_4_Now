@@ -3,6 +3,10 @@
 #include "../../session_recorder.hpp"
 #ifdef __ORBIS__
 #include "../../ps4_logger.hpp"
+#include "../ps4_videodec2_decoder.hpp"
+#include <algorithm>
+#include <cstring>
+#include <sys/stat.h>
 #else
 #include "borealis.hpp"
 #endif
@@ -17,6 +21,7 @@
 extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/cpu.h>   // av_get_cpu_flags(): diagnostico SIMD (v3.80)
+#include <libavutil/pixfmt.h>
 }
 #ifdef PLATFORM_APPLE
 extern "C" {
@@ -75,6 +80,41 @@ int FFmpegVideoDecoder::setup(int video_format, int width, int height,
     m_uses_hardware_frames =
         (dr_flags & VIDEO_DECODER_PREFER_HARDWARE) != 0 &&
         (dr_flags & VIDEO_DECODER_FORCE_SOFTWARE) == 0;
+
+#ifdef __ORBIS__
+    if (m_uses_hardware_frames && (video_format & VIDEO_FORMAT_MASK_H264)) {
+        struct stat noHwStat{};
+        const bool noHwFlag = (stat("/data/p4ncloud/no_hwdec.flag", &noHwStat) == 0);
+        if (noHwFlag) {
+            opennow::LogAppLifecycleEvent("HWVDEC_STREAM_DISABLED",
+                                          "path=/data/p4ncloud/no_hwdec.flag fallback=ffmpeg_sw");
+            m_uses_hardware_frames = false;
+        } else {
+            m_ps4_hw_decoder = std::make_unique<opennow::videodec2::Ps4Videodec2Decoder>();
+            const int init_w = std::max(width, 1920);
+            const int init_h = std::max(height, 1088);
+            if (m_ps4_hw_decoder->Init(init_w, init_h)) {
+                m_hw_frame = av_frame_alloc();
+                if (m_hw_frame) {
+                    AVFrameHolder::instance().prepare(8);
+                    char hd[160];
+                    std::snprintf(hd, sizeof(hd),
+                                  "backend=videodec2_hw pipe=%d depth=%u req=%dx%d@%d",
+                                  m_ps4_hw_decoder->ActivePipe(),
+                                  m_ps4_hw_decoder->PipelineDepth(),
+                                  width, height, redraw_rate);
+                    opennow::LogAppLifecycleEvent("HWVDEC_STREAM_ACTIVE", hd);
+                    return 0;
+                }
+                m_ps4_hw_decoder->Shutdown();
+            }
+            m_ps4_hw_decoder.reset();
+            m_uses_hardware_frames = false;
+            opennow::LogAppLifecycleEvent("HWVDEC_STREAM_FALLBACK",
+                                          "reason=videodec2_init_failed fallback=ffmpeg_sw");
+        }
+    }
+#endif
 
     std::string format;
     switch (video_format) {
@@ -432,6 +472,17 @@ int FFmpegVideoDecoder::setup(int video_format, int width, int height,
 void FFmpegVideoDecoder::cleanup() {
     brls::Logger::info("FFmpeg: Cleanup...");
 
+#ifdef __ORBIS__
+    if (m_ps4_hw_decoder) {
+        m_ps4_hw_decoder->Shutdown();
+        m_ps4_hw_decoder.reset();
+    }
+    if (m_hw_frame) {
+        av_frame_free(&m_hw_frame);
+    }
+    m_uses_hardware_frames = false;
+#endif
+
     av_packet_free(&m_packet);
 
     if (hw_device_ctx) {
@@ -488,6 +539,76 @@ int FFmpegVideoDecoder::submit_decode_unit(uint8_t* indata, int inlen, int64_t p
             std::chrono::steady_clock::now().time_since_epoch()).count());
 
     m_frames_in++;
+
+#ifdef __ORBIS__
+    if (m_ps4_hw_decoder && m_ps4_hw_decoder->IsReady() && m_hw_frame) {
+        opennow::diag::RecordPacket(inlen, 0);
+        opennow::videodec2::DecodedNv12Frame hw_out{};
+        const bool got_pic = m_ps4_hw_decoder->Decode(
+            indata, static_cast<size_t>(inlen), pts, hw_out);
+        if (hw_out.error) {
+            return -1;
+        }
+        int hw_decoded = 0;
+        if (got_pic) {
+            av_frame_unref(m_hw_frame);
+            m_hw_frame->format = AV_PIX_FMT_NV12;
+            m_hw_frame->width = hw_out.visible_width;
+            m_hw_frame->height = hw_out.visible_height;
+            m_hw_frame->pts = hw_out.pts;
+            m_hw_frame->color_range = AVCOL_RANGE_JPEG;
+            m_hw_frame->colorspace = AVCOL_SPC_BT709;
+            if (av_frame_get_buffer(m_hw_frame, 32) < 0) {
+                return -1;
+            }
+            const int copy_y_w = std::min(hw_out.visible_width, m_hw_frame->linesize[0]);
+            for (int row = 0; row < hw_out.visible_height; ++row) {
+                std::memcpy(
+                    m_hw_frame->data[0] + static_cast<size_t>(row) * static_cast<size_t>(m_hw_frame->linesize[0]),
+                    hw_out.y_plane + static_cast<size_t>(row) * static_cast<size_t>(hw_out.pitch_bytes),
+                    static_cast<size_t>(copy_y_w));
+            }
+            const int uv_h = (hw_out.visible_height + 1) / 2;
+            const int uv_w = ((hw_out.visible_width + 1) / 2) * 2;
+            const int copy_uv_w = std::min(uv_w, m_hw_frame->linesize[1]);
+            for (int row = 0; row < uv_h; ++row) {
+                std::memcpy(
+                    m_hw_frame->data[1] + static_cast<size_t>(row) * static_cast<size_t>(m_hw_frame->linesize[1]),
+                    hw_out.uv_plane + static_cast<size_t>(row) * static_cast<size_t>(hw_out.pitch_bytes),
+                    static_cast<size_t>(copy_uv_w));
+            }
+            m_frames_out++;
+            hw_decoded = 1;
+            AVFrameHolder::instance().push(m_hw_frame);
+            av_frame_unref(m_hw_frame);
+        }
+        const uint64_t t_decode1 = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        static uint64_t s_hwAccumUs = 0;
+        static uint64_t s_hwUnits = 0;
+        static uint64_t s_hwLastLog = 0;
+        s_hwAccumUs += (t_decode1 > t_decode0) ? (t_decode1 - t_decode0) : 0;
+        ++s_hwUnits;
+        if (s_hwLastLog == 0 || (t_decode1 - s_hwLastLog) >= 1000000ULL) {
+            s_hwLastLog = t_decode1;
+            const uint64_t n = s_hwUnits ? s_hwUnits : 1;
+            const uint64_t avg = s_hwAccumUs / n;
+            char dp[256];
+            std::snprintf(dp, sizeof(dp),
+                          "decode_us=%llu units=%llu fps_decoder=%.1f frames_out=%llu "
+                          "corrupt_dropped=%llu tipo=99 hilos=1 backend=videodec2_hw",
+                          (unsigned long long)avg, (unsigned long long)s_hwUnits,
+                          avg ? (1000000.0 / (double)avg) : 0.0,
+                          (unsigned long long)m_frames_out,
+                          (unsigned long long)m_corrupt_frames_dropped);
+            opennow::LogAppLifecycleEvent("DECODE_PERF", dp);
+            s_hwAccumUs = 0;
+            s_hwUnits = 0;
+        }
+        return hw_decoded;
+    }
+#endif
 
     int decoded_frames = 0;
     bool corrupt_frame_dropped = false;
@@ -567,6 +688,12 @@ int FFmpegVideoDecoder::submit_decode_unit(uint8_t* indata, int inlen, int64_t p
 }
 
 void FFmpegVideoDecoder::reset_stream() {
+#ifdef __ORBIS__
+    if (m_ps4_hw_decoder && m_ps4_hw_decoder->IsReady()) {
+        m_ps4_hw_decoder->Reset();
+        return;
+    }
+#endif
     if (m_decoder_context)
         avcodec_flush_buffers(m_decoder_context);
 }
@@ -581,7 +708,7 @@ int FFmpegVideoDecoder::decode(char* indata, int inlen, int64_t pts) {
     m_packet->pts = pts;
     m_packet->dts = pts;
 
-#if !defined(PLATFORM_SWITCH)
+#if !defined(PLATFORM_SWITCH) && !defined(__ORBIS__)
     int policy;
     sched_param params{};
     pthread_getschedparam(pthread_self(), &policy, &params);

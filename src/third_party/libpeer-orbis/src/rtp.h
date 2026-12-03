@@ -34,8 +34,8 @@ typedef enum RtpSsrc {
 
   SSRC_H264 = 1,
   SSRC_PCMA = 4,
-  SSRC_PCMU = 5,
-  SSRC_OPUS = 6,
+  SSRC_PCMU = 7,
+  SSRC_OPUS = 5,
 
 } RtpSsrc;
 
@@ -81,11 +81,13 @@ typedef void (*RtpOnPacket)(uint8_t* packet, size_t bytes, void* user_data);
 typedef void (*RtpOnAudioPacket)(const PeerAudioPacket* packet, void* user_data);
 typedef void (*RtpOnVideoPacket)(const PeerVideoPacket* packet, void* user_data);
 
-// Dynamic 720p frames regularly span more than eight RTP packets. A tiny
-// window turns normal UDP burst reordering into artificial packet loss.
-#define RTP_REORDER_WINDOW 128
-#define RTP_REORDER_MAX_HOLD_PACKETS 64
-#define RTP_REORDER_MAX_HOLD_MS 30
+// v1.15 (estilo PSBox / XCloud4): en 1080p60 un keyframe ocupa 50-120 paquetes RTP
+// y una retransmision NACK requiere al menos 1 RTT completo (ej. 66-80 ms).
+// Con 30 ms y 64 paquetes, el 100% de los NACK llegaban tarde.
+#define RTP_REORDER_WINDOW 512
+#define RTP_REORDER_MAX_HOLD_PACKETS 256
+#define RTP_REORDER_MAX_HOLD_MS 150
+#define RTP_NACK_REORDER_DELAY_MS 12u
 #define RTP_REORDER_PACKET_CAPACITY (CONFIG_MTU + 256)
 
 struct RtpDecoder {
@@ -129,9 +131,11 @@ struct RtpDecoder {
   uint16_t reorder_sequences[RTP_REORDER_WINDOW];
   uint8_t reorder_used[RTP_REORDER_WINDOW];
   uint16_t reorder_expected_sequence;
+  uint16_t reorder_highest_sequence;
   uint8_t reorder_has_expected_sequence;
   uint8_t reorder_gap_active;
   uint32_t reorder_gap_started_ms;
+  uint32_t reorder_max_hold_ms;
   uint32_t reorder_buffered_packets;
   uint32_t reordered_packets;
   uint32_t late_packets_dropped;
@@ -166,7 +170,9 @@ void rtp_decoder_cleanup(RtpDecoder* rtp_decoder);
 int rtp_decoder_decode(RtpDecoder* rtp_decoder, const uint8_t* data, size_t size);
 
 void rtp_decoder_poll(RtpDecoder* rtp_decoder);
+void rtp_decoder_set_max_hold_ms(RtpDecoder* rtp_decoder, uint32_t max_hold_ms);
 
 uint32_t rtp_get_ssrc(uint8_t* packet);
 
 #endif  // RTP_H_
+

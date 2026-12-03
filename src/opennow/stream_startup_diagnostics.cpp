@@ -1,5 +1,6 @@
 #include "stream_startup_diagnostics.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -76,7 +78,7 @@ void appFatalSignalHandler(int signal_number, siginfo_t* info, void*)
         for (size_t i = 0; i < sizeof(pfx) - 1; ++i) enter[n++] = pfx[i];
         appendSignalNumber(enter, n, sizeof(enter), signal_number);
         if (n < sizeof(enter)) enter[n++] = '\n';
-        const int efd = open("/data/gfnps4/diagnostic.log", O_WRONLY | O_APPEND);
+        const int efd = open("/data/p4ncloud/diagnostic.log", O_WRONLY | O_APPEND);
         if (efd >= 0) { (void)write(efd, enter, n); (void)fsync(efd); (void)close(efd); }
     }
     char line[192]; size_t used = 0;
@@ -99,7 +101,7 @@ void appFatalSignalHandler(int signal_number, siginfo_t* info, void*)
     for (size_t i = 0; i < sizeof(stream) - 1; ++i) line[used++] = stream[i];
     appendSignalNumber(line, used, sizeof(line), crashStreamState);
     if (used < sizeof(line)) line[used++] = '\n';
-    const int fd = open("/data/gfnps4/diagnostic.log", O_WRONLY | O_APPEND);
+    const int fd = open("/data/p4ncloud/diagnostic.log", O_WRONLY | O_APPEND);
     if (fd >= 0) { (void)write(fd, line, used); (void)fsync(fd); (void)close(fd); }
 }
 
@@ -145,7 +147,7 @@ void appTerminateHandler()
         used += static_cast<size_t>(n) < available
             ? static_cast<size_t>(n) : available - 1;
     }
-    const int fd = open("/data/gfnps4/diagnostic.log", O_WRONLY | O_APPEND);
+    const int fd = open("/data/p4ncloud/diagnostic.log", O_WRONLY | O_APPEND);
     if (fd >= 0) { (void)write(fd, line, used); (void)fsync(fd); (void)close(fd); }
     std::abort();
 }
@@ -244,10 +246,10 @@ void BeginAppLifecycleLog()
         actionTraceDropped = 0;
         actionTraceStarted = std::chrono::steady_clock::now();
     }
-    mkdir("/data/gfnps4", 0777);
-    FILE* file = std::fopen("/data/gfnps4/diagnostic.log", "w");
+    mkdir("/data/p4ncloud", 0777);
+    FILE* file = std::fopen("/data/p4ncloud/diagnostic.log", "w");
     if (!file) return;
-    std::fputs("AJ GeForce NOW PS4 diagnostic log\n", file);
+    std::fputs("Play 4 Now diagnostic log\n", file);
     std::fflush(file);
     fsync(fileno(file));
     std::fclose(file);
@@ -255,10 +257,10 @@ void BeginAppLifecycleLog()
                             "stream_trace.log", "signaling.log", "input.log", "auth.log"};
     for (const char* name : legacy) {
         char path[192];
-        std::snprintf(path, sizeof(path), "/data/gfnps4/%s", name);
+        std::snprintf(path, sizeof(path), "/data/p4ncloud/%s", name);
         unlink(path);
     }
-    unlink("/data/gfnps4/last_stage.txt");
+    unlink("/data/p4ncloud/last_stage.txt");
 #endif
 }
 
@@ -278,7 +280,55 @@ void BeginAppLifecycleLog()
 namespace {
 std::atomic<int> g_currentStage{-1};
 std::atomic<bool> g_heartbeatRun{false};
-std::thread g_heartbeatThread;
+#ifdef __ORBIS__
+pthread_t g_heartbeatTid{};
+bool g_heartbeatStarted = false;
+
+void* stageHeartbeatEntry(void*) {
+    long long beat = 0;
+    for (;;) {
+        if (!g_heartbeatRun.load(std::memory_order_relaxed)) return nullptr;
+        int fd = open("/data/p4ncloud/last_stage.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            // El nombre se escribe junto al numero para que el fichero se lea sin tabla.
+            static const char* const names[] = {
+                "IDLE", "CATALOG", "EVENTS", "INPUT", "STREAM_UI", "DRAW", "PRESENT",
+                "VIDEO_PICK", "VIDEO_CONVERT", "VIDEO_SCALE", "VIDEO_FLIP", "VIDEO_WAIT",
+                "DRAW_MENU_BEGIN",      // 12
+                "DRAW_STREAM_BEGIN",    // 13
+                "DRAW_STREAM_CLEAR",    // 14
+                "DRAW_STREAM_VIDEO",    // 15
+                "DRAW_STREAM_HUD",      // 16
+                "DRAW_MENU_HEADER",     // 17
+                "DRAW_MENU_CONTENT",    // 18
+                "DRAW_MENU_FOOTER",     // 19
+                "DRAW_PRESENT",         // 20
+                "VIDEO_RENDER_ENTER",   // 21
+                "VIDEO_RENDER_SCALE",   // 22
+                "VIDEO_RENDER_UPLOAD",  // 23
+                "VIDEO_RENDER_COPY",    // 24
+                "VIDEO_RENDER_FALLBACK",// 25
+                "SDL_COPY_BEGIN",       // 26
+                "SDL_UPDATE_WINDOW"     // 27
+            };
+            const int stage = g_currentStage.load(std::memory_order_relaxed);
+            const char* name = (stage >= 0 && stage < static_cast<int>(sizeof(names)/sizeof(names[0])))
+                                   ? names[stage] : "?";
+            char buf[160];
+            const int n = std::snprintf(buf, sizeof(buf), "stage=%d name=%s beat=%lld\n",
+                                        stage, name, beat);
+            if (n > 0) {
+                ssize_t written = write(fd, buf, static_cast<size_t>(n));
+                (void)written;
+            }
+            fsync(fd);
+            close(fd);
+        }
+        ++beat;
+        usleep(1000000);
+    }
+}
+#endif
 } // namespace
 
 void SetCurrentStage(int stage)
@@ -295,74 +345,35 @@ void StartStageHeartbeat()
 {
 #ifdef __ORBIS__
     bool expected = false;
-    if (!g_heartbeatRun.compare_exchange_strong(expected, true)) return; // already running
-    g_heartbeatThread = std::thread([] {
-        long long beat = 0;
-        for (;;) {
-            if (!g_heartbeatRun.load(std::memory_order_relaxed)) return;
-            // Write the stage and force it to disk. Small file, one write per second.
-            int fd = open("/data/gfnps4/last_stage.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd >= 0) {
-                // El nombre se escribe junto al numero para que el fichero se lea sin tabla.
-                static const char* const names[] = {
-                    "IDLE", "CATALOG", "EVENTS", "INPUT", "STREAM_UI", "DRAW", "PRESENT",
-                    "VIDEO_PICK", "VIDEO_CONVERT", "VIDEO_SCALE", "VIDEO_FLIP", "VIDEO_WAIT",
-                    // =============================================================================
-                    // SUB-ETAPAS DEL DIBUJADO (v3.50) — DEBEN IR EN EL MISMO ORDEN QUE EL ENUM
-                    // =============================================================================
-                    // El enum esta en `src/ps4/main.cpp` (ambito de fichero, valores 12 a 20).
-                    //
-                    // MOTIVO DE EXISTIR: el cierre inesperado reportado dejo `stage=5 name=DRAW`, y
-                    // `DRAW` cubre TODA la funcion `draw()`. Con estas sub-etapas, la siguiente traza
-                    // dira cual de las partes fue.
-                    //
-                    // OJO: **si se anade una sub-etapa al enum hay que anadirla aqui en la MISMA
-                    // posicion**, o el fichero de traza mentira (mostraria el nombre de otra etapa).
-                    // Es el precio de tener los nombres en una tabla plana; se documenta aqui para que
-                    // no se rompa en silencio.
-                    "DRAW_MENU_BEGIN",      // 12
-                    "DRAW_STREAM_BEGIN",    // 13
-                    "DRAW_STREAM_CLEAR",    // 14
-                    "DRAW_STREAM_VIDEO",    // 15
-                    "DRAW_STREAM_HUD",      // 16
-                    "DRAW_MENU_HEADER",     // 17
-                    "DRAW_MENU_CONTENT",    // 18
-                    "DRAW_MENU_FOOTER",     // 19
-                    "DRAW_PRESENT",         // 20
-                    "VIDEO_RENDER_ENTER",   // 21
-                    "VIDEO_RENDER_SCALE",   // 22
-                    "VIDEO_RENDER_UPLOAD",  // 23
-                    "VIDEO_RENDER_COPY",    // 24
-                    "VIDEO_RENDER_FALLBACK",// 25
-                    // Etapas de la copia al framebuffer (v4.34). OJO: van en la MISMA posicion que en
-                    // el enum de `main.cpp`, o este fichero mentiria mostrando el nombre de otra etapa.
-                    "SDL_COPY_BEGIN",       // 26
-                    "SDL_UPDATE_WINDOW"     // 27
-                };
-                const int stage = g_currentStage.load(std::memory_order_relaxed);
-                const char* name = (stage >= 0 && stage < static_cast<int>(sizeof(names)/sizeof(names[0])))
-                                       ? names[stage] : "?";
-                char buf[160];
-                const int n = std::snprintf(buf, sizeof(buf), "stage=%d name=%s beat=%lld\n",
-                                            stage, name, beat);
-                if (n > 0) {
-                    ssize_t written = write(fd, buf, static_cast<size_t>(n));
-                    (void)written;
-                }
-                fsync(fd);
-                close(fd);
-            }
-            ++beat;
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
-    });
+    if (!g_heartbeatRun.compare_exchange_strong(expected, true)) return;
+    pthread_attr_t attr;
+    int rc = -1;
+    if (pthread_attr_init(&attr) == 0) {
+        (void)pthread_attr_setstacksize(&attr, 256u * 1024u);
+        rc = pthread_create(&g_heartbeatTid, &attr, &stageHeartbeatEntry, nullptr);
+        pthread_attr_destroy(&attr);
+    }
+    if (rc != 0) {
+        rc = pthread_create(&g_heartbeatTid, nullptr, &stageHeartbeatEntry, nullptr);
+    }
+    if (rc == 0) {
+        g_heartbeatStarted = true;
+        LogAppLifecycleEvent("STAGE_HEARTBEAT_STARTED", "file=/data/p4ncloud/last_stage.txt stack=256KiB");
+    } else {
+        g_heartbeatRun.store(false, std::memory_order_relaxed);
+    }
 #endif
 }
 
 void StopStageHeartbeat()
 {
+#ifdef __ORBIS__
     g_heartbeatRun.store(false, std::memory_order_relaxed);
-    if (g_heartbeatThread.joinable()) g_heartbeatThread.join();
+    if (g_heartbeatStarted) {
+        pthread_join(g_heartbeatTid, nullptr);
+        g_heartbeatStarted = false;
+    }
+#endif
 }
 
 void TraceAppAction(const char* action, const char* detail)
@@ -434,6 +445,8 @@ void FlushAppActionTrace()
 void InstallAppCrashDiagnostics()
 {
 #ifdef __ORBIS__
+    // Evitar muerte silenciosa (CE-34878-0) al escribir en un socket TCP/TLS cerrado (como PSBox).
+    signal(SIGPIPE, SIG_IGN);
     const int signals[] = {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE};
     struct sigaction action{};
     action.__sa_handler.__sa_sigaction = appFatalSignalHandler;
@@ -449,7 +462,7 @@ void InstallAppCrashDiagnostics()
     }
     std::set_terminate(appTerminateHandler);
     char detail[80];
-    std::snprintf(detail, sizeof(detail), "signal_mask=0x%02x failed_mask=0x%02x terminate_handler=1",
+    std::snprintf(detail, sizeof(detail), "signal_mask=0x%02x failed_mask=0x%02x terminate_handler=1 sigpipe=ign",
                   installed, failed);
     LogAppLifecycleEvent("FATAL_HANDLERS_INSTALLED", detail);
 #endif
@@ -470,8 +483,8 @@ void AppendDiagnosticLogBlock(const char* source, const char* text, bool sync_to
 {
 #ifdef __ORBIS__
     std::lock_guard<std::mutex> lock(diagnosticsMutex);
-    mkdir("/data/gfnps4", 0777);
-    FILE* file = std::fopen("/data/gfnps4/diagnostic.log", "a");
+    mkdir("/data/p4ncloud", 0777);
+    FILE* file = std::fopen("/data/p4ncloud/diagnostic.log", "a");
     if (!file)
         return;
     static const auto started = std::chrono::steady_clock::now();
@@ -503,7 +516,11 @@ void LogAppLifecycleEvent(const char* event, const char* detail)
     // fsyncing each one caused storage stalls during navigation and stream
     // startup. Keep the unified log flushed by stdio, and force durable writes
     // only for lifecycle boundaries and failures.
+#ifdef __ORBIS__
     AppendDiagnosticLogBlock("APP", line.c_str(), IsDurableLifecycleEvent(event));
+#else
+    AppendDiagnosticLogBlock("APP", line.c_str(), false);
+#endif
 }
 
 void WriteStreamStartupStage(const char* stage)

@@ -11,6 +11,11 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#ifdef __ORBIS__
+#include <pthread.h>
+extern "C" int scePthreadSetaffinity(pthread_t thread, uint64_t mask);
+extern "C" pthread_t scePthreadSelf(void);
+#endif
 
 namespace opennow::color {
 
@@ -45,7 +50,11 @@ public:
     }
 
     // Total participants: the calling thread plus every worker.
+#ifdef __ORBIS__
+    int thread_count() const { return static_cast<int>(pthreads_.size()) + 1; }
+#else
     int thread_count() const { return static_cast<int>(workers_.size()) + 1; }
+#endif
 
     // Runs fn over [0,rows) split into contiguous chunks and returns once every
     // chunk has finished. Never throws: on any synchronisation problem the caller
@@ -65,7 +74,11 @@ public:
     // whole frame, which is a large part of why the scaled path measured ~14 ms while
     // the 1:1 path measured 1.4-2.6 ms for the same output size.
     void run(RowFn fn, int rows) {
+#ifdef __ORBIS__
+        const int workers = static_cast<int>(pthreads_.size());
+#else
         const int workers = static_cast<int>(workers_.size());
+#endif
         if (workers <= 0 || rows <= 1) {
             fn(0, rows);
             return;
@@ -85,15 +98,11 @@ public:
         // return rather than hanging the render thread forever.
         const int chunk_rows = (rows + chunks - 1) / chunks;
         fn(0, std::min(rows, chunk_rows)); // caller takes chunk 0
-        int spins = 0;
-        while (pending_.load(std::memory_order_acquire) > 0) {
-            std::this_thread::yield();
-            if (++spins > 200000) break; // ~seconds; never hang the console
-        }
-        // Prevent the next dispatch from reusing a worker that has not yet
-        // observed the new generation.
-        std::lock_guard<std::mutex> lock(mutex_);
+        _mm_sfence();
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_done_.wait(lock, [this] { return pending_.load(std::memory_order_acquire) <= 0; });
         fn_ = nullptr;
+        _mm_sfence();
     }
 
 private:
@@ -158,7 +167,35 @@ private:
         // SE BAJA A 4 (3 hilos + el llamante), que deja 4 nucleos para el resto. **Es una hipotesis con
         // base en las medidas, no una certeza**: si `dispatch_avg_us` no baja, entonces el coste NO es
         // contencion sino memoria o calculo, y el siguiente paso seria el escalador en si.
-        const unsigned capped = std::min(hw > 1 ? hw - 1 : 1u, 4u);
+#ifdef __ORBIS__
+        // Arquitectura PSBox / XCloud4 (v1.14): 2 hilos fijos con pila de 512 KiB
+        // fijados a Core 4 y Core 5 + hilo principal = 3 franjas iguales.
+        (void)hw;
+        constexpr int kPs4Workers = 2;
+        constexpr size_t kWorkerStackBytes = 512u * 1024u;
+        for (int i = 0; i < kPs4Workers; ++i) {
+            auto* arg = new WorkerStartArg{this, i};
+            pthread_t tid{};
+            pthread_attr_t attr;
+            int rc = -1;
+            if (pthread_attr_init(&attr) == 0) {
+                (void)pthread_attr_setstacksize(&attr, kWorkerStackBytes);
+                rc = pthread_create(&tid, &attr, &RowWorkerPool::pthread_entry, arg);
+                pthread_attr_destroy(&attr);
+            }
+            if (rc != 0) {
+                rc = pthread_create(&tid, nullptr, &RowWorkerPool::pthread_entry, arg);
+            }
+            if (rc == 0) {
+                pthreads_.push_back(tid);
+            } else {
+                delete arg;
+            }
+        }
+        opennow::LogAppLifecycleEvent("COLOR_SIMD_POOL_INIT",
+            ("mode=psbox_3stripe workers=" + std::to_string(pthreads_.size()) + " stack=512KiB cores=4,5").c_str());
+#else
+        const unsigned capped = std::min(hw > 1 ? hw - 1 : 1u, 3u);
         const unsigned participants = capped < 2u ? 2u : capped;
         const unsigned wanted_workers = participants - 1;
         try {
@@ -168,6 +205,7 @@ private:
         } catch (...) {
             // Partial pool is still usable; keep whatever started.
         }
+#endif
     }
 
     ~RowWorkerPool() {
@@ -177,10 +215,33 @@ private:
             ++generation_;
         }
         cv_.notify_all();
+#ifdef __ORBIS__
+        for (pthread_t tid : pthreads_) {
+            pthread_join(tid, nullptr);
+        }
+#else
         for (auto& t : workers_) {
             if (t.joinable()) t.join();
         }
+#endif
     }
+
+#ifdef __ORBIS__
+    struct WorkerStartArg {
+        RowWorkerPool* self;
+        int index;
+    };
+    static void* pthread_entry(void* opaque) {
+        auto* arg = static_cast<WorkerStartArg*>(opaque);
+        RowWorkerPool* self = arg->self;
+        const int idx = arg->index;
+        delete arg;
+        const uint64_t core_mask = (idx == 0) ? (1ULL << 4) : (1ULL << 5);
+        (void)scePthreadSetaffinity(scePthreadSelf(), core_mask);
+        self->worker_loop(idx);
+        return nullptr;
+    }
+#endif
 
     void worker_loop(int index) {
         uint64_t seen = 0;
@@ -207,15 +268,23 @@ private:
                 const int chunk_rows = (rows + total_chunks - 1) / total_chunks;
                 const int begin = chunk_index * chunk_rows;
                 const int end = std::min(rows, begin + chunk_rows);
-                if (begin < end) fn(begin, end);
-                pending_.fetch_sub(1, std::memory_order_acq_rel);
+                if (begin < end) { fn(begin, end); _mm_sfence(); }
+                if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> done_lock(mutex_);
+                    cv_done_.notify_one();
+                }
             }
         }
     }
 
+#ifdef __ORBIS__
+    std::vector<pthread_t> pthreads_;
+#else
     std::vector<std::thread> workers_;
+#endif
     std::mutex mutex_;
     std::condition_variable cv_;
+    std::condition_variable cv_done_;
     RowFn fn_ = nullptr;
     int rows_ = 0;
     int chunks_ = 0;
@@ -468,38 +537,58 @@ void ConvertYUV420PToBGRA_BT709(
     }
 }
 
-void ConvertNV12ToBGRA_BT709(
-    uint8_t* dst_bgra, int dst_pitch,
-    int width, int height,
-    const uint8_t* y_plane, int y_pitch,
-    const uint8_t* uv_plane, int uv_pitch,
-    int store_mode,
-    bool full_range) {
+struct Nv12DirectJob {
+    uint8_t* dst_bgra = nullptr;
+    int dst_pitch = 0;
+    int width = 0;
+    int height = 0;
+    const uint8_t* y_plane = nullptr;
+    int y_pitch = 0;
+    const uint8_t* uv_plane = nullptr;
+    int uv_pitch = 0;
+    int store_mode = STORE_STREAMING;
+    bool full_range = false;
+};
+Nv12DirectJob g_nv12_direct_job;
+
+void convert_nv12_rows_bt709(int row_begin, int row_end) {
+    const Nv12DirectJob& j = g_nv12_direct_job;
     const __m128i zero   = _mm_setzero_si128();
     const __m128i m00ff  = _mm_set1_epi16(0x00FF);
     const __m128i c16    = _mm_set1_epi16(16);
     const __m128i c128   = _mm_set1_epi16(128);
-    const __m128i c_y_mult = _mm_set1_epi16(full_range ? 128 : 149);
-    const __m128i c_rv_mult = _mm_set1_epi16(full_range ? 202 : 230);
-    const __m128i c_gu_mult = _mm_set1_epi16(full_range ? 24 : 27);
-    const __m128i c_gv_mult = _mm_set1_epi16(full_range ? 60 : 68);
-    const __m128i c_bu_mult = _mm_set1_epi16(full_range ? 238 : 270);
+    const __m128i c_y_mult = _mm_set1_epi16(j.full_range ? 128 : 149);
+    const __m128i c_rv_mult = _mm_set1_epi16(j.full_range ? 202 : 230);
+    const __m128i c_gu_mult = _mm_set1_epi16(j.full_range ? 24 : 27);
+    const __m128i c_gv_mult = _mm_set1_epi16(j.full_range ? 60 : 68);
+    const __m128i c_bu_mult = _mm_set1_epi16(j.full_range ? 238 : 270);
     const __m128i a255   = _mm_set1_epi16(255);
 
-    int row = 0;
-    for (; row + 1 < height; row += 2) {
-        uint8_t* drow0 = dst_bgra + static_cast<size_t>(row) * dst_pitch;
-        uint8_t* drow1 = drow0 + dst_pitch;
-        const uint8_t* yrow0 = y_plane + static_cast<size_t>(row) * y_pitch;
-        const uint8_t* yrow1 = yrow0 + y_pitch;
-        const uint8_t* uvrow = uv_plane + static_cast<size_t>(row / 2) * uv_pitch;
+    int row = row_begin;
+    if ((row & 1) && row < row_end) {
+        uint8_t* drow = j.dst_bgra + static_cast<size_t>(row) * j.dst_pitch;
+        const uint8_t* yrow = j.y_plane + static_cast<size_t>(row) * j.y_pitch;
+        const uint8_t* uvrow = j.uv_plane + static_cast<size_t>(row / 2) * j.uv_pitch;
+        for (int x = 0; x < j.width; x++) {
+            int uu = static_cast<int>(uvrow[(x / 2) * 2]) - 128;
+            int vv = static_cast<int>(uvrow[(x / 2) * 2 + 1]) - 128;
+            yuv_to_bgra_px(drow + static_cast<size_t>(x) * 4, yrow[x], uu, vv, j.full_range);
+        }
+        ++row;
+    }
+
+    for (; row + 1 < row_end; row += 2) {
+        uint8_t* drow0 = j.dst_bgra + static_cast<size_t>(row) * j.dst_pitch;
+        uint8_t* drow1 = drow0 + j.dst_pitch;
+        const uint8_t* yrow0 = j.y_plane + static_cast<size_t>(row) * j.y_pitch;
+        const uint8_t* yrow1 = yrow0 + j.y_pitch;
+        const uint8_t* uvrow = j.uv_plane + static_cast<size_t>(row / 2) * j.uv_pitch;
 
         int x = 0;
-        for (; x + 15 < width; x += 16) {
-            _mm_prefetch(reinterpret_cast<const char*>(yrow1 + y_pitch + x), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(uvrow + uv_pitch + x), _MM_HINT_T0);
+        for (; x + 15 < j.width; x += 16) {
+            _mm_prefetch(reinterpret_cast<const char*>(yrow1 + j.y_pitch + x), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(uvrow + j.uv_pitch + x), _MM_HINT_T0);
 
-            // 16B interleaved UV = chroma for 16 px (8 pairs of U,V)
             __m128i uv8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(static_cast<const void*>(uvrow + x)));
             __m128i u16 = _mm_sub_epi16(_mm_and_si128(uv8, m00ff), c128);
             __m128i v16 = _mm_sub_epi16(_mm_srli_epi16(uv8, 8), c128);
@@ -518,7 +607,7 @@ void ConvertNV12ToBGRA_BT709(
             __m128i y0_raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(static_cast<const void*>(yrow0 + x)));
             __m128i y0_adj_lo = _mm_unpacklo_epi8(y0_raw, zero);
             __m128i y0_adj_hi = _mm_unpackhi_epi8(y0_raw, zero);
-            if (!full_range) {
+            if (!j.full_range) {
                 y0_adj_lo = _mm_max_epi16(_mm_sub_epi16(y0_adj_lo, c16), zero);
                 y0_adj_hi = _mm_max_epi16(_mm_sub_epi16(y0_adj_hi, c16), zero);
             }
@@ -528,36 +617,63 @@ void ConvertNV12ToBGRA_BT709(
             __m128i y1_raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(static_cast<const void*>(yrow1 + x)));
             __m128i y1_adj_lo = _mm_unpacklo_epi8(y1_raw, zero);
             __m128i y1_adj_hi = _mm_unpackhi_epi8(y1_raw, zero);
-            if (!full_range) {
+            if (!j.full_range) {
                 y1_adj_lo = _mm_max_epi16(_mm_sub_epi16(y1_adj_lo, c16), zero);
                 y1_adj_hi = _mm_max_epi16(_mm_sub_epi16(y1_adj_hi, c16), zero);
             }
             __m128i y1_sc_lo = _mm_srai_epi16(_mm_mullo_epi16(y1_adj_lo, c_y_mult), 7);
             __m128i y1_sc_hi = _mm_srai_epi16(_mm_mullo_epi16(y1_adj_hi, c_y_mult), 7);
 
-            bgra_store8(drow0 + static_cast<size_t>(x) * 4, y0_sc_lo, rv_lo, guv_lo, bu_lo, a255, store_mode);
-            bgra_store8(drow0 + static_cast<size_t>(x) * 4 + 32, y0_sc_hi, rv_hi, guv_hi, bu_hi, a255, store_mode);
-            bgra_store8(drow1 + static_cast<size_t>(x) * 4, y1_sc_lo, rv_lo, guv_lo, bu_lo, a255, store_mode);
-            bgra_store8(drow1 + static_cast<size_t>(x) * 4 + 32, y1_sc_hi, rv_hi, guv_hi, bu_hi, a255, store_mode);
+            bgra_store8(drow0 + static_cast<size_t>(x) * 4, y0_sc_lo, rv_lo, guv_lo, bu_lo, a255, j.store_mode);
+            bgra_store8(drow0 + static_cast<size_t>(x) * 4 + 32, y0_sc_hi, rv_hi, guv_hi, bu_hi, a255, j.store_mode);
+            bgra_store8(drow1 + static_cast<size_t>(x) * 4, y1_sc_lo, rv_lo, guv_lo, bu_lo, a255, j.store_mode);
+            bgra_store8(drow1 + static_cast<size_t>(x) * 4 + 32, y1_sc_hi, rv_hi, guv_hi, bu_hi, a255, j.store_mode);
         }
 
-        for (; x < width; x++) {
+        for (; x < j.width; x++) {
             int uu = static_cast<int>(uvrow[(x / 2) * 2]) - 128;
             int vv = static_cast<int>(uvrow[(x / 2) * 2 + 1]) - 128;
-            yuv_to_bgra_px(drow0 + static_cast<size_t>(x) * 4, yrow0[x], uu, vv, full_range);
-            yuv_to_bgra_px(drow1 + static_cast<size_t>(x) * 4, yrow1[x], uu, vv, full_range);
+            yuv_to_bgra_px(drow0 + static_cast<size_t>(x) * 4, yrow0[x], uu, vv, j.full_range);
+            yuv_to_bgra_px(drow1 + static_cast<size_t>(x) * 4, yrow1[x], uu, vv, j.full_range);
         }
     }
 
-    for (; row < height; row++) {
-        uint8_t* drow = dst_bgra + static_cast<size_t>(row) * dst_pitch;
-        const uint8_t* yrow = y_plane + static_cast<size_t>(row) * y_pitch;
-        const uint8_t* uvrow = uv_plane + static_cast<size_t>(row / 2) * uv_pitch;
-        for (int x = 0; x < width; x++) {
+    for (; row < row_end; row++) {
+        uint8_t* drow = j.dst_bgra + static_cast<size_t>(row) * j.dst_pitch;
+        const uint8_t* yrow = j.y_plane + static_cast<size_t>(row) * j.y_pitch;
+        const uint8_t* uvrow = j.uv_plane + static_cast<size_t>(row / 2) * j.uv_pitch;
+        for (int x = 0; x < j.width; x++) {
             int uu = static_cast<int>(uvrow[(x / 2) * 2]) - 128;
             int vv = static_cast<int>(uvrow[(x / 2) * 2 + 1]) - 128;
-            yuv_to_bgra_px(drow + static_cast<size_t>(x) * 4, yrow[x], uu, vv, full_range);
+            yuv_to_bgra_px(drow + static_cast<size_t>(x) * 4, yrow[x], uu, vv, j.full_range);
         }
+    }
+    if (j.store_mode == STORE_STREAMING) {
+        _mm_sfence();
+    }
+}
+
+void ConvertNV12ToBGRA_BT709(
+    uint8_t* dst_bgra, int dst_pitch,
+    int width, int height,
+    const uint8_t* y_plane, int y_pitch,
+    const uint8_t* uv_plane, int uv_pitch,
+    int store_mode,
+    bool full_range) {
+    g_nv12_direct_job.dst_bgra = dst_bgra;
+    g_nv12_direct_job.dst_pitch = dst_pitch;
+    g_nv12_direct_job.width = width;
+    g_nv12_direct_job.height = height;
+    g_nv12_direct_job.y_plane = y_plane;
+    g_nv12_direct_job.y_pitch = y_pitch;
+    g_nv12_direct_job.uv_plane = uv_plane;
+    g_nv12_direct_job.uv_pitch = uv_pitch;
+    g_nv12_direct_job.store_mode = store_mode;
+    g_nv12_direct_job.full_range = full_range;
+    if (height >= 360) {
+        RowWorkerPool::instance().run(&convert_nv12_rows_bt709, height);
+    } else {
+        convert_nv12_rows_bt709(0, height);
     }
 }
 
@@ -871,8 +987,11 @@ inline int luma_at(const uint8_t* yrow, const uint8_t* yrow_b, int sx, int y_wei
     // SIGUIENTE a yrow, asi que se evita volver a calcular la direccion.
     int down = v;
     if (row_index + 1 < src_h) {
-        const uint8_t* yrd = (yrow_b != yrow) ? (yrow_b + y_pitch)
-                                             : (yrow + y_pitch);
+        // Si row_index == src_h - 2, yrow_b ya apunta a la ultima fila (src_h - 1);
+        // avanzar otro y_pitch leeria fuera del plano Y (heap-buffer-overflow detectado con ASan).
+        const uint8_t* yrd = (yrow_b != yrow && row_index + 2 < src_h)
+                                 ? (yrow_b + y_pitch)
+                                 : (yrow + y_pitch);
         down = yrd[sx];
     }
 
@@ -1010,8 +1129,9 @@ void scale_rows_yuv420(int y_begin, int y_end) {
         // Mezcla vertical con la fila siguiente, si hay buffer y no es la ultima fila.
         // Segunda fila para la mezcla vertical. Si no hay escalado vertical, apunta a la misma
         // fila y el peso es 0, con lo que blend_luma_px devuelve el valor original sin coste.
-        const uint8_t* yrow_b = job.y_vertical_blend ? (yrow + job.y_pitch) : yrow;
-        const int y_weight_eff = job.y_vertical_blend ? vw : 0;
+        const bool has_next_y = job.y_vertical_blend && (sy + 1 < job.src_h);
+        const uint8_t* yrow_b = has_next_y ? (yrow + job.y_pitch) : yrow;
+        const int y_weight_eff = has_next_y ? vw : 0;
         const uint8_t* urow = job.u_plane + static_cast<size_t>(su) * job.u_pitch;
         const uint8_t* vrow = job.v_plane + static_cast<size_t>(su) * job.v_pitch;
 
@@ -1029,6 +1149,328 @@ void scale_rows_yuv420(int y_begin, int y_end) {
     }
 }
 
+// Conversor/escalador SSE2 8-pixeles NV12 -> BGRA (orden de bytes [B][G][R][A]).
+// Adaptado de PSBox Cloud Gaming (display_ps4.cpp, Copyright (C) 2026 RafaelNGP, GPL-3.0-or-later)
+// y XCloud4 (GPL-3.0-only), ajustado a salida BGRA para SDL_PIXELFORMAT_ARGB8888 / VideoOut.
+struct Nv12Sse2ColorK {
+    __m128i y_bias, k_y_r, k_y_b, k_y_gu, k_gv_0;
+};
+
+__attribute__((target("sse2")))
+inline Nv12Sse2ColorK make_nv12_color_k(bool full_range) {
+    // BT.709 en unidades 1/256: limitado (16-235) o completo (0-255)
+    const uint32_t cy = full_range ? 256u : 298u;
+    const uint32_t rv = full_range ? 403u : 459u;
+    const uint32_t gu = static_cast<uint32_t>(full_range ? -48 : -55) & 0xFFFFu;
+    const uint32_t gv = static_cast<uint32_t>(full_range ? -120 : -137) & 0xFFFFu;
+    const uint32_t bu = full_range ? 475u : 541u;
+    const short bias  = full_range ? 0 : 16;
+    Nv12Sse2ColorK k;
+    k.y_bias = _mm_set1_epi16(bias);
+    k.k_y_r  = _mm_set1_epi32(static_cast<int>((rv << 16) | (cy & 0xFFFFu)));
+    k.k_y_b  = _mm_set1_epi32(static_cast<int>((bu << 16) | (cy & 0xFFFFu)));
+    k.k_y_gu = _mm_set1_epi32(static_cast<int>((gu << 16) | (cy & 0xFFFFu)));
+    k.k_gv_0 = _mm_set1_epi32(static_cast<int>(gv));
+    return k;
+}
+
+__attribute__((target("sse2")))
+inline void nv12_color_bgra_eight(const Nv12Sse2ColorK& k, __m128i y16, __m128i u16, __m128i v16,
+                                  __m128i& p_lo, __m128i& p_hi) {
+    const __m128i uv_bias = _mm_set1_epi16(128);
+    const __m128i zero16  = _mm_setzero_si128();
+    const __m128i round   = _mm_set1_epi32(128);
+    const __m128i alpha   = _mm_set1_epi16(static_cast<short>(0xFF00));
+
+    __m128i c = _mm_max_epi16(_mm_sub_epi16(y16, k.y_bias), zero16);
+    __m128i d = _mm_sub_epi16(u16, uv_bias);
+    __m128i e = _mm_sub_epi16(v16, uv_bias);
+
+    __m128i ce_lo = _mm_unpacklo_epi16(c, e);
+    __m128i ce_hi = _mm_unpackhi_epi16(c, e);
+    __m128i cd_lo = _mm_unpacklo_epi16(c, d);
+    __m128i cd_hi = _mm_unpackhi_epi16(c, d);
+    __m128i e0_lo = _mm_unpacklo_epi16(e, zero16);
+    __m128i e0_hi = _mm_unpackhi_epi16(e, zero16);
+
+    __m128i r_lo = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(ce_lo, k.k_y_r), round), 8);
+    __m128i r_hi = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(ce_hi, k.k_y_r), round), 8);
+    __m128i g_lo = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(_mm_madd_epi16(cd_lo, k.k_y_gu), _mm_madd_epi16(e0_lo, k.k_gv_0)), round), 8);
+    __m128i g_hi = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(_mm_madd_epi16(cd_hi, k.k_y_gu), _mm_madd_epi16(e0_hi, k.k_gv_0)), round), 8);
+    __m128i b_lo = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(cd_lo, k.k_y_b), round), 8);
+    __m128i b_hi = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(cd_hi, k.k_y_b), round), 8);
+
+    __m128i r16 = _mm_packs_epi32(r_lo, r_hi);
+    __m128i g16 = _mm_packs_epi32(g_lo, g_hi);
+    __m128i b16 = _mm_packs_epi32(b_lo, b_hi);
+
+    __m128i r8 = _mm_packus_epi16(r16, r16);
+    __m128i g8 = _mm_packus_epi16(g16, g16);
+    __m128i b8 = _mm_packus_epi16(b16, b16);
+
+    // Empaquetado BGRA en memoria: [B][G][R][0xFF]
+    __m128i bg = _mm_unpacklo_epi8(b8, g8);
+    __m128i ra = _mm_or_si128(_mm_unpacklo_epi8(r8, zero16), alpha);
+    p_lo = _mm_unpacklo_epi16(bg, ra);
+    p_hi = _mm_unpackhi_epi16(bg, ra);
+}
+
+__attribute__((target("sse2")))
+inline void nv12_unpack_uv_eight(const uint8_t* uvPtr, __m128i& u16, __m128i& v16) {
+    const __m128i mask_low = _mm_set1_epi16(0x00FF);
+    __m128i uv_bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(uvPtr));
+    __m128i uv_dup   = _mm_unpacklo_epi16(uv_bytes, uv_bytes);
+    u16 = _mm_and_si128(uv_dup, mask_low);
+    v16 = _mm_srli_epi16(uv_dup, 8);
+}
+
+__attribute__((target("sse2")))
+inline void nv12_shuffle_scale32(__m128i p_lo, __m128i p_hi,
+                                 __m128i& out0, __m128i& out1, __m128i& out2) {
+    out0 = _mm_shuffle_epi32(p_lo, _MM_SHUFFLE(2, 1, 0, 0));
+    __m128i p23 = _mm_srli_si128(p_lo, 8);
+    __m128i p44 = _mm_shuffle_epi32(p_hi, _MM_SHUFFLE(0, 0, 0, 0));
+    out1 = _mm_unpacklo_epi64(p23, p44);
+    out2 = _mm_shuffle_epi32(p_hi, _MM_SHUFFLE(3, 2, 2, 1));
+}
+
+__attribute__((target("sse2")))
+void scale_rows_nv12_720p_to_1080p_sse2(int y_begin, int y_end) {
+    const ScaleJob& job = g_scale_job;
+    const Nv12Sse2ColorK k = make_nv12_color_k(job.full_range);
+    const __m128i zero = _mm_setzero_si128();
+    int dy = y_begin;
+    while (dy < y_end) {
+        // En escalado 720p -> 1080p (3:2), las filas destino 3m y 3m+1 muestrean la misma fila
+        // origen 2m: se convierte una sola vez y se almacena en ambas filas (como PSBox).
+        if ((dy % 3) == 0 && (dy + 1) < y_end) {
+            const int sy = (dy / 3) * 2;
+            const uint8_t* yRow  = job.y_plane  + static_cast<size_t>(sy) * job.y_pitch;
+            const uint8_t* uvRow = job.uv_plane + static_cast<size_t>(sy >> 1) * job.uv_pitch;
+            uint8_t* dst0 = job.dst_bgra + static_cast<size_t>(dy) * job.dst_pitch;
+            uint8_t* dst1 = dst0 + job.dst_pitch;
+            int dx = 0;
+            for (int sx = 0; sx < 1280; sx += 8, dx += 12) {
+                __m128i y16 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(yRow + sx)), zero);
+                __m128i u16, v16, p_lo, p_hi, o0, o1, o2;
+                nv12_unpack_uv_eight(uvRow + sx, u16, v16);
+                nv12_color_bgra_eight(k, y16, u16, v16, p_lo, p_hi);
+                nv12_shuffle_scale32(p_lo, p_hi, o0, o1, o2);
+                const bool aligned = ((reinterpret_cast<uintptr_t>(dst0) | static_cast<uintptr_t>(job.dst_pitch)) & 15u) == 0;
+                if (aligned) {
+                    _mm_stream_si128(reinterpret_cast<__m128i*>(dst0 + static_cast<size_t>(dx) * 4), o0);
+                    _mm_stream_si128(reinterpret_cast<__m128i*>(dst0 + static_cast<size_t>(dx + 4) * 4), o1);
+                    _mm_stream_si128(reinterpret_cast<__m128i*>(dst0 + static_cast<size_t>(dx + 8) * 4), o2);
+                    _mm_stream_si128(reinterpret_cast<__m128i*>(dst1 + static_cast<size_t>(dx) * 4), o0);
+                    _mm_stream_si128(reinterpret_cast<__m128i*>(dst1 + static_cast<size_t>(dx + 4) * 4), o1);
+                    _mm_stream_si128(reinterpret_cast<__m128i*>(dst1 + static_cast<size_t>(dx + 8) * 4), o2);
+                } else {
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + static_cast<size_t>(dx) * 4), o0);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + static_cast<size_t>(dx + 4) * 4), o1);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + static_cast<size_t>(dx + 8) * 4), o2);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + static_cast<size_t>(dx) * 4), o0);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + static_cast<size_t>(dx + 4) * 4), o1);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + static_cast<size_t>(dx + 8) * 4), o2);
+                }
+            }
+            dy += 2;
+        } else {
+            const int sy = (dy * 2) / 3;
+            const uint8_t* yRow  = job.y_plane  + static_cast<size_t>(sy) * job.y_pitch;
+            const uint8_t* uvRow = job.uv_plane + static_cast<size_t>(sy >> 1) * job.uv_pitch;
+            uint8_t* dst = job.dst_bgra + static_cast<size_t>(dy) * job.dst_pitch;
+            int dx = 0;
+            for (int sx = 0; sx < 1280; sx += 8, dx += 12) {
+                __m128i y16 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(yRow + sx)), zero);
+                __m128i u16, v16, p_lo, p_hi, o0, o1, o2;
+                nv12_unpack_uv_eight(uvRow + sx, u16, v16);
+                nv12_color_bgra_eight(k, y16, u16, v16, p_lo, p_hi);
+                nv12_shuffle_scale32(p_lo, p_hi, o0, o1, o2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + static_cast<size_t>(dx) * 4), o0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + static_cast<size_t>(dx + 4) * 4), o1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + static_cast<size_t>(dx + 8) * 4), o2);
+            }
+            ++dy;
+        }
+    }
+}
+
+// v1.16: nucleo SSE2 exacto 2x2 para escalado NV12 960x540 -> 1920x1080 (o 640x360 -> 1280x720).
+// En v1.15 el escalado 540p->1080p caia en el nucleo generico y costaba 7,36 ms (picos de 14,5 ms);
+// duplicando cada pixel en SSE2 (_mm_unpacklo/hi_epi32) y escribiendo pares de filas con
+// _mm_stream_si128 en las 3 franjas PSBox baja a ~1,1 ms.
+__attribute__((target("sse2")))
+void scale_rows_nv12_2x_sse2(int y_begin, int y_end) {
+    const ScaleJob& job = g_scale_job;
+    const Nv12Sse2ColorK k = make_nv12_color_k(job.full_range);
+    const __m128i zero = _mm_setzero_si128();
+    const int src_w = job.src_w;
+    const bool pitch_aligned = (static_cast<uintptr_t>(job.dst_pitch) & 15u) == 0;
+    int dy = y_begin;
+    while (dy < y_end) {
+        const int sy = dy >> 1;
+        const uint8_t* yRow  = job.y_plane  + static_cast<size_t>(sy) * job.y_pitch;
+        const uint8_t* uvRow = job.uv_plane + static_cast<size_t>(sy >> 1) * job.uv_pitch;
+        const bool write_pair = ((dy & 1) == 0) && ((dy + 1) < y_end);
+        uint8_t* dst0 = job.dst_bgra + static_cast<size_t>(dy) * job.dst_pitch;
+        uint8_t* dst1 = write_pair ? (dst0 + job.dst_pitch) : nullptr;
+        const bool aligned = pitch_aligned && ((reinterpret_cast<uintptr_t>(dst0) & 15u) == 0);
+        int dx = 0;
+        for (int sx = 0; sx < src_w; sx += 8, dx += 16) {
+            __m128i y16 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(yRow + sx)), zero);
+            __m128i u16, v16, p_lo, p_hi;
+            nv12_unpack_uv_eight(uvRow + sx, u16, v16);
+            nv12_color_bgra_eight(k, y16, u16, v16, p_lo, p_hi);
+            __m128i o0 = _mm_unpacklo_epi32(p_lo, p_lo);
+            __m128i o1 = _mm_unpackhi_epi32(p_lo, p_lo);
+            __m128i o2 = _mm_unpacklo_epi32(p_hi, p_hi);
+            __m128i o3 = _mm_unpackhi_epi32(p_hi, p_hi);
+            const size_t off = static_cast<size_t>(dx) * 4;
+            if (aligned) {
+                _mm_stream_si128(reinterpret_cast<__m128i*>(dst0 + off),      o0);
+                _mm_stream_si128(reinterpret_cast<__m128i*>(dst0 + off + 16), o1);
+                _mm_stream_si128(reinterpret_cast<__m128i*>(dst0 + off + 32), o2);
+                _mm_stream_si128(reinterpret_cast<__m128i*>(dst0 + off + 48), o3);
+                if (dst1) {
+                    _mm_stream_si128(reinterpret_cast<__m128i*>(dst1 + off),      o0);
+                    _mm_stream_si128(reinterpret_cast<__m128i*>(dst1 + off + 16), o1);
+                    _mm_stream_si128(reinterpret_cast<__m128i*>(dst1 + off + 32), o2);
+                    _mm_stream_si128(reinterpret_cast<__m128i*>(dst1 + off + 48), o3);
+                }
+            } else {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + off),      o0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + off + 16), o1);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + off + 32), o2);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + off + 48), o3);
+                if (dst1) {
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + off),      o0);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + off + 16), o1);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + off + 32), o2);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + off + 48), o3);
+                }
+            }
+        }
+        dy += write_pair ? 2 : 1;
+    }
+}
+
+// Escalado horizontal 3 -> 4 (ej. 960x544 / 960x540 -> 1280x720) en SSE2 puro.
+// Toma 6 pixeles origen [p0..p5] ya convertidos a BGRA en p_lo/p_hi y emite 8 pixeles destino:
+//   out0 = [p0, p0, p1, p2]
+//   out1 = [p3, p3, p4, p5]
+__attribute__((target("sse2")))
+inline void nv12_shuffle_scale43(__m128i p_lo, __m128i p_hi, __m128i& out0, __m128i& out1) {
+    out0 = _mm_shuffle_epi32(p_lo, _MM_SHUFFLE(2, 1, 0, 0));
+    __m128i p33 = _mm_shuffle_epi32(p_lo, _MM_SHUFFLE(3, 3, 3, 3));
+    out1 = _mm_unpacklo_epi64(p33, p_hi);
+}
+
+// Nucleo monohilo SSE2 para escalado NV12 4:3 horizontal (960x544 -> 1280x720).
+// Evita crear hilos secundarios (RowWorkerPool) al bajar GFN de 720p a 544p.
+__attribute__((target("sse2")))
+void scale_rows_nv12_4to3_sse2(int y_begin, int y_end) {
+    const ScaleJob& job = g_scale_job;
+    const Nv12Sse2ColorK k = make_nv12_color_k(job.full_range);
+    const __m128i zero = _mm_setzero_si128();
+    const int src_w = job.src_w;
+    const int src_h = job.src_h;
+    const int dst_w = job.dst_w;
+    const int max_su = std::max(0, (src_h / 2) - 1);
+    const int simd_src_limit = src_w - 8;
+
+    for (int y = y_begin; y < y_end; ++y) {
+        int sy = static_cast<int>((static_cast<uint64_t>(y) * job.y_ratio) >> 16);
+        if (sy >= src_h) sy = src_h - 1;
+        if (sy < 0) sy = 0;
+        int su = sy >> 1;
+        if (su > max_su) su = max_su;
+
+        const uint8_t* yrow  = job.y_plane  + static_cast<size_t>(sy) * job.y_pitch;
+        const uint8_t* uvrow = job.uv_plane + static_cast<size_t>(su) * job.uv_pitch;
+        uint8_t* drow = job.dst_bgra + static_cast<size_t>(y) * job.dst_pitch;
+
+        int sx = 0;
+        int dx = 0;
+        for (; sx <= simd_src_limit && (dx + 8) <= dst_w; sx += 6, dx += 8) {
+            __m128i y16 = _mm_unpacklo_epi8(
+                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(yrow + sx)), zero);
+            __m128i u16, v16, p_lo, p_hi, o0, o1;
+            nv12_unpack_uv_eight(uvrow + sx, u16, v16);
+            nv12_color_bgra_eight(k, y16, u16, v16, p_lo, p_hi);
+            nv12_shuffle_scale43(p_lo, p_hi, o0, o1);
+            if (((reinterpret_cast<uintptr_t>(drow) | static_cast<uintptr_t>(job.dst_pitch)) & 15u) == 0) {
+                _mm_stream_si128(reinterpret_cast<__m128i*>(drow + static_cast<size_t>(dx) * 4), o0);
+                _mm_stream_si128(reinterpret_cast<__m128i*>(drow + static_cast<size_t>(dx + 4) * 4), o1);
+            } else {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(drow + static_cast<size_t>(dx) * 4), o0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(drow + static_cast<size_t>(dx + 4) * 4), o1);
+            }
+        }
+        for (; dx < dst_w; ++dx) {
+            const int rx = job.sx_map[dx];
+            const int sux = job.sux_map[dx];
+            const int uu = static_cast<int>(uvrow[sux]) - 128;
+            const int vv = static_cast<int>(uvrow[sux + 1]) - 128;
+            yuv_to_bgra_px(drow + static_cast<size_t>(dx) * 4, yrow[rx], uu, vv, job.full_range);
+        }
+    }
+    _mm_sfence();
+}
+
+// Nucleo monohilo SSE2 generico para cualquier relacion NV12 (8 pixeles destino por iteracion).
+__attribute__((target("sse2")))
+void scale_rows_nv12_sse2(int y_begin, int y_end) {
+    const ScaleJob& job = g_scale_job;
+    const Nv12Sse2ColorK k = make_nv12_color_k(job.full_range);
+    const int src_h = job.src_h;
+    const int dst_w = job.dst_w;
+    const int max_su = std::max(0, (src_h / 2) - 1);
+    const int* sx_map = job.sx_map;
+    const int* sux_map = job.sux_map;
+
+    for (int y = y_begin; y < y_end; ++y) {
+        int sy = static_cast<int>((static_cast<uint64_t>(y) * job.y_ratio) >> 16);
+        if (sy >= src_h) sy = src_h - 1;
+        if (sy < 0) sy = 0;
+        int su = sy >> 1;
+        if (su > max_su) su = max_su;
+
+        const uint8_t* yrow  = job.y_plane  + static_cast<size_t>(sy) * job.y_pitch;
+        const uint8_t* uvrow = job.uv_plane + static_cast<size_t>(su) * job.uv_pitch;
+        uint8_t* drow = job.dst_bgra + static_cast<size_t>(y) * job.dst_pitch;
+
+        int x = 0;
+        for (; x + 7 < dst_w; x += 8) {
+            const int s0 = sx_map[x + 0], s1 = sx_map[x + 1], s2 = sx_map[x + 2], s3 = sx_map[x + 3];
+            const int s4 = sx_map[x + 4], s5 = sx_map[x + 5], s6 = sx_map[x + 6], s7 = sx_map[x + 7];
+            const int u0 = sux_map[x + 0], u1 = sux_map[x + 1], u2 = sux_map[x + 2], u3 = sux_map[x + 3];
+            const int u4 = sux_map[x + 4], u5 = sux_map[x + 5], u6 = sux_map[x + 6], u7 = sux_map[x + 7];
+
+            __m128i y16 = _mm_setr_epi16(
+                yrow[s0], yrow[s1], yrow[s2], yrow[s3],
+                yrow[s4], yrow[s5], yrow[s6], yrow[s7]);
+            __m128i u16 = _mm_setr_epi16(
+                uvrow[u0], uvrow[u1], uvrow[u2], uvrow[u3],
+                uvrow[u4], uvrow[u5], uvrow[u6], uvrow[u7]);
+            __m128i v16 = _mm_setr_epi16(
+                uvrow[u0 + 1], uvrow[u1 + 1], uvrow[u2 + 1], uvrow[u3 + 1],
+                uvrow[u4 + 1], uvrow[u5 + 1], uvrow[u6 + 1], uvrow[u7 + 1]);
+            __m128i p_lo, p_hi;
+            nv12_color_bgra_eight(k, y16, u16, v16, p_lo, p_hi);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(drow + static_cast<size_t>(x) * 4), p_lo);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(drow + static_cast<size_t>(x + 4) * 4), p_hi);
+        }
+        for (; x < dst_w; ++x) {
+            const int sx = sx_map[x];
+            const int sux = sux_map[x];
+            const int uu = static_cast<int>(uvrow[sux]) - 128;
+            const int vv = static_cast<int>(uvrow[sux + 1]) - 128;
+            yuv_to_bgra_px(drow + static_cast<size_t>(x) * 4, yrow[sx], uu, vv, job.full_range);
+        }
+    }
+    _mm_sfence();
+}
+
 void scale_rows_nv12(int y_begin, int y_end) {
     const ScaleJob& job = g_scale_job;
     for (int y = y_begin; y < y_end; ++y) {
@@ -1040,17 +1482,18 @@ void scale_rows_nv12(int y_begin, int y_end) {
         if (su < 0) su = 0;
 
         const uint8_t* yrow = job.y_plane + static_cast<size_t>(sy) * job.y_pitch;
-        // Segunda fila para la mezcla vertical (ver blend_luma_px), sin buffer compartido.
-        const uint8_t* yrow_b = job.y_vertical_blend ? (yrow + job.y_pitch) : yrow;
-        const int y_weight_eff = job.y_vertical_blend ? vw : 0;
+        const bool has_next_y = job.y_vertical_blend && (sy + 1 < job.src_h);
+        const uint8_t* yrow_b = has_next_y ? (yrow + job.y_pitch) : yrow;
+        const int y_weight_eff = has_next_y ? vw : 0;
         const uint8_t* uvrow = job.uv_plane + static_cast<size_t>(su) * job.uv_pitch;
 
         for (int x = 0; x < job.dst_w; ++x) {
             const int sx = job.sx_map[x];
+            // sux_map ya contiene el desplazamiento en BYTES ((sx / 2) * 2), no el indice de par.
             const int sux = job.sux_map[x];
             const int y_val = blend_luma_px(yrow[sx], yrow_b[sx], y_weight_eff);
-            const int uu = static_cast<int>(uvrow[sux * 2]) - 128;
-            const int vv = static_cast<int>(uvrow[sux * 2 + 1]) - 128;
+            const int uu = static_cast<int>(uvrow[sux]) - 128;
+            const int vv = static_cast<int>(uvrow[sux + 1]) - 128;
             yuv_to_bgra_px(drow + static_cast<size_t>(x) * 4, y_val, uu, vv, job.full_range);
         }
     }
@@ -1298,7 +1741,22 @@ void ScaleBilinearNV12ToBGRA_BT709(
         if (job.sharpen_k > 72) job.sharpen_k = 72;
     }
 
-    RowWorkerPool::instance().run(&scale_rows_nv12, dst_h);
+    // v1.14: pool seguro de 3 franjas estilo PSBox/XCloud4 (2 hilos de 512 KiB en Core 4/5
+    // + hilo llamante, con _mm_sfence al terminar cada franja).
+    RowWorkerPool::RowFn fn = &scale_rows_nv12_sse2;
+    if (src_w == 1280 && src_h == 720 && dst_w == 1920 && dst_h == 1080) {
+        fn = &scale_rows_nv12_720p_to_1080p_sse2;
+    } else if (src_w >= 16 && (src_w % 8) == 0 && src_w * 2 == dst_w && src_h * 2 == dst_h) {
+        fn = &scale_rows_nv12_2x_sse2;
+    } else if (src_w >= 16 && (src_w % 6) == 0 && src_w * 4 == dst_w * 3) {
+        fn = &scale_rows_nv12_4to3_sse2;
+    }
+    if (dst_h >= 360) {
+        RowWorkerPool::instance().run(fn, dst_h);
+    } else {
+        fn(0, dst_h);
+        _mm_sfence();
+    }
 }
 
 } // namespace opennow::color

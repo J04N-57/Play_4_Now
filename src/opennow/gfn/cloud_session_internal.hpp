@@ -10,8 +10,21 @@
 namespace opennow::gfn::cloud_session
 {
 
+// Desde el 2026-10-27 CloudMatch elige el streamer segun las cabeceras de la solicitud: con
+// nv-client-type NATIVE / nv-client-streamer NVIDIA-CLASSIC solo ofrece endpoints rtsps:// (:322 y
+// :48322) y ningun streamer WebRTC se une a la senalizacion, asi que la oferta SDP nunca llega
+// (OpenNOW-Switch #47, OpenNOW-vita #27). Identidad de navegador, como el cliente web:
+inline constexpr const char* kBrowserUserAgent =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+inline constexpr const char* kBrowserClientVersion = "2.0.89.154";
+
 void ApplySessionNetworkInfo(json_t* session, SessionInfo& info);
 void CollectIceServersFromObject(json_t* object, SessionInfo& info);
+void ApplyQueueAdInfo(json_t* session, SessionInfo& info);
+int WireInteger(json_t* value, int fallback = -1);
+std::string ResolveSessionControlBaseUrl(json_t* session, const std::string& fallback);
+bool CloudMatchResponseSucceeded(const HttpResponse& response);
+std::string BuildQueueAdCancellationBody(const std::string& ad_id);
 
 void ResetSessionTraceLog(const std::string& reason);
 void AppendSessionTraceLog(const std::string& line);
@@ -30,6 +43,8 @@ void RememberActiveCloudSession(
     const std::string& streaming_base_url);
 std::string LoadActiveCloudSessionStreamingBaseUrl(
     const AuthSession& auth, const std::string& session_id);
+void UpdateActiveCloudSessionStreamingBaseUrl(
+    const AuthSession& auth, const std::string& session_id, const std::string& base_url);
 std::string ResolveConfiguredStreamingBaseUrl(const AuthSession& session);
 std::string LoadActiveCloudSessionId(const AuthSession& auth);
 void ForgetActiveCloudSession(const std::string& session_id);

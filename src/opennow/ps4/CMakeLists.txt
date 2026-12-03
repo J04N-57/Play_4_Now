@@ -45,6 +45,10 @@ add_library(gfn_client_ps4 STATIC
     # Carga del modulo del decodificador CON GUARDIA. Sin esto, llamar a la API sin modulo cargado
     # provoca CE-34878-0 (salto a direccion nula por el stub sin resolver).
     "${OPENNOW_DIR}/stream/videodec2_load.cpp"
+    # Decodificador H.264 por hardware PS4 (libSceVideodec2) con respaldo automatico a FFmpeg.
+    "${OPENNOW_DIR}/stream/ps4_videodec2_decoder.cpp"
+    # Parser H.264 SPS (XCloud4/PSBox, GPL-3.0-only) para reconfigurar Videodec2 en cambios dinamicos.
+    "${OPENNOW_DIR}/stream/stream_sps.c"
     # Probe de la API v1: su sysmodule SI carga (VIDEODEC rc=0x00000000) y no necesita cola de
     # computo, a diferencia de la v2 cuyo modulo no esta disponible (0x805A1000).
     "${OPENNOW_DIR}/stream/videodec1_probe.cpp"
@@ -53,6 +57,7 @@ add_library(gfn_client_ps4 STATIC
     "${OPENNOW_DIR}/WebSocketClient_ps4.cpp"
     "${OPENNOW_DIR}/signaling_client.cpp"
     "${OPENNOW_DIR}/stream/audio/AudioPipeline_ps4.cpp"
+    "${OPENNOW_DIR}/stream/audio/AudioInputPipeline_ps4.cpp"
     "${OPENNOW_DIR}/stream/ffmpeg/FFmpegVideoDecoder.cpp"
     "${OPENNOW_DIR}/stream/ffmpeg/AVFrameHolder.cpp"
     "${OPENNOW_DIR}/stream/SDLVideoRenderer.cpp"
@@ -81,3 +86,4 @@ target_include_directories(gfn_client_ps4 PUBLIC
     "${NATIVE_DEPS}/include"
 )
 target_compile_definitions(gfn_client_ps4 PRIVATE __ORBIS__=1)
+

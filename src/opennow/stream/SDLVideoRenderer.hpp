@@ -49,7 +49,7 @@ private:
     bool invalidFrameLogged_=false;
 
     // =========================================================================================
-    // RUTA BGRA PROPIA (opcional, activada por el fichero /data/gfnps4/video_bgra.flag)
+    // RUTA BGRA PROPIA (opcional, activada por el fichero /data/p4ncloud/video_bgra.flag)
     // =========================================================================================
     // MOTIVO: el renderizador SOFTWARE de SDL **no soporta texturas IYUV** (SW_CreateTexture las
     // respalda con un `SDL_Surface`, y `IsSupportedFormat` falla), asi que SDL crea una textura RGB
@@ -68,7 +68,7 @@ private:
     // delicada del cliente— sin beneficio. Con el flag se comparan las DOS rutas en la misma consola
     // y se elige con el numero delante.
     //
-    // Para activarla: crear un fichero VACIO en /data/gfnps4/video_bgra.flag
+    // Para activarla: crear un fichero VACIO en /data/p4ncloud/video_bgra.flag
     std::vector<uint8_t> bgra_;
     SDL_Texture* bgraTexture_=nullptr;
     int bgraWidth_=0,bgraHeight_=0;

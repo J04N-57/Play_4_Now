@@ -60,7 +60,10 @@ AVFrame* AVFrameQueue::pop(bool& reused, uint64_t& generation, int64_t target_pt
     while (!queue.empty()) {
         auto decision = opennow::video::FrameDecision::Present;
         if (target_pts == AV_NOPTS_VALUE) {
-            if (queue.size() > 1)
+            // v1.16: tolerar 1 cuadro de jitter (queue.size() == 2) entre ciclos de VideoOut
+            // para evitar los ~4.200 descartes dropTiming medidos en v1.15. Solo descartar el
+            // cuadro mas antiguo si el retraso llega a >= 3 cuadros (mantiene baja latencia).
+            if (queue.size() > 2)
                 decision = opennow::video::FrameDecision::DropSuperseded;
         } else if (queue.front()->pts != AV_NOPTS_VALUE) {
             const bool has_next = queue.size() > 1 && queue[1]->pts != AV_NOPTS_VALUE;

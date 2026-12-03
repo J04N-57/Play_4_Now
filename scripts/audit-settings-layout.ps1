@@ -58,7 +58,7 @@ for ($i = 0; $i -lt $kSettingRows; $i++) {
 # El titulo debe quedar por encima de la primera fila.
 $tituloY = $null
 foreach ($l in $lines) {
-    if ($l -match 'label\(120,(\d+),"CONFIGURACION AJ"') { $tituloY = [int]$Matches[1] }
+    if ($l -match 'label\(120,(\d+),"CONFIGURACION(?: AJ)?"') { $tituloY = [int]$Matches[1] }
 }
 Write-Host ""
 if ($tituloY -ne $null) {
@@ -121,6 +121,36 @@ $sinValor = $labelRowNums.Keys | Where-Object { -not $valueRowNums.ContainsKey($
 if ($sinValor) {
     foreach ($r in $sinValor) {
         Write-Host ("  fila {0}: tiene etiqueta pero ningun valor" -f $r) -ForegroundColor Yellow
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# COMPROBACION MODULAR v1.21 (src/ps4/ui/ui_settings_view.hpp/.cpp + ui_profile_menu.hpp/.cpp)
+# ---------------------------------------------------------------------------------------------
+Write-Host ""
+Write-Host "VERIFICACION MODULAR DE CONFIGURACION POR BLOQUES (v1.21)" -ForegroundColor Cyan
+$settingsHdr = Join-Path $root 'src\ps4\ui\ui_settings_view.hpp'
+$settingsCpp = Join-Path $root 'src\ps4\ui\ui_settings_view.cpp'
+$profileHdr  = Join-Path $root 'src\ps4\ui\ui_profile_menu.hpp'
+if (-not (Test-Path -LiteralPath $settingsHdr) -or -not (Test-Path -LiteralPath $settingsCpp) -or -not (Test-Path -LiteralPath $profileHdr)) {
+    Write-Host "  Faltan archivos de ui_settings_view o ui_profile_menu" -ForegroundColor Red
+    $fail++
+} else {
+    $sh = [System.IO.File]::ReadAllText($settingsHdr)
+    $sc = [System.IO.File]::ReadAllText($settingsCpp)
+    $blocksOk = ($sh -match 'Video\s*=\s*0') -and ($sh -match 'AudioLang\s*=\s*1') -and ($sh -match 'Network\s*=\s*2') -and ($sh -match 'ControlsAccount\s*=\s*3')
+    $pingOk   = ($sc -match 'FormatRegionPingText') -and ($sc -match 'pingMs > 0 && pingMs <= 9999')
+    if ($blocksOk) {
+        Write-Host "  4 bloques tematicos declarados (Video, AudioLang, Network, ControlsAccount) -> OK" -ForegroundColor Green
+    } else {
+        Write-Host "  Bloques tematicos incompletos en ui_settings_view.hpp" -ForegroundColor Red
+        $fail++
+    }
+    if ($pingOk) {
+        Write-Host "  Saneamiento de ping Orbis (FormatRegionPingText 1..9999 ms) -> OK" -ForegroundColor Green
+    } else {
+        Write-Host "  Falta saneamiento de ping en ui_settings_view.cpp" -ForegroundColor Red
+        $fail++
     }
 }
 

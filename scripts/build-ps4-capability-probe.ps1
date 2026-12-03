@@ -82,4 +82,4 @@ Invoke-Checked $pkgTool @('pkg_build',$gp4,$build) $stage
 $pkg = Join-Path $build ($contentId+'.pkg')
 if (-not (Test-Path -LiteralPath $pkg)) { throw "PKG output was not created: $pkg" }
 Write-Output "Built PS4 capability probe: $pkg"
-Write-Output "Run it on the console, then copy /data/gfnps4/probe_report.txt off and hand it over."
+Write-Output "Run it on the console, then copy /data/p4ncloud/probe_report.txt off and hand it over."

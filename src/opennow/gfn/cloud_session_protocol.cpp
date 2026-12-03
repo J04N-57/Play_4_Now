@@ -2,6 +2,9 @@
 #include "app_launch_mode_policy.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <cctype>
+#include <limits>
 #include <ctime>
 #include <cstdlib>
 #include <cstring>
@@ -21,106 +24,163 @@ bool HasPrefix(const std::string& value, const char* prefix)
     return value.rfind(prefix, 0) == 0;
 }
 
-std::string ExtractHostFromUrlLike(const std::string& value)
+bool ValidHost(const std::string& host)
 {
-    size_t start = value.find("://");
-    if (start == std::string::npos)
-        return "";
+    if (host.empty() || host.size() > 253 || host.front() == '.' || host.back() == '.')
+        return false;
 
-    start += 3;
-    const size_t path = value.find('/', start);
-    std::string host_port = value.substr(start, path == std::string::npos ? std::string::npos : path - start);
+    size_t start = 0;
+    while (start < host.size())
+    {
+        const size_t end = host.find('.', start);
+        const std::string label = host.substr(start, end - start);
+        if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-' ||
+            !std::all_of(label.begin(), label.end(), [](unsigned char ch) {
+                return ch < 128 && (std::isalnum(ch) || ch == '-');
+            }))
+            return false;
+        if (end == std::string::npos)
+            return true;
+        start = end + 1;
+    }
+    return false;
+}
 
-    if (!host_port.empty() && host_port.front() == '[') {
-        const size_t close = host_port.find(']');
-        return close == std::string::npos ? "" : host_port.substr(1, close - 1);
+struct Endpoint
+{
+    std::string host;
+    int port = 0;
+};
+
+Endpoint ParseEndpoint(const std::string& value)
+{
+    const size_t scheme = value.find("://");
+    if (scheme == std::string::npos || value.find_first_of("@#\\") != std::string::npos ||
+        std::any_of(value.begin(), value.end(), [](unsigned char ch) { return ch <= 0x20 || ch >= 0x7f; }))
+        return {};
+
+    const size_t start = scheme + 3;
+    const size_t end = value.find_first_of("/?", start);
+    const std::string authority = value.substr(start, end - start);
+    std::string host;
+    size_t port_start = std::string::npos;
+    if (!authority.empty() && authority.front() == '[')
+    {
+        const size_t close = authority.find(']');
+        if (close == std::string::npos)
+            return {};
+        host = authority.substr(1, close - 1);
+        if (host.find(':') == std::string::npos)
+            return {};
+        if (close + 1 < authority.size())
+        {
+            if (authority[close + 1] != ':')
+                return {};
+            port_start = close + 2;
+        }
+    }
+    else
+    {
+        const size_t colon = authority.find(':');
+        host = authority.substr(0, colon);
+        if (colon != std::string::npos)
+            port_start = colon + 1;
     }
 
-    const size_t colon = host_port.find(':');
-    return colon == std::string::npos ? host_port : host_port.substr(0, colon);
+    if (!ValidHost(host))
+        return {};
+
+    int port = 443;
+    if (port_start != std::string::npos)
+    {
+        const char* first = authority.data() + port_start;
+        const char* last = authority.data() + authority.size();
+        const auto parsed = std::from_chars(first, last, port);
+        if (parsed.ec != std::errc() || parsed.ptr != last || port <= 0 || port > 65535)
+            return {};
+    }
+    return {host, port};
+}
+
+std::string ExtractHostFromUrlLike(const std::string& value)
+{
+    return ParseEndpoint(value).host;
 }
 
 int ExtractPortFromUrlLike(const std::string& value)
 {
-    size_t start = value.find("://");
-    if (start == std::string::npos)
-        return 0;
-
-    start += 3;
-    const size_t path = value.find('/', start);
-    const size_t host_end = path == std::string::npos ? value.size() : path;
-
-    size_t colon = std::string::npos;
-    if (start < value.size() && value[start] == '[') {
-        const size_t close = value.find(']', start);
-        if (close != std::string::npos && close + 1 < host_end && value[close + 1] == ':')
-            colon = close + 1;
-    } else {
-        colon = value.find(':', start);
-        if (colon >= host_end)
-            colon = std::string::npos;
-    }
-
-    if (colon == std::string::npos || colon + 1 >= host_end)
-        return 0;
-
-    char* end = nullptr;
-    long port = std::strtol(value.c_str() + colon + 1, &end, 10);
-    if (port <= 0 || port > 65535)
-        return 0;
-
-    return static_cast<int>(port);
+    return ParseEndpoint(value).port;
 }
 
-std::string GetConnectionIp(json_t* connection, const std::string& fallback_ip = "")
+std::string ValidSignalingUrl(std::string value)
+{
+    if (!HasPrefix(value, "wss://") && !HasPrefix(value, "https://"))
+        return {};
+    if (ParseEndpoint(value).host.empty())
+        return {};
+    if (HasPrefix(value, "https://"))
+        value.replace(0, 5, "wss");
+    return value;
+}
+
+bool IsNativeConnection(json_t* connection)
+{
+    const int protocol = GetInteger(connection, "appLevelProtocol", -1);
+    const std::string resource = GetString(connection, "resourcePath");
+    return protocol == 1 || protocol == 6 || GetInteger(connection, "usage", -1) == 16 ||
+        HasPrefix(resource, "rtsp://") || HasPrefix(resource, "rtsps://");
+}
+
+std::string GetConnectionIp(json_t* connection)
 {
     if (!connection || !json_is_object(connection))
-        return fallback_ip;
+        return {};
 
     json_t* ip = json_object_get(connection, "ip");
-    if (json_is_string(ip))
+    if (json_is_string(ip) && ValidHost(JsonString(ip)))
         return JsonString(ip);
 
-    if (json_is_array(ip) && json_array_size(ip) > 0)
-        return JsonString(json_array_get(ip, 0));
+    if (json_is_array(ip))
+    {
+        size_t index;
+        json_t* entry;
+        json_array_foreach(ip, index, entry)
+        {
+            const std::string candidate = JsonString(entry);
+            if (ValidHost(candidate))
+                return candidate;
+        }
+    }
 
-    const std::string resource_path = GetString(connection, "resourcePath");
-    const std::string host = ExtractHostFromUrlLike(resource_path);
-    return host.empty() ? fallback_ip : host;
+    return ExtractHostFromUrlLike(GetString(connection, "resourcePath"));
 }
 
 int GetConnectionPort(json_t* connection)
 {
-    const int direct_port = GetInteger(connection, "port");
-    if (direct_port > 0)
+    const int direct_port = GetInteger(connection, "port", 0);
+    if (direct_port > 0 && direct_port <= 65535)
         return direct_port;
-
+    if (json_object_get(connection, "port"))
+        return 0;
     return ExtractPortFromUrlLike(GetString(connection, "resourcePath"));
 }
 
-std::string BuildSignalingUrlFromConnection(json_t* connection, const std::string& fallback_ip)
+std::string BuildSignalingUrlFromConnection(json_t* connection)
 {
+    if (IsNativeConnection(connection) || GetInteger(connection, "usage", -1) != 14)
+        return {};
+
     const std::string resource_path = GetString(connection, "resourcePath");
-    const std::string ip = GetConnectionIp(connection, fallback_ip);
-    int port = GetConnectionPort(connection);
-    if (port <= 0)
-        port = 443;
+    if (resource_path.find("://") != std::string::npos)
+        return ValidSignalingUrl(resource_path);
+    if (!resource_path.empty() && resource_path.front() != '/')
+        return {};
 
-    if (HasPrefix(resource_path, "wss://"))
-        return resource_path;
-
-    if (HasPrefix(resource_path, "https://"))
-        return "wss://" + resource_path.substr(strlen("https://"));
-
-    if (HasPrefix(resource_path, "rtsps://") || HasPrefix(resource_path, "rtsp://")) {
-        const std::string host = ExtractHostFromUrlLike(resource_path);
-        return host.empty() ? "" : "wss://" + host + "/nvst/";
-    }
-
-    if (!resource_path.empty() && resource_path.front() == '/' && !ip.empty())
-        return "wss://" + ip + ":" + std::to_string(port) + resource_path;
-
-    return ip.empty() ? "" : "wss://" + ip + ":443/nvst/";
+    const std::string ip = GetConnectionIp(connection);
+    if (ip.empty())
+        return {};
+    return ValidSignalingUrl("https://" + ip + ":443" +
+        (resource_path.empty() ? "/nvst/" : resource_path));
 }
 
 void AppendIceServer(SessionInfo& info, std::string url, std::string username, std::string credential)
@@ -234,67 +294,193 @@ void ApplySessionNetworkInfo(json_t* sess, SessionInfo& info)
         info.session_token = session_token;
 
     const std::string server_ip = GetString(sess, "serverIp");
-    if (!server_ip.empty())
+    if (ValidHost(server_ip))
         info.server_ip = server_ip;
 
     json_t* session_control = json_object_get(sess, "sessionControlInfo");
     CollectIceServersFromObject(session_control, info);
-    if (info.server_ip.empty() && session_control)
-        info.server_ip = GetString(session_control, "ip");
 
-    const std::string signaling_url = GetString(sess, "signalingUrl");
+    const std::string signaling_url = ValidSignalingUrl(GetString(sess, "signalingUrl"));
     if (!signaling_url.empty())
         info.signaling_url = signaling_url;
 
     json_t* connection_info_array = json_object_get(sess, "connectionInfo");
-    if (connection_info_array && json_is_array(connection_info_array)) {
+    if (connection_info_array && json_is_array(connection_info_array))
+    {
         const int priorities[] = {2, 17, 14};
-        for (int priority : priorities) {
+        for (int priority : priorities)
+        {
             std::string best_ip;
             int best_port = 0;
 
             size_t index;
             json_t* conn_info;
-            json_array_foreach(connection_info_array, index, conn_info) {
+            json_array_foreach(connection_info_array, index, conn_info)
+            {
                 CollectIceServersFromObject(conn_info, info);
-
-                if (GetInteger(conn_info, "usage") != priority)
+                if (GetInteger(conn_info, "usage", -1) != priority || IsNativeConnection(conn_info))
+                    continue;
+                if (priority == 14 && BuildSignalingUrlFromConnection(conn_info).empty())
                     continue;
 
-                const std::string fallback_ip = priority == 14 ? info.server_ip : "";
-                const std::string ip = GetConnectionIp(conn_info, fallback_ip);
+                const std::string ip = GetConnectionIp(conn_info);
                 const int port = GetConnectionPort(conn_info);
-                if (!ip.empty() && port > 0 && (priority != 14 || port > best_port)) {
+                if (!ip.empty() && port > 0 &&
+                    (best_ip.empty() || (priority == 14 && port > best_port)))
+                {
                     best_ip = ip;
                     best_port = port;
                 }
             }
 
-            if (!best_ip.empty() && best_port > 0) {
+            if (!best_ip.empty() && best_port > 0)
+            {
                 info.media_ip = best_ip;
                 info.media_port = best_port;
                 break;
             }
         }
 
-        if (info.signaling_url.empty()) {
-            size_t index;
-            json_t* conn_info;
-            json_array_foreach(connection_info_array, index, conn_info) {
-                CollectIceServersFromObject(conn_info, info);
-
-                if (GetInteger(conn_info, "usage") != 14)
-                    continue;
-
-                info.signaling_url = BuildSignalingUrlFromConnection(conn_info, info.server_ip);
+        if (info.signaling_url.empty())
+        {
+            // Prefer explicit signaling URLs. Relative /nvst paths are only
+            // accepted when CloudMatch supplies a valid host for usage=14.
+            for (bool explicit_url : {true, false})
+            {
+                size_t index;
+                json_t* conn_info;
+                json_array_foreach(connection_info_array, index, conn_info)
+                {
+                    CollectIceServersFromObject(conn_info, info);
+                    if (GetInteger(conn_info, "usage", -1) != 14 || IsNativeConnection(conn_info))
+                        continue;
+                    const std::string resource = GetString(conn_info, "resourcePath");
+                    const bool has_scheme = resource.find("://") != std::string::npos;
+                    if (has_scheme != explicit_url)
+                        continue;
+                    info.signaling_url = BuildSignalingUrlFromConnection(conn_info);
+                    if (!info.signaling_url.empty())
+                        break;
+                }
                 if (!info.signaling_url.empty())
                     break;
             }
         }
     }
 
-    if (info.signaling_url.empty() && session_control)
-        info.signaling_url = BuildSignalingUrlFromConnection(session_control, info.server_ip);
+    // Do not synthesize a signaling endpoint from sessionControlInfo or from
+    // RTSP/RTSPS descriptors. The control host is for CloudMatch HTTP calls;
+    // signaling must come from an explicit, valid WebRTC descriptor.
+    if (!info.signaling_url.empty())
+        info.server_ip = ParseEndpoint(info.signaling_url).host;
+}
+
+int WireInteger(json_t* value, int fallback)
+{
+    if (json_is_integer(value))
+    {
+        const json_int_t number = json_integer_value(value);
+        return number >= std::numeric_limits<int>::min() &&
+            number <= std::numeric_limits<int>::max() ? static_cast<int>(number) : fallback;
+    }
+    if (!json_is_string(value))
+        return fallback;
+
+    const std::string text = JsonString(value);
+    int number = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), number);
+    return parsed.ec == std::errc() && parsed.ptr == text.data() + text.size()
+        ? number : fallback;
+}
+
+std::string ResolveSessionControlBaseUrl(json_t* session, const std::string& fallback)
+{
+    json_t* control = json_object_get(session, "sessionControlInfo");
+    const std::string host = Lowercase(GetString(control, "ip"));
+    json_t* port = json_object_get(control, "port");
+    if (!ValidHost(host) || (port && WireInteger(port) != 443))
+        return fallback;
+
+    const Endpoint origin = ParseEndpoint(fallback);
+    const auto nvidia_host = [](const std::string& value) {
+        return value.ends_with(".cloudmatchbeta.nvidiagrid.net") ||
+            value.ends_with(".cloudmatch.nvidiagrid.net") ||
+            value.ends_with(".geforcenow.nvidiagrid.net");
+    };
+    if (origin.host.empty() || !nvidia_host(Lowercase(origin.host)) ||
+        !nvidia_host(host) || host.rfind("np-", 0) != 0)
+        return fallback;
+
+    return "https://" + host + "/";
+}
+
+void ApplyQueueAdInfo(json_t* session, SessionInfo& info)
+{
+    if (!session || !json_is_object(session))
+        return;
+
+    const auto required = [](json_t* value) {
+        return json_is_true(value) || WireInteger(value, 0) == 1;
+    };
+    info.ads_pending = required(json_object_get(session, "sessionAdsRequired")) ||
+        required(json_object_get(session, "isAdsRequired")) ||
+        required(json_object_get(json_object_get(session, "sessionProgress"), "isAdsRequired"));
+
+    json_t* ads = json_object_get(session, "sessionAds");
+    size_t index;
+    json_t* ad;
+    json_array_foreach(ads, index, ad)
+    {
+        std::string id = GetString(ad, "adId");
+        json_t* id_value = json_object_get(ad, "adId");
+        if (json_is_integer(id_value))
+            id = std::to_string(json_integer_value(id_value));
+        if (id.empty() || id.size() > 256)
+            continue;
+        if (std::find(info.queue_ad_ids.begin(), info.queue_ad_ids.end(), id) == info.queue_ad_ids.end())
+        {
+            if (info.queue_ad_ids.size() >= 32)
+                throw std::runtime_error("NVIDIA returned too many queue ads.");
+            info.queue_ad_ids.push_back(std::move(id));
+        }
+    }
+    info.ads_pending = info.ads_pending || !info.queue_ad_ids.empty();
+}
+
+bool CloudMatchResponseSucceeded(const HttpResponse& response)
+{
+    if (response.status_code < 200 || response.status_code >= 300)
+        return false;
+    if (response.body.empty())
+        return true;
+    try
+    {
+        JsonPtr root = LoadJson(response.body);
+        return json_is_object(root.get()) && WireInteger(json_object_get(
+            json_object_get(root.get(), "requestStatus"), "statusCode"), -1) == 1;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+std::string BuildQueueAdCancellationBody(const std::string& id)
+{
+    JsonPtr root(json_object(), &json_decref);
+    json_object_set_new(root.get(), "action", json_integer(6));
+    json_t* updates = json_array();
+    json_t* ad = json_object();
+    json_object_set_new(ad, "adId", json_string(id.c_str()));
+    json_object_set_new(ad, "adAction", json_integer(5));
+    json_object_set_new(ad, "clientTimestamp", json_integer(std::time(nullptr)));
+    json_object_set_new(ad, "cancelReason", json_string("FAILED_TO_REQUEST_ADS"));
+    json_object_set_new(ad, "watchedTimeInMs", json_integer(0));
+    json_object_set_new(ad, "pausedTimeInMs", json_integer(0));
+    json_object_set_new(ad, "adDurationInMs", json_integer(0));
+    json_array_append_new(updates, ad);
+    json_object_set_new(root.get(), "adUpdates", updates);
+    return DumpJson(root.get());
 }
 
 std::string BuildSessionBody(
@@ -327,9 +513,12 @@ std::string BuildSessionBody(
     json_object_set_new(req, "clientIdentification", json_string("GFN-PC"));
     json_object_set_new(req, "deviceHashId", json_string(device_id.c_str()));
     json_object_set_new(req, "clientVersion", json_string("30.0"));
-    json_object_set_new(req, "clientPlatformName", json_string("windows"));
+    json_object_set_new(req, "clientPlatformName", json_string("browser"));
 
-    json_object_set_new(req, "availableSupportedControllers", json_array());
+    // v1.26.5: Declarar mando estandar conectado para habilitar soporte haptico remoto en CloudMatch.
+    json_t* supported_controllers = json_array();
+    json_array_append_new(supported_controllers, json_integer(1));
+    json_object_set_new(req, "availableSupportedControllers", supported_controllers);
     json_object_set_new(req, "sdkVersion", json_string("1.0"));
     json_object_set_new(req, "streamerVersion", json_integer(1));
     json_object_set_new(req, "useOps", json_true());
@@ -379,7 +568,8 @@ std::string BuildSessionBody(
     json_object_set_new(features, "enabledL4S", json_false());
     json_object_set_new(features, "mouseMovementFlags", json_integer(0));
     json_object_set_new(features, "trueHdr", json_false());
-    json_object_set_new(features, "supportedHidDevices", json_integer(0));
+    // v1.26.5: Anunciar mascara HID compatible con a=ri.hidDeviceMask:4 de la oferta NVST.
+    json_object_set_new(features, "supportedHidDevices", json_integer(4));
     json_object_set_new(features, "profile", json_integer(0));
     json_object_set_new(features, "fallbackToLogicalResolution", json_false());
     json_object_set_new(features, "hidDevices", json_null());
@@ -396,7 +586,12 @@ std::string BuildSessionBody(
     json_object_set_new(features, "maxBitrateKbps", json_integer(effectiveBitrateKbps));
     json_object_set_new(features, "codec", json_integer(1));
     json_object_set_new(features, "vsync", json_false());
-    json_object_set_new(features, "dynamicStreamingMode", json_integer(1));
+    const bool is_original_quality =
+        stream_settings.image_quality_mode.empty() ||
+        stream_settings.image_quality_mode == "Original" ||
+        stream_settings.image_quality_mode == "original";
+    json_object_set_new(features, "dynamicStreamingMode",
+                        json_integer(is_original_quality ? 0 : 1));
     json_object_set_new(features, "audioChannelCount", json_integer(2));
     json_object_set_new(req, "requestedStreamingFeatures", features);
 
@@ -439,13 +634,13 @@ std::string CreateNetworkTestSession(
     json_object_set_new(profile, "heightInPixels", json_integer(stream_settings.height));
     json_object_set_new(profile, "framesPerSecond", json_integer(stream_settings.fps));
     json_object_set_new(
-        request, "clientPlatformName", json_string("windows"));
+        request, "clientPlatformName", json_string("browser"));
     json_object_set_new(request, "netTestProfile", profile);
     json_object_set_new(root.get(), "netTestRequestData", request);
 
     const HttpResponse response = http_client.Post(
         streaming_base_url + "v2/nettestsession",
-        GfnClient::kUserAgent,
+        kBrowserUserAgent,
         headers,
         DumpJson(root.get()),
         proxy_url);
@@ -464,8 +659,9 @@ std::string CreateNetworkTestSession(
 
 int ParseSessionStatus(json_t* status)
 {
-    if (json_is_integer(status))
-        return static_cast<int>(json_integer_value(status));
+    const int numeric = WireInteger(status, -1);
+    if (numeric >= 0)
+        return numeric;
 
     if (!json_is_string(status))
         return -1;
@@ -498,3 +694,4 @@ int ParseSessionStatus(json_t* status)
 
 } // namespace gfn::cloud_session
 } // namespace opennow
+

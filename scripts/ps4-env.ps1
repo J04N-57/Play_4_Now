@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $toolchainRoot = Join-Path $projectRoot 'tools\openorbis\OpenOrbis\PS4Toolchain'

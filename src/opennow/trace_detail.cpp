@@ -80,14 +80,14 @@ void StartTrace()
     if (traceStarted) return;
     traceStart = std::chrono::steady_clock::now();
     traceStarted = true;
-    mkdir("/data/gfnps4", 0777);
+    mkdir("/data/p4ncloud", 0777);
 
     // Se TRUNCAN los dos ficheros: esta traza es de la ejecucion actual, no historica. El log unificado
     // (`diagnostic.log`) es el que conserva el historial.
     {
-        FILE* f = std::fopen("/data/gfnps4/trace_boot.txt", "w");
+        FILE* f = std::fopen("/data/p4ncloud/trace_boot.txt", "w");
         if (f) {
-            std::fputs("TRAZA DETALLADA DE ARRANQUE - AJ GeForce NOW PS4\n", f);
+            std::fputs("TRAZA DETALLADA DE ARRANQUE - Play 4 Now\n", f);
             std::fputs("Cada linea: +<ms desde el inicio de la traza> [PASO] detalle\n", f);
             std::fflush(f);
             fsync(fileno(f));
@@ -95,7 +95,7 @@ void StartTrace()
         }
     }
     {
-        FILE* f = std::fopen("/data/gfnps4/trace_stream.csv", "w");
+        FILE* f = std::fopen("/data/p4ncloud/trace_stream.csv", "w");
         if (f) {
             // Cabecera explicita: cada columna responde a una pregunta concreta (ver el .hpp).
             std::fputs("t_ms,frame,gen,reused,src_w,src_h,dst_w,dst_h,scaled,q,dec_fps,pres_us,budget_us,over\n", f);
@@ -104,14 +104,14 @@ void StartTrace()
         }
     }
     {
-        FILE* f = std::fopen("/data/gfnps4/trace_stream.txt", "w");
+        FILE* f = std::fopen("/data/p4ncloud/trace_stream.txt", "w");
         if (f) {
             std::fputs("TRAZA DE LA SESION DE JUEGO - hitos\n", f);
             std::fflush(f);
             std::fclose(f);
         }
     }
-    writeTimedLine("/data/gfnps4/trace_boot.txt", "TRAZA_INICIADA", true);
+    writeTimedLine("/data/p4ncloud/trace_boot.txt", "TRAZA_INICIADA", true);
 #else
     traceStart = std::chrono::steady_clock::now();
     traceStarted = true;
@@ -128,7 +128,7 @@ void BootStep(const char* step, const char* detail)
     } else {
         std::snprintf(text, sizeof(text), "%s", step ? step : "?");
     }
-    writeTimedLine("/data/gfnps4/trace_boot.txt", text, false);
+    writeTimedLine("/data/p4ncloud/trace_boot.txt", text, false);
 }
 
 void BootStepSync(const char* step, const char* detail)
@@ -141,7 +141,7 @@ void BootStepSync(const char* step, const char* detail)
     } else {
         std::snprintf(text, sizeof(text), "%s", step ? step : "?");
     }
-    writeTimedLine("/data/gfnps4/trace_boot.txt", text, true);
+    writeTimedLine("/data/p4ncloud/trace_boot.txt", text, true);
 }
 
 void StreamEvent(const char* event, const char* detail)
@@ -154,7 +154,7 @@ void StreamEvent(const char* event, const char* detail)
     } else {
         std::snprintf(text, sizeof(text), "%s", event ? event : "?");
     }
-    writeTimedLine("/data/gfnps4/trace_stream.txt", text, false);
+    writeTimedLine("/data/p4ncloud/trace_stream.txt", text, false);
 }
 
 void FrameRow(uint64_t frameIndex, uint64_t generation, int reused,
@@ -167,7 +167,7 @@ void FrameRow(uint64_t frameIndex, uint64_t generation, int reused,
     if (csvBuffer.size() >= kCsvBufferLimitBytes) {
         if (!csvOverflowed) {
             csvOverflowed = true;
-            writeTimedLine("/data/gfnps4/trace_stream.txt",
+            writeTimedLine("/data/p4ncloud/trace_stream.txt",
                            "AVISO: bufer del CSV lleno (4 MB); se deja de acumular por frame", true);
         }
         return;
@@ -195,7 +195,7 @@ void FlushTrace()
     if (!traceStarted) return;
     std::lock_guard<std::mutex> lock(traceMutex);
     if (csvBuffer.empty()) return;
-    appendLineToFile("/data/gfnps4/trace_stream.csv", csvBuffer.c_str(), false);
+    appendLineToFile("/data/p4ncloud/trace_stream.csv", csvBuffer.c_str(), false);
     csvBuffer.clear();
 }
 
@@ -212,7 +212,7 @@ void StreamSecond(int loopFps, int drawMs, int iterMs, uint64_t framesThisSecond
                       static_cast<unsigned long long>(framesThisSecond),
                       queueDepth, decodeFps, presentedTotal,
                       static_cast<unsigned long long>(csvRowsWritten));
-        writeTimedLine("/data/gfnps4/trace_stream.txt", text, false);
+        writeTimedLine("/data/p4ncloud/trace_stream.txt", text, false);
     }
     // El volcado va FUERA del candado de arriba para no bloquear la toma de datos mientras se escribe.
     FlushTrace();
@@ -230,7 +230,7 @@ void StopTrace()
     if (!traceStarted) return;
     FlushTrace();
     std::lock_guard<std::mutex> lock(traceMutex);
-    writeTimedLine("/data/gfnps4/trace_boot.txt", "TRAZA_CERRADA_ORDENADAMENTE", true);
+    writeTimedLine("/data/p4ncloud/trace_boot.txt", "TRAZA_CERRADA_ORDENADAMENTE", true);
 }
 
 } // namespace trace

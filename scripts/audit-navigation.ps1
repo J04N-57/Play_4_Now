@@ -1,56 +1,46 @@
-# Auditoria de coherencia entre el DIBUJADO y la NAVEGACION del centro de juego.
+# Auditoria de coherencia entre DIBUJADO y NAVEGACION (Play 4 Now v1.22 — UI Modular PSBox)
 #
-# POR QUE EXISTE
-# --------------
-# En la v3.31 aparecieron TRES fallos del menu que ninguna auditoria detecto, y en la v3.36 DOS mas
-# reportados desde la consola:
-#
-#   v3.31: tablas paralelas con nullptr; numero de tarjetas escrito a mano en tres sitios; filas mal
-#          contadas en la navegacion vertical.
-#   v3.36: "ACERCA DE" DESAPARECIO del menu (su rama del dispatch pedia indices que ya no existian),
-#          y el foco se iluminaba en una tarjeta distinta de la seleccionada.
-#
-# La causa comun de los cinco: EL DIBUJADO Y EL DISPATCH USABAN LISTAS DISTINTAS. Esta auditoria
-# comprueba que eso no pueda volver a pasar.
-#
-# QUE COMPRUEBA
-# -------------
-#   A) Existe UNA sola tabla de tarjetas (`buildHomeCards`) y el dibujado la usa.
-#   B) El dispatch de la X usa la MISMA tabla, no una cadena de `selection==N`.
-#   C) El numero de tarjetas es UNA constante y coincide con el numero de entradas.
-#   D) Cada accion declarada en el enum tiene su rama en el `switch`.
-#   E) La navegacion vertical usa las filas reales (kHomeRows) y no un numero suelto.
-#   F) La rejilla es coherente: columnas x filas == numero de tarjetas.
-#   G) El hit-test del raton usa la MISMA rejilla que el dibujado.
-#   H) Existe el log de verificacion del foco (MENU_FOCUS / MENU_NAV).
-#   I) No queda ningun `homeCardCount` suelto que pueda desincronizarse.
-#
-# Devuelve 0 si todo pasa, 1 si algo falla.
-
+# Comprueba que Biblioteca (0), Configuracion (1), Tienda (3), Buscar (9), Perfil unificado
+# y el Overlay de inicio (6) usen una sola fuente de verdad en src/ps4/ui/ y main.cpp.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$source = Join-Path $root 'src\ps4\main.cpp'
+$mainPath    = Join-Path $root 'src\ps4\main.cpp'
+$libPath     = Join-Path $root 'src\ps4\ui\ui_library_view.cpp'
+$libHdr      = Join-Path $root 'src\ps4\ui\ui_library_view.hpp'
+$storePath   = Join-Path $root 'src\ps4\ui\ui_store_view.cpp'
+$storeHdr    = Join-Path $root 'src\ps4\ui\ui_store_view.hpp'
+$searchPath  = Join-Path $root 'src\ps4\ui\ui_search_view.cpp'
+$searchHdr   = Join-Path $root 'src\ps4\ui\ui_search_view.hpp'
+$settingsPath = Join-Path $root 'src\ps4\ui\ui_settings_view.cpp'
+$settingsHdr  = Join-Path $root 'src\ps4\ui\ui_settings_view.hpp'
+$profilePath  = Join-Path $root 'src\ps4\ui\ui_profile_menu.cpp'
+$profileHdr   = Join-Path $root 'src\ps4\ui\ui_profile_menu.hpp'
+$streamMPath  = Join-Path $root 'src\ps4\ui\ui_stream_menu.cpp'
+$streamMHdr   = Join-Path $root 'src\ps4\ui\ui_stream_menu.hpp'
+$aboutPath    = Join-Path $root 'src\ps4\ui\ui_about_view.cpp'
+$aboutHdr     = Join-Path $root 'src\ps4\ui\ui_about_view.hpp'
+$accountPath  = Join-Path $root 'src\ps4\ui\ui_account_view.cpp'
+$accountHdr   = Join-Path $root 'src\ps4\ui\ui_account_view.hpp'
+$topPath      = Join-Path $root 'src\ps4\ui\ui_topbar.cpp'
+$detailPath   = Join-Path $root 'src\ps4\ui\ui_game_detail_view.cpp'
+$detailHdr    = Join-Path $root 'src\ps4\ui\ui_game_detail_view.hpp'
+$hudPath      = Join-Path $root 'src\ps4\ui\ui_stats_hud.cpp'
+$hudHdr       = Join-Path $root 'src\ps4\ui\ui_stats_hud.hpp'
 
-if (-not (Test-Path -LiteralPath $source)) {
-    Write-Host "No existe $source" -ForegroundColor Red
-    exit 2
+foreach ($req in @($mainPath, $libPath, $libHdr, $storePath, $storeHdr, $searchPath, $searchHdr, $settingsPath, $settingsHdr, $profilePath, $profileHdr, $streamMPath, $streamMHdr, $aboutPath, $aboutHdr, $accountPath, $accountHdr, $topPath, $detailPath, $detailHdr, $hudPath, $hudHdr)) {
+    if (-not (Test-Path -LiteralPath $req)) {
+        Write-Host "No existe $req" -ForegroundColor Red
+        exit 2
+    }
 }
-$text = Get-Content -LiteralPath $source -Raw
-$lines = Get-Content -LiteralPath $source
 
-# CODIGO SIN LINEAS DE COMENTARIO.
-#
-# POR QUE HACE FALTA: los comentarios de este fichero EXPLICAN los fallos que se corrigieron y citan
-# literalmente los patrones prohibidos ("estaba con ys[]={265,440,615,790}", "tenia una rama especial
-# else if(nextRow==2) selection=4", "esto era una funcion homeCardCount()"). Buscando sobre el texto
-# completo, la propia documentacion del fallo hacia saltar la comprobacion que lo vigila.
-#
-# SE QUITAN SOLO LAS LINEAS QUE EMPIEZAN POR // (tras espacios). Es deliberadamente conservador:
-# intentar quitar tambien los comentarios de bloque con una expresion regular SE COMIO MEDIO FICHERO
-# (403.388 -> 189.326 caracteres), porque `/*` aparece dentro de cadenas de texto. Una auditoria que
-# analiza codigo equivocado es peor que no tenerla: aqui se sacrifica cobertura (un comentario al final
-# de una linea de codigo se sigue viendo) a cambio de no romper el analisis.
-$code = ($lines | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+$mainCode    = ((Get-Content -LiteralPath $mainPath)    | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+$libCode     = ((Get-Content -LiteralPath $libPath)     | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+$libHCode    = ((Get-Content -LiteralPath $libHdr)      | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+$storeHCode  = ((Get-Content -LiteralPath $storeHdr)    | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+$searchHCode   = ((Get-Content -LiteralPath $searchHdr)    | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+$settingsHCode = ((Get-Content -LiteralPath $settingsHdr)  | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+$profileHCode  = ((Get-Content -LiteralPath $profileHdr)   | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
 
 $fail = 0
 function Check($name, $ok, $detail) {
@@ -62,126 +52,88 @@ function Check($name, $ok, $detail) {
         $script:fail++
     }
 }
-function Val($pattern) {
-    $m = [regex]::Match($code, $pattern)
-    if ($m.Success) { return $m.Groups[1].Value }
-    return $null
-}
 
 Write-Host ""
-Write-Host "  AUDITORIA DE NAVEGACION Y DIBUJADO (centro de juego)" -ForegroundColor Cyan
+Write-Host "  AUDITORIA DE NAVEGACION Y DIBUJADO (UI modular v1.22: + Menu lateral en partida y Touchpad)" -ForegroundColor Cyan
 Write-Host ""
 
-# --- A) Una sola tabla de tarjetas ---
-$builders = ([regex]::Matches($code, 'static void buildHomeCards\(')).Count
-Check "existe UNA sola funcion buildHomeCards()" ($builders -eq 1) ("encontradas: {0}" -f $builders)
+Check "draw() usa drawModernLibraryAndOverlay() en pages 0, 1, 3, 4, 6, 8 y 10 (v1.25)" `
+      ($mainCode -match 'if\(sdlAvailable && \(page == 0 \|\| page == 1 \|\| page == 3 \|\| page == 4 \|\| page == 6 \|\| page == 8 \|\| page == 10\)\)') `
+      "falta la ruta modular de Biblioteca/Configuracion/Tienda/Perfil/Overlay/Info/Detalle en draw()"
 
-# El dibujado tiene que llamarla, no tener su propia tabla.
-$drawCalls = ([regex]::Matches($code, 'buildHomeCards\(cards,')).Count
-Check "el dibujado y el dispatch llaman a buildHomeCards()" ($drawCalls -ge 3) `
-      ("llamadas: {0} (se esperan al menos 3: dibujado, dispatch y logs de foco)" -f $drawCalls)
+Check "drawModernLibraryAndOverlay() invoca DrawLibraryView, DrawSettingsView, DrawStoreView, DrawAccountView, DrawAboutView, DrawGameDetailView y DrawLaunchOverlay" `
+      (($mainCode -match 'p4n::ui::DrawLibraryView\(') -and ($mainCode -match 'p4n::ui::DrawSettingsView\(') -and ($mainCode -match 'p4n::ui::DrawStoreView\(') -and ($mainCode -match 'p4n::ui::DrawAccountView\(') -and ($mainCode -match 'p4n::ui::DrawAboutView\(') -and ($mainCode -match 'p4n::ui::DrawGameDetailView\(') -and ($mainCode -match 'p4n::ui::DrawLaunchOverlay\(')) `
+      "faltan llamadas a vistas modulares en drawModernLibraryAndOverlay()"
 
-# --- B) El dispatch NO usa indices magicos ---
-$magicDispatch = ([regex]::Matches($code, 'if\(selection==\d\)\s*\{\s*page=')).Count
-Check "el dispatch de la X no usa selection==N" ($magicDispatch -eq 0) `
-      ("apariciones: {0} (debe usar switch sobre la accion de la tarjeta)" -f $magicDispatch)
+Check "HUD flotante moderno Gontserrat (ui_stats_hud) y catalogo de Tienda independiente conectados (v1.25)" `
+      (($mainCode -match 'p4n::ui::DrawStatsHud\(') -and ($mainCode -match 'refreshStreamStatsHud\(') -and ($mainCode -match 'startStoreCatalogFetch\(') -and ($mainCode -match 'publishPendingStoreCatalog\(')) `
+      "falta integracion de HUD flotante v1.25 o catalogo de Tienda independiente en main.cpp"
 
-$switchOnAction = [regex]::IsMatch($code, 'switch\(cards\[index\]\.action\)')
-Check "el dispatch hace switch(cards[index].action)" $switchOnAction `
-      "no se encontro el switch sobre la accion de la tarjeta"
+Check "transicion al stream conserva fondo del juego sin pantalla Preparando el equipo (v1.24)" `
+      (($mainCode -match 'prepareStreamLaunchWallpaper\(') -and ($mainCode -match 'drawStreamWaitingWallpaper\(')) `
+      "falta transicion continua con fondo del juego en main.cpp"
 
-# --- C) El numero de tarjetas es una constante coherente ---
-$count = Val 'constexpr int kHomeCardCount = (\d+);'
-Check "kHomeCardCount esta definido" ($null -ne $count) "no se encontro kHomeCardCount"
+Check "Tienda optimizada con StoreCover 1:1 y catalogo maestro preclasificado (v1.24)" `
+      (($mainCode -match 'SetStoreCoverTargetSize\(') -and ($mainCode -match 'rebuildStoreMasterCatalog\(')) `
+      "falta optimizacion de Tienda en main.cpp"
 
-# Contar las asignaciones `out[N]={` dentro de buildHomeCards.
-$builderBody = [regex]::Match($code, 'static void buildHomeCards\([^\)]*\)\s*\{(.*?)\n\}', 'Singleline')
-$entries = 0
-if ($builderBody.Success) {
-    $entries = ([regex]::Matches($builderBody.Groups[1].Value, 'out\[\d+\]=')).Count
+Check "nav(), moveHorizontal() y activate() delegan page==0 en ui_library_view" `
+      (($mainCode -match 'LibraryMoveVertical\(') -and ($mainCode -match 'LibraryMoveHorizontal\(') -and ($mainCode -match 'LibraryActivate\(')) `
+      "faltan llamadas a LibraryMoveVertical/Horizontal/Activate en main.cpp"
+
+Check "nav(), moveHorizontal() y activate() delegan page==3 en ui_store_view (con busqueda integrada)" `
+      (($mainCode -match 'StoreMoveVertical\(') -and ($mainCode -match 'StoreMoveHorizontal\(') -and ($mainCode -match 'StoreActivate\(') -and ($mainCode -match 'StoreItemMatchesSearch\(') -and ($mainCode -match 'openCatalogSearchKeyboard\(')) `
+      "faltan llamadas a StoreMoveVertical/Horizontal/Activate o busqueda integrada en main.cpp"
+
+Check "nav(), moveHorizontal() y activate() delegan page==1 en ui_settings_view" `
+      (($mainCode -match 'SettingsMoveVertical\(') -and ($mainCode -match 'SettingsMoveHorizontal\(') -and ($mainCode -match 'SettingsActivate\(')) `
+      "faltan llamadas a SettingsMoveVertical/Horizontal/Activate en main.cpp"
+
+Check "clics de raton usan LibraryHandleClick, SettingsHandleClick y StoreHandleClick" `
+      (($mainCode -match 'LibraryHandleClick\(') -and ($mainCode -match 'SettingsHandleClick\(') -and ($mainCode -match 'StoreHandleClick\(')) `
+      "faltan manejadores de clic en main.cpp"
+
+$profEnum = [regex]::Match($profileHCode, 'enum class ProfileAction\s*:\s*int\s*\{(.*?)\};', 'Singleline')
+$profDeclared = @()
+if ($profEnum.Success) {
+    $profDeclared = [regex]::Matches($profEnum.Groups[1].Value, '([A-Z][A-Za-z]+)\s*=') | ForEach-Object { $_.Groups[1].Value }
 }
-Check "la tabla tiene tantas entradas como dice kHomeCardCount" `
-      ($null -ne $count -and [int]$count -eq $entries) `
-      ("kHomeCardCount={0} entradas={1}" -f $count, $entries)
+Check "ProfileAction declara acciones del menu desplegable (v1.23)" ($profDeclared.Count -ge 5) ("encontradas: {0}" -f $profDeclared.Count)
 
-# --- D) Cada accion tiene su rama ---
-$actionEnum = [regex]::Match($code, 'enum class HomeAction \{(.*?)\};', 'Singleline')
-$declared = @()
-if ($actionEnum.Success) {
-    $declared = [regex]::Matches($actionEnum.Groups[1].Value, '(k[A-Za-z]+)') | ForEach-Object { $_.Groups[1].Value }
+$profSinRama = @()
+foreach ($a in $profDeclared) {
+    if ($mainCode -notmatch ("ProfileAction::{0}:" -f $a)) { $profSinRama += $a }
 }
-Check "el enum HomeAction declara acciones" ($declared.Count -gt 0) "no se pudo leer el enum"
+Check "todas las acciones de ProfileAction tienen rama en main.cpp" ($profSinRama.Count -eq 0) `
+      ("sin rama: {0}" -f ($profSinRama -join ', '))
 
-$sinRama = @()
-foreach ($a in $declared) {
-    if (-not [regex]::IsMatch($code, ("case HomeAction::{0}:" -f $a))) { $sinRama += $a }
+$tabsMissing = @()
+foreach ($t in @('Library', 'Store', 'Settings', 'Profile')) {
+    if ($mainCode -notmatch ("UiTab::{0}:" -f $t)) { $tabsMissing += $t }
 }
-Check "todas las acciones tienen rama en el switch" ($sinRama.Count -eq 0) `
-      ("sin rama: {0}" -f ($sinRama -join ', '))
+Check "todas las pestanas UiTab tienen rama en openUiTab()" ($tabsMissing.Count -eq 0) `
+      ("sin rama: {0}" -f ($tabsMissing -join ', '))
 
-# Y todas las acciones estan USADAS por alguna tarjeta: una accion sin tarjeta es codigo muerto.
-$sinTarjeta = @()
-foreach ($a in $declared) {
-    $usos = ([regex]::Matches($code, ("HomeAction::{0}" -f $a))).Count
-    # 1 uso = solo la rama del switch; 2 o mas = declarada, usada por una tarjeta y con rama.
-    if ($usos -lt 2) { $sinTarjeta += $a }
-}
-Check "todas las acciones las usa alguna tarjeta" ($sinTarjeta.Count -eq 0) `
-      ("acciones sin tarjeta (codigo muerto): {0}" -f ($sinTarjeta -join ', '))
+Check "startPreparedStream() libera g_p4nImageCache.ClearRamCache()" `
+      ($mainCode -match 'g_p4nImageCache\.ClearRamCache\(\)') `
+      "falta ClearRamCache() antes del stream"
 
-# --- E) Filas reales de la rejilla ---
-$rows = Val 'constexpr int kHomeRows = (\d+);'
-Check "kHomeRows esta definido" ($null -ne $rows) "no se encontro kHomeRows"
+Check "menu lateral en partida (v1.22) conectado en main.cpp con auto-retry ICE" `
+      (($mainCode -match 'p4n::ui::DrawStreamMenu\(') -and ($mainCode -match 'STREAM_STARTUP_AUTO_RETRY') -and ($mainCode -match 'openStreamKeyboardAsync\(')) `
+      "falta integracion de ui_stream_menu, teclado OSK o auto-retry ICE"
 
-$navRows = Val 'const int nextRow=\(row\+direction\+kHomeRows\)%kHomeRows;'
-Check "la navegacion vertical usa kHomeRows" ($null -ne $navRows) `
-      "la navegacion vertical no usa (row+direction+kHomeRows)%kHomeRows"
+Check "keepalive_verify=1.19.1 intacto en main.cpp" `
+      (($mainCode -match 'keepalive_verify=1\.19\.1') -and ($mainCode -match 'startRecoverableSessionVerify\(')) `
+      "se altero la logica de v1.19.1"
 
-# Ya no debe existir la rama especial de la fila incompleta: con filas completas sobra.
-$ramaEspecial = ([regex]::Matches($code, 'else if\(nextRow==\d\) selection=\d')).Count
-Check "no queda la rama especial de fila incompleta" ($ramaEspecial -eq 0) `
-      ("apariciones: {0}" -f $ramaEspecial)
+$foco = ([regex]::Matches($mainCode, '"MENU_FOCUS"')).Count
+Check "existe el log MENU_FOCUS al mover la cruceta" ($foco -ge 2) ("apariciones: {0}" -f $foco)
+$navLog = ([regex]::Matches($mainCode, '"MENU_NAV"')).Count
+Check "existe el log MENU_NAV al ejecutar acciones" ($navLog -ge 2) ("apariciones: {0}" -f $navLog)
 
-# --- F) La rejilla cuadra ---
-$cols = Val 'const int cardXs\[(\d+)\]'
-if ($null -ne $cols -and $null -ne $rows -and $null -ne $count) {
-    $producto = [int]$cols * [int]$rows
-    Check "columnas x filas == numero de tarjetas" ($producto -eq [int]$count) `
-          ("{0} columnas x {1} filas = {2}, pero hay {3} tarjetas" -f $cols, $rows, $producto, $count)
-} else {
-    Check "se pudo leer la rejilla" $false "faltan cardXs, kHomeRows o kHomeCardCount"
-}
-
-# --- G) El hit-test del raton usa la MISMA rejilla ---
-$mouseBody = [regex]::Match($code, 'static void handleMousePosition\(int x,int y\) \{(.*?)\n\}', 'Singleline')
-if ($mouseBody.Success) {
-    $mb = $mouseBody.Groups[1].Value
-    # La primera rama (page==0) es la del centro de juego.
-    $primerBloque = $mb.Substring(0, [Math]::Min(700, $mb.Length))
-    Check "el hit-test del raton usa kHomeRows" ($primerBloque -match 'ys\[kHomeRows\]') `
-          "no se encontro 'ys[kHomeRows]' en la rama del centro de juego"
-    Check "el hit-test del raton usa kHomeCardCount" ($primerBloque -match 'kHomeCardCount') `
-          "no se encontro kHomeCardCount en la rama del centro de juego"
-    # Un array de y con cuatro valores seria la rejilla vieja.
-    $ysCuatro = [regex]::IsMatch($primerBloque, 'ys\[\]\s*=\s*\{[^}]*,[^}]*,[^}]*,[^}]*\}')
-    Check "el hit-test no tiene cuatro filas (rejilla vieja)" (-not $ysCuatro) `
-          "se encontro un array de y con cuatro valores"
-} else {
-    Check "se pudo leer handleMousePosition" $false "no se encontro la funcion"
-}
-
-# --- H) Logs de verificacion del foco ---
-$foco = ([regex]::Matches($code, '"MENU_FOCUS"')).Count
-Check "existe el log MENU_FOCUS al mover la cruceta" ($foco -ge 2) `
-      ("apariciones: {0} (se esperan 2: navegacion vertical y horizontal)" -f $foco)
-$navLog = ([regex]::Matches($code, '"MENU_NAV"')).Count
-Check "existe el log MENU_NAV al pulsar X" ($navLog -ge 1) `
-      ("apariciones: {0}" -f $navLog)
-
-# --- I) No queda la funcion trampa ---
-$trampa = ([regex]::Matches($code, 'homeCardCount')).Count
-Check "no queda ningun homeCardCount suelto" ($trampa -eq 0) `
-      ("apariciones: {0} (el numero de tarjetas debe salir solo de kHomeCardCount)" -f $trampa)
+Check "kLibraryVisibleCards=7, kLibraryGridCols=7, kStoreGridCols=6, kStoreGridVisibleRows=3 y kSettingsVisibleRegionRows=7 definidas (v1.26.12)" `
+      (($libHCode -match 'kLibraryVisibleCards\s*=\s*7') -and ($libHCode -match 'kLibraryGridCols\s*=\s*7') -and ($libCode -match 'kLibraryVisibleCards') -and ($storeHCode -match 'kStoreGridCols\s*=\s*6') -and ($storeHCode -match 'kStoreGridVisibleRows\s*=\s*3') -and ($settingsHCode -match 'kSettingsVisibleRegionRows\s*=\s*7')) `
+      "faltan constantes de rejilla/modal v1.26.12"
 
 Write-Host ""
 if ($fail -eq 0) {

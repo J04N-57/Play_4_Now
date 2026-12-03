@@ -122,9 +122,9 @@ StreamSettings Sanitize(StreamSettings settings)
     }
 
     settings.audio_volume = std::max(800, std::min(1600, settings.audio_volume));
-    settings.audio_buffer_ms = std::max(30, std::min(100, settings.audio_buffer_ms));
+    settings.audio_buffer_ms = std::max(20, std::min(120, settings.audio_buffer_ms));
     if (settings.video_backend != "Auto" && settings.video_backend != "NVDEC" &&
-        settings.video_backend != "Software")
+        settings.video_backend != "Hardware" && settings.video_backend != "Software")
         settings.video_backend = "Auto";
 
     const auto& languages = GameLanguageOptions();

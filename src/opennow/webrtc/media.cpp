@@ -15,12 +15,41 @@
 using namespace opennow::webrtc::internal;
 
 
+#ifdef __ORBIS__
+void* WebRtcSession::decoder_thread_entry(void* arg) {
+    auto* self = static_cast<WebRtcSession*>(arg);
+    if (self) self->decoder_loop();
+    return nullptr;
+}
+#endif
+
 void WebRtcSession::start_decoder_worker() {
     if (decoder_running_.exchange(true))
         return;
 
+#ifdef __ORBIS__
+    constexpr size_t kDecoderStackBytes = 2u * 1024u * 1024u; // 2 MiB para Videodec2/FFmpeg en PS4
+    pthread_attr_t attr;
+    int rc = -1;
+    if (pthread_attr_init(&attr) == 0) {
+        (void)pthread_attr_setstacksize(&attr, kDecoderStackBytes);
+        rc = pthread_create(&decoder_pthread_, &attr, &WebRtcSession::decoder_thread_entry, this);
+        pthread_attr_destroy(&attr);
+    }
+    if (rc != 0) {
+        rc = pthread_create(&decoder_pthread_, nullptr, &WebRtcSession::decoder_thread_entry, this);
+    }
+    if (rc == 0) {
+        decoder_pthread_active_ = true;
+        AppendStreamLog("DECODE worker_started stack=2MiB");
+    } else {
+        decoder_running_.store(false, std::memory_order_release);
+        AppendStreamLog("DECODE worker_start_failed rc=" + std::to_string(rc));
+    }
+#else
     decoder_thread_ = std::thread(&WebRtcSession::decoder_loop, this);
     AppendStreamLog("DECODE worker_started");
+#endif
 }
 
 void WebRtcSession::decoder_loop() {
@@ -53,8 +82,13 @@ void WebRtcSession::decoder_loop() {
         RecordLatency(queue_wait_buckets_, queue_wait_us);
         AtomicMax(queue_wait_us_max_, queue_wait_us);
 
+#ifdef __ORBIS__
+        if (reset_decoder && decoder_)
+            decoder_->reset_stream();
+#else
         if (reset_decoder && decoder_ && !decoder_->uses_hardware_frames())
             decoder_->reset_stream();
+#endif
 
         const int decoded = decoder_
             ? decoder_->submit_decode_unit(unit.data.data(), static_cast<int>(unit.data.size()), unit.rtp_timestamp)
@@ -171,12 +205,17 @@ void WebRtcSession::enqueue_decode_unit(const uint8_t* data, size_t size, uint32
     const bool idr = ContainsH264Idr(data, size);
     std::lock_guard<std::mutex> lock(decoder_queue_mutex_);
 
-    const size_t kMaxQueuedAccessUnits =
-        opennow::video::MaximumQueuedAccessUnits(settings_.fps);
+    // v1.16 (estilo XCloud4 stream_au_queue): absorber rafagas 1080p60 sin vaciar la cola
+    // prematuramente (24 cuadros a 60 FPS, 12 a 30 FPS y 180 ms de margen).
+    const int safe_fps = std::max(1, settings_.fps);
+    const size_t kMaxQueuedAccessUnits = std::max<size_t>(
+        opennow::video::MaximumQueuedAccessUnits(safe_fps),
+        static_cast<size_t>(std::clamp((safe_fps * 2) / 5, 6, 24)));
+    const int kMaxDecodeDelayMs = std::max(opennow::video::MaximumDecodeQueueDelayMs(), 180);
     const auto now = std::chrono::steady_clock::now();
     const bool stale_backlog = !decoder_queue_.empty() &&
         now - decoder_queue_.front().enqueued_at >=
-            std::chrono::milliseconds(opennow::video::MaximumDecodeQueueDelayMs());
+            std::chrono::milliseconds(kMaxDecodeDelayMs);
     if (stale_backlog || decoder_queue_.size() >= kMaxQueuedAccessUnits) {
         decoder_queue_drops_ += static_cast<int>(decoder_queue_.size());
         clear_decoder_queue_locked();
@@ -271,11 +310,11 @@ void WebRtcSession::maybe_recover_decode_stall() {
     const auto now = std::chrono::steady_clock::now();
     const uint64_t now_us = NowUs();
     const uint64_t stalled_ms = now_us >= last_decoded_us ? (now_us - last_decoded_us) / 1000 : 0;
-    if (stalled_ms < 1500)
+    if (stalled_ms < 2000)
         return;
 
     if (last_decode_stall_request_at_.time_since_epoch().count() != 0 &&
-        now - last_decode_stall_request_at_ < std::chrono::seconds(2)) {
+        now - last_decode_stall_request_at_ < std::chrono::milliseconds(2500)) {
         return;
     }
 
@@ -316,26 +355,33 @@ void WebRtcSession::maybe_recover_rtp_damage() {
                         " late=" + std::to_string(stats.late_packets_dropped) +
                         " forced=" + std::to_string(stats.forced_sequence_skips));
     }
-    // Once a reference picture is missing, subsequent P frames are not safe to
-    // display on either backend. Hold the previous good frame and resume from
-    // an IDR; only the software decoder is flushed because Deko3D can still own
-    // references to NVDEC output surfaces.
-    std::lock_guard<std::mutex> queue_lock(decoder_queue_mutex_);
-    if (!decoder_recovery_.waiting_for_idr()) {
-        decoder_queue_drops_ += static_cast<int>(decoder_queue_.size());
-        clear_decoder_queue_locked();
-        decoder_recovery_.require_resync();
+    // v1.15: NO vaciar la cola ni bloquear al decodificador ante 1-2 paquetes sueltos.
+    // En v1.14 eso descartaba 2.015 cuadros sanos esperando un IDR 1080p gigante.
+    // Solo exigir resync IDR tras una rafaga sostenida de perdida (>=4 de golpe o >=6 en 2 s);
+    // si Videodec2 detecta un error real de decodificacion, decoder_loop ya resincroniza.
+    if (rtp_damage_burst_started_at_.time_since_epoch().count() == 0 ||
+        now - rtp_damage_burst_started_at_ >= std::chrono::seconds(2)) {
+        rtp_damage_burst_started_at_ = now;
+        rtp_damage_burst_count_ = 0;
     }
-    // Do not flush healthy queued frames or request an IDR for every damaged
-    // access unit. Large IDRs amplify packet bursts and previously created a
-    // self-sustaining PLI/loss loop. maybe_recover_decode_stall() remains the
-    // authoritative recovery path when output actually stops.
+    rtp_damage_burst_count_ += static_cast<int>(newly_dropped);
+    const bool severe_burst = (newly_dropped >= 4u) || (rtp_damage_burst_count_ >= 6);
+    if (severe_burst) {
+        rtp_damage_burst_count_ = 0;
+        rtp_damage_burst_started_at_ = now;
+        std::lock_guard<std::mutex> queue_lock(decoder_queue_mutex_);
+        if (!decoder_recovery_.waiting_for_idr()) {
+            decoder_queue_drops_ += static_cast<int>(decoder_queue_.size());
+            clear_decoder_queue_locked();
+            decoder_recovery_.require_resync();
+        }
+    }
 }
 
 
 void WebRtcSession::request_keyframe(const char* reason) {
     const auto now = std::chrono::steady_clock::now();
-    constexpr auto kMinimumPliInterval = std::chrono::milliseconds(1500);
+    constexpr auto kMinimumPliInterval = std::chrono::milliseconds(2000);
     if (last_keyframe_request_at_.time_since_epoch().count() != 0 &&
         now - last_keyframe_request_at_ < kMinimumPliInterval) {
         // Keep one coalesced request pending. poll() will retry it after the

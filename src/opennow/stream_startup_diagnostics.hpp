@@ -15,7 +15,7 @@ void SetAppCrashContext(int page, int launch_state, int stream_state);
 
 // Persistent stage marker ("heartbeat"). SetCurrentStage() records which part of the loop is
 // running; StartStageHeartbeat() spawns a thread that flushes that value to
-// /data/gfnps4/last_stage.txt once per second with fsync. The last value on disk therefore
+// /data/p4ncloud/last_stage.txt once per second with fsync. The last value on disk therefore
 // identifies the stage that was executing when the process died, even when it died in a way
 // that never ran the signal handlers - which is exactly what happened in 2.80, where the
 // diagnostic log stopped mid-session with no fatal-signal line despite all five handlers

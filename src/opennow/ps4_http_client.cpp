@@ -228,19 +228,66 @@ HttpResponse HttpClient::Post(const std::string& url, const std::string& user_ag
 
 int HttpClient::MeasureConnectLatencyMs(const std::string& url, long timeout_ms) const noexcept
 {
-    const auto start = std::chrono::steady_clock::now();
+    if (url.rfind("https://", 0) != 0)
+        return -1;
+
+    // v1.21: Sonda ligera dedicada sobre SceHttp (sin descargar el cuerpo ni spamear el log).
+    // Evita dos fallos previos en PS4:
+    //   1) Timeout de 350 ms demasiado corto para el handshake TLS desde Latinoamerica/Europa
+    //      (provocaba Orbis -2143223530 / 0x80410116 en todas las regiones).
+    //   2) sceHttpReadData() sobre respuestas 403/404 de gateway excedia el limite de 4096 bytes
+    //      o fallaba tras obtener un codigo HTTP valido.
+    std::lock_guard<std::mutex> lock(HttpMutex());
+    int32_t tmpl = -1, connection = -1, request = -1;
+    const auto cleanup = [&]() {
+        if (request >= 0) sceHttpDeleteRequest(request);
+        if (connection >= 0) sceHttpDeleteConnection(connection);
+        if (tmpl >= 0) sceHttpDeleteTemplate(tmpl);
+    };
+
     try
     {
-        // SceHttp on PS4 rejects HEAD at sceHttpSendRequest (0x80410116).
-        // A ranged GET works on the console; 403/404 still prove reachability.
-        (void)Request("GET", url, GfnClient::kUserAgent,
-                      {"Range: bytes=0-0"}, {}, {},
-                      HttpTransferControl{nullptr, 4096, timeout_ms});
-        return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::steady_clock::now() - start).count());
+        const auto noop_stage = [](const char*, long, std::size_t) {};
+        EnsureHttpInitialized(noop_stage);
+
+        tmpl = sceHttpCreateTemplate(s_persistent_http, GfnClient::kUserAgent, ORBIS_HTTP_VERSION_1_1, 0);
+        if (tmpl < 0) { cleanup(); return -1; }
+
+        const long bounded_ms = std::clamp(timeout_ms, 800L, 4000L);
+        const uint32_t timeout_us = static_cast<uint32_t>(bounded_ms * 1000L);
+        (void)sceHttpSetConnectTimeOut(tmpl, timeout_us);
+        (void)sceHttpSetResolveTimeOut(tmpl, timeout_us);
+        (void)sceHttpSetSendTimeOut(tmpl, timeout_us);
+        (void)sceHttpSetRecvTimeOut(tmpl, timeout_us);
+
+        connection = sceHttpCreateConnectionWithURL(tmpl, url.c_str(), false);
+        if (connection < 0) { cleanup(); return -1; }
+
+        request = sceHttpCreateRequestWithURL2(connection, "GET", url.c_str(), 0);
+        if (request < 0) { cleanup(); return -1; }
+
+        (void)sceHttpAddRequestHeader(request, "Accept", "*/*", 0);
+        (void)sceHttpAddRequestHeader(request, "Connection", "close", 0);
+
+        const auto start = std::chrono::steady_clock::now();
+        const int32_t send_rc = sceHttpSendRequest(request, nullptr, 0);
+        if (send_rc < 0) { cleanup(); return -1; }
+
+        int32_t status = 0;
+        const int32_t st_rc = sceHttpGetStatusCode(request, &status);
+        const int elapsed_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count());
+        cleanup();
+
+        // Cualquier codigo HTTP 100..599 (incluidos 200/403/404) confirma conectividad real.
+        if (st_rc < 0 || status < 100 || status >= 600)
+            return -1;
+
+        return std::clamp(elapsed_ms, 1, 9999);
     }
     catch (...)
     {
+        cleanup();
         return -1;
     }
 }

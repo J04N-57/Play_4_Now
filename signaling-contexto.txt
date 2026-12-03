@@ -1,0 +1,500 @@
+﻿
+  src\opennow\webrtc\input.cpp:444:void WebRtcSession::on_datachannel_close() {
+  src\opennow\webrtc\input.cpp:445:    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+  src\opennow\webrtc\input.cpp:446:    AppendStreamLog("DATA sctp_close");
+  src\opennow\webrtc\input.cpp:447:    AppendInputLog("SCTP associationOpen=0 reason=callback_close");
+  src\opennow\webrtc\input.cpp:448:    reset_input_channel_for_retry("sctp_close");
+  src\opennow\webrtc\input.cpp:449:}
+  src\opennow\webrtc\input.cpp:450:
+  src\opennow\webrtc\input.cpp:451:int WebRtcSession::next_ack_id() {
+  src\opennow\webrtc\input.cpp:452:    ack_counter_ += 1;
+  src\opennow\webrtc\input.cpp:453:    return ack_counter_;
+  src\opennow\webrtc\input.cpp:454:}
+  src\opennow\webrtc\input.cpp:455:
+> src\opennow\webrtc\input.cpp:456:void WebRtcSession::send_peer_info() {
+  src\opennow\webrtc\input.cpp:457:    if (!signaling_client_)
+  src\opennow\webrtc\input.cpp:458:        return;
+  src\opennow\webrtc\input.cpp:459:
+  src\opennow\webrtc\input.cpp:460:    json_t* root = json_object();
+> src\opennow\webrtc\input.cpp:461:    json_object_set_new(root, "ackid", json_integer(next_ack_id()));
+  src\opennow\webrtc\input.cpp:462:
+  src\opennow\webrtc\input.cpp:463:    json_t* info = json_object();
+  src\opennow\webrtc\input.cpp:464:    json_object_set_new(info, "browser", json_string("Chrome"));
+  src\opennow\webrtc\input.cpp:465:    json_object_set_new(info, "browserVersion", json_string("131"));
+  src\opennow\webrtc\input.cpp:466:    json_object_set_new(info, "connected", json_true());
+  src\opennow\webrtc\input.cpp:467:    json_object_set_new(info, "id", json_integer(peer_id_));
+  src\opennow\webrtc\input.cpp:468:    json_object_set_new(info, "name", json_string(peer_name_.c_str()));
+  src\opennow\webrtc\input.cpp:469:    json_object_set_new(info, "peerRole", json_integer(0));
+  src\opennow\webrtc\input.cpp:470:    const std::string resolution = std::to_string(settings_.width) + "x" + 
+std::to_string(settings_.height);
+  src\opennow\webrtc\input.cpp:471:    json_object_set_new(info, "resolution", json_string(resolution.c_str()));
+  src\opennow\webrtc\input.cpp:472:    json_object_set_new(info, "version", json_integer(2));
+> src\opennow\webrtc\input.cpp:473:    json_object_set_new(root, "peer_info", info);
+  src\opennow\webrtc\input.cpp:474:
+  src\opennow\webrtc\input.cpp:475:    char* dump = json_dumps(root, 0);
+  src\opennow\webrtc\input.cpp:476:    if (dump) {
+  src\opennow\webrtc\input.cpp:477:        AppendStreamLog("TX " + std::string(dump));
+  src\opennow\webrtc\input.cpp:478:        signaling_client_->send_message(std::string(dump));
+  src\opennow\webrtc\input.cpp:479:        free(dump);
+  src\opennow\webrtc\input.cpp:480:    }
+> src\opennow\webrtc\input.cpp:481:    last_peer_info_sent_ = std::chrono::steady_clock::now();
+  src\opennow\webrtc\input.cpp:482:    json_decref(root);
+  src\opennow\webrtc\input.cpp:483:}
+  src\opennow\webrtc\input.cpp:484:
+  src\opennow\webrtc\input.cpp:485:void WebRtcSession::send_peer_payload(json_t* payload) {
+  src\opennow\webrtc\input.cpp:486:    if (!signaling_client_ || !payload)
+  src\opennow\webrtc\input.cpp:487:        return;
+  src\opennow\webrtc\input.cpp:488:
+  src\opennow\webrtc\input.cpp:489:    char* payload_dump = json_dumps(payload, 0);
+  src\opennow\webrtc\input.cpp:490:    if (!payload_dump)
+  src\opennow\webrtc\input.cpp:491:        return;
+  src\opennow\webrtc\input.cpp:492:
+  src\opennow\webrtc\input.cpp:493:    json_t* root = json_object();
+  src\opennow\webrtc\input.cpp:494:    json_t* peer_msg = json_object();
+  src\opennow\webrtc\input.cpp:495:    json_object_set_new(peer_msg, "from", json_integer(peer_id_));
+  src\opennow\webrtc\input.cpp:496:    json_object_set_new(peer_msg, "to", json_integer(remote_peer_id_));
+  src\opennow\webrtc\input.cpp:497:    json_object_set_new(peer_msg, "msg", json_string(payload_dump));
+  src\opennow\webrtc\input.cpp:498:    json_object_set_new(root, "peer_msg", peer_msg);
+> src\opennow\webrtc\input.cpp:499:    json_object_set_new(root, "ackid", json_integer(next_ack_id()));
+  src\opennow\webrtc\input.cpp:500:
+  src\opennow\webrtc\input.cpp:501:    char* dump = json_dumps(root, 0);
+  src\opennow\webrtc\input.cpp:502:    if (dump) {
+  src\opennow\webrtc\input.cpp:503:        AppendStreamLog("TX peer_payload bytes=" + 
+std::to_string(std::strlen(payload_dump)));
+  src\opennow\webrtc\input.cpp:504:        signaling_client_->send_message(std::string(dump));
+  src\opennow\webrtc\input.cpp:505:        free(dump);
+  src\opennow\webrtc\input.cpp:506:    }
+  src\opennow\webrtc\input.cpp:507:
+  src\opennow\webrtc\input.cpp:508:    free(payload_dump);
+  src\opennow\webrtc\input.cpp:509:    json_decref(root);
+  src\opennow\webrtc\input.cpp:510:}
+  src\opennow\webrtc\input.cpp:511:
+  src\opennow\webrtc\input.cpp:512:void WebRtcSession::send_heartbeat() {
+  src\opennow\webrtc\input.cpp:513:    if (!signaling_client_)
+  src\opennow\webrtc\input.cpp:514:        return;
+  src\opennow\webrtc\input.cpp:515:
+  src\opennow\webrtc\input.cpp:516:    json_t* heartbeat = json_object();
+  src\opennow\webrtc\input.cpp:517:    json_object_set_new(heartbeat, "hb", json_integer(1));
+  src\opennow\webrtc\input.cpp:518:    char* dump = json_dumps(heartbeat, 0);
+  src\opennow\webrtc\input.cpp:519:    if (dump) {
+  src\opennow\webrtc\input.cpp:520:        heartbeat_tx_count_++;
+  src\opennow\webrtc\input.cpp:521:        AppendStreamLog("TX " + std::string(dump));
+  src\opennow\webrtc\input.cpp:522:        signaling_client_->send_message(std::string(dump));
+  src\opennow\webrtc\input.cpp:523:        free(dump);
+  src\opennow\webrtc\input.cpp:524:    }
+  src\opennow\webrtc\input.cpp:528:
+  src\opennow\webrtc\input.cpp:529:void WebRtcSession::maybe_send_keepalive() {
+  src\opennow\webrtc\input.cpp:530:    if (!signaling_ready_ || !signaling_client_)
+  src\opennow\webrtc\input.cpp:531:        return;
+  src\opennow\webrtc\input.cpp:532:
+  src\opennow\webrtc\input.cpp:533:    const auto now = std::chrono::steady_clock::now();
+  src\opennow\webrtc\input.cpp:534:    if (last_heartbeat_sent_.time_since_epoch().count() == 0 ||
+  src\opennow\webrtc\input.cpp:535:        now - last_heartbeat_sent_ >= std::chrono::seconds(5)) {
+  src\opennow\webrtc\input.cpp:536:        send_heartbeat();
+  src\opennow\webrtc\input.cpp:537:    }
+  src\opennow\webrtc\input.cpp:538:
+  src\opennow\webrtc\input.cpp:539:    if (!offer_received_ &&
+> src\opennow\webrtc\input.cpp:540:        (last_peer_info_sent_.time_since_epoch().count() == 0 ||
+> src\opennow\webrtc\input.cpp:541:         now - last_peer_info_sent_ >= std::chrono::seconds(2))) {
+> src\opennow\webrtc\input.cpp:542:        send_peer_info();
+  src\opennow\webrtc\input.cpp:543:    }
+  src\opennow\webrtc\input.cpp:544:}
+  src\opennow\webrtc\input.cpp:545:
+  src\opennow\webrtc\input.cpp:546:
+  src\opennow\webrtc\input.cpp:547:void WebRtcSession::maybe_open_datachannel() {
+  src\opennow\webrtc\input.cpp:548:    if (!pc_ || datachannel_open_requested_)
+  src\opennow\webrtc\input.cpp:549:        return;
+  src\opennow\webrtc\input.cpp:550:
+  src\opennow\webrtc\input.cpp:551:    const auto now = std::chrono::steady_clock::now();
+  src\opennow\webrtc\input.cpp:552:    if (last_datachannel_open_attempt_.time_since_epoch().count() != 0 &&
+  src\opennow\webrtc\input.cpp:553:        now - last_datachannel_open_attempt_ < std::chrono::milliseconds(750)) {
+  src\opennow\webrtc\input.cpp:554:        return;
+  src\opennow\webrtc\input.cpp:555:    }
+  src\opennow\webrtc\input.cpp:556:
+  src\opennow\webrtc\input.cpp:557:    if (datachannel_open_attempts_ >= 60)
+  src\opennow\webrtc\input.cpp:558:        return;
+  src\opennow\webrtc\input.cpp:559:
+  src\opennow\webrtc\input.cpp:560:    last_datachannel_open_attempt_ = now;
+  src\opennow\webrtc\input.cpp:561:    datachannel_open_attempts_++;
+  src\opennow\webrtc\input.cpp:562:
+  src\opennow\webrtc\input.cpp:563:    char protocol[] = "";
+  src\opennow\webrtc\input.cpp:564:
+  src\opennow\webrtc\input.cpp:565:    if (!reliable_input_channel_requested_) {
+  src\opennow\webrtc\input.cpp:566:        char reliable_label[] = "input_channel_v1";
+  src\opennow\webrtc\input.cpp:567:        const int ret = peer_connection_create_datachannel_sid(
+  src\opennow\webrtc\negotiation.cpp:640:    AppendStreamLog(compact_message);
+  src\opennow\webrtc\negotiation.cpp:641:    AppendTraceLog(compact_message);
+  src\opennow\webrtc\negotiation.cpp:642:
+  src\opennow\webrtc\negotiation.cpp:643:    if (last_messages_.size() >= 3) {
+  src\opennow\webrtc\negotiation.cpp:644:        last_messages_.erase(last_messages_.begin());
+  src\opennow\webrtc\negotiation.cpp:645:    }
+  src\opennow\webrtc\negotiation.cpp:646:    last_messages_.push_back(compact_message);
+  src\opennow\webrtc\negotiation.cpp:647:
+  src\opennow\webrtc\negotiation.cpp:648:    json_error_t error;
+  src\opennow\webrtc\negotiation.cpp:649:    json_t* root = json_loads(msg.c_str(), 0, &error);
+  src\opennow\webrtc\negotiation.cpp:650:    if (!root) return;
+  src\opennow\webrtc\negotiation.cpp:651:
+> src\opennow\webrtc\negotiation.cpp:652:    json_t* peer_info = json_object_get(root, "peer_info");
+> src\opennow\webrtc\negotiation.cpp:653:    if (peer_info && json_is_object(peer_info)) {
+> src\opennow\webrtc\negotiation.cpp:654:        const char* name = json_string_value(json_object_get(peer_info, 
+"name"));
+> src\opennow\webrtc\negotiation.cpp:655:        json_t* id = json_object_get(peer_info, "id");
+  src\opennow\webrtc\negotiation.cpp:656:        if (name && peer_name_ == name && json_is_integer(id)) {
+  src\opennow\webrtc\negotiation.cpp:657:            peer_id_ = static_cast<int>(json_integer_value(id));
+  src\opennow\webrtc\negotiation.cpp:658:            current_state_ = "Signaling peer id assigned";
+  src\opennow\webrtc\negotiation.cpp:659:        }
+  src\opennow\webrtc\negotiation.cpp:660:    }
+  src\opennow\webrtc\negotiation.cpp:661:
+> src\opennow\webrtc\negotiation.cpp:662:    json_t* ackid = json_object_get(root, "ackid");
+> src\opennow\webrtc\negotiation.cpp:663:    if (ackid && json_is_integer(ackid)) {
+  src\opennow\webrtc\negotiation.cpp:664:        bool should_ack = true;
+> src\opennow\webrtc\negotiation.cpp:665:        if (peer_info && json_is_object(peer_info)) {
+> src\opennow\webrtc\negotiation.cpp:666:            json_t* id = json_object_get(peer_info, "id");
+  src\opennow\webrtc\negotiation.cpp:667:            should_ack = !json_is_integer(id) || 
+static_cast<int>(json_integer_value(id)) != peer_id_;
+  src\opennow\webrtc\negotiation.cpp:668:        }
+  src\opennow\webrtc\negotiation.cpp:669:        if (should_ack) {
+  src\opennow\webrtc\negotiation.cpp:670:            json_t* ack = json_object();
+> src\opennow\webrtc\negotiation.cpp:671:            json_object_set_new(ack, "ack", 
+json_integer(json_integer_value(ackid)));
+  src\opennow\webrtc\negotiation.cpp:672:            char* dump = json_dumps(ack, 0);
+  src\opennow\webrtc\negotiation.cpp:673:            if (dump) {
+  src\opennow\webrtc\negotiation.cpp:674:                signaling_client_->send_message(std::string(dump));
+  src\opennow\webrtc\negotiation.cpp:675:                free(dump);
+  src\opennow\webrtc\negotiation.cpp:676:            }
+  src\opennow\webrtc\negotiation.cpp:677:            json_decref(ack);
+  src\opennow\webrtc\negotiation.cpp:678:        }
+  src\opennow\webrtc\negotiation.cpp:679:    }
+  src\opennow\webrtc\negotiation.cpp:680:
+  src\opennow\webrtc\negotiation.cpp:681:    if (json_object_get(root, "hb")) {
+  src\opennow\webrtc\negotiation.cpp:682:        heartbeat_rx_count_++;
+  src\opennow\webrtc\negotiation.cpp:683:        json_t* heartbeat = json_object();
+  src\opennow\webrtc\negotiation.cpp:684:        json_object_set_new(heartbeat, "hb", json_integer(1));
+  src\opennow\webrtc\negotiation.cpp:685:        char* dump = json_dumps(heartbeat, 0);
+  src\opennow\webrtc\negotiation.cpp:686:        if (dump) {
+  src\opennow\webrtc\negotiation.cpp:687:            heartbeat_tx_count_++;
+  src\opennow\webrtc\negotiation.cpp:688:            AppendStreamLog("TX " + std::string(dump));
+  src\opennow\webrtc\negotiation.cpp:689:            signaling_client_->send_message(std::string(dump));
+  src\opennow\webrtc\negotiation.cpp:690:            free(dump);
+  src\opennow\webrtc\negotiation.cpp:691:        }
+  src\opennow\webrtc\negotiation.cpp:692:        json_decref(heartbeat);
+  src\opennow\webrtc\negotiation.cpp:693:        json_decref(root);
+  src\opennow\webrtc\negotiation.cpp:694:        return;
+  src\opennow\webrtc\negotiation.cpp:695:    }
+  src\opennow\webrtc\negotiation.cpp:696:
+  src\opennow\webrtc\negotiation.cpp:697:    json_t* peer_msg = json_object_get(root, "peer_msg");
+  src\opennow\webrtc\negotiation.cpp:698:    if (peer_msg && json_is_object(peer_msg)) {
+  src\opennow\webrtc\negotiation.cpp:699:        json_t* from = json_object_get(peer_msg, "from");
+  src\opennow\webrtc\negotiation.cpp:700:        if (json_is_integer(from))
+  src\opennow\webrtc\negotiation.cpp:701:            remote_peer_id_ = static_cast<int>(json_integer_value(from));
+  src\opennow\webrtc\negotiation.cpp:702:
+  src\opennow\webrtc\negotiation.cpp:703:        json_t* raw_payload = json_object_get(peer_msg, "msg");
+  src\opennow\webrtc\negotiation.cpp:704:        if (raw_payload && json_is_string(raw_payload)) {
+  src\opennow\webrtc\negotiation.cpp:705:            json_error_t payload_error;
+  src\opennow\webrtc\negotiation.cpp:706:            json_t* payload = json_loads(json_string_value(raw_payload), 0, 
+&payload_error);
+  src\opennow\webrtc\negotiation.cpp:707:            if (payload) {
+  src\opennow\webrtc\negotiation.cpp:708:                json_t* type = json_object_get(payload, "type");
+> src\opennow\webrtc\negotiation.cpp:709:                if (type && json_is_string(type) && 
+std::string(json_string_value(type)) == "offer") {
+  src\opennow\webrtc\negotiation.cpp:710:                    json_t* sdp = json_object_get(payload, "sdp");
+  src\opennow\webrtc\negotiation.cpp:711:                    if (sdp && json_is_string(sdp) && pc_) {
+  src\opennow\webrtc\negotiation.cpp:712:                        offer_received_ = true;
+  src\opennow\webrtc\negotiation.cpp:713:                        offer_count_++;
+  src\opennow\webrtc\negotiation.cpp:714:                        current_state_ = "Got offer, sending answer";
+  src\opennow\webrtc\negotiation.cpp:715:                        const std::string raw_offer_sdp = 
+json_string_value(sdp);
+  src\opennow\webrtc\negotiation.cpp:716:                        AppendSdpSummary("RAW OFFER SDP", raw_offer_sdp);
+  src\opennow\webrtc\negotiation.cpp:717:                        const std::string offer_sdp =
+  src\opennow\webrtc\negotiation.cpp:718:                            PrepareGfnOfferSdp(raw_offer_sdp, signaling_url_, 
+media_ip_, media_port_);
+  src\opennow\webrtc\negotiation.cpp:719:                        AppendSdpSummary("PREPARED OFFER SDP", offer_sdp);
+  src\opennow\webrtc\negotiation.cpp:720:                        json_t* nvst_offer = json_object_get(payload, 
+"nvstSdp");
+  src\opennow\webrtc\negotiation.cpp:721:                        const std::string nvst_offer_sdp =
+  src\opennow\webrtc\negotiation.cpp:722:                            nvst_offer && json_is_string(nvst_offer) ? 
+json_string_value(nvst_offer) : "";
+  src\opennow\webrtc\negotiation.cpp:723:                        if (!nvst_offer_sdp.empty())
+  src\opennow\webrtc\negotiation.cpp:724:                            AppendSdpSummary("OFFER NVST SDP", 
+nvst_offer_sdp);
+  src\opennow\webrtc\negotiation.cpp:725:                        server_ice_ufrag_ = ExtractSdpValue(offer_sdp, 
+"a=ice-ufrag:");
+  src\opennow\webrtc\negotiation.cpp:726:                        const opennow::webrtc::RiInputCapabilities ri_caps =
+  src\opennow\webrtc\negotiation.cpp:727:                            ParseRiInputCapabilities(offer_sdp);
+  src\opennow\webrtc\negotiation.cpp:728:                        partial_reliable_threshold_ms_ = 
+ri_caps.partial_reliable_threshold_ms;
+  src\opennow\webrtc\negotiation.cpp:729:                        const int offer_video_port = 
+ExtractOfferMediaPort(offer_sdp, "video");
+  src\opennow\webrtc\negotiation.cpp:730:                        const int selected_h264_pt = 
+SelectOfferH264PayloadType(offer_sdp);
+  src\opennow\webrtc\negotiation.cpp:731:                        AppendStreamLog("SDP offer received count=" + 
+std::to_string(offer_count_) +
+  src\opennow\webrtc\negotiation.cpp:732:                                        " iceUfrag=" + server_ice_ufrag_ +
+  src\opennow\webrtc\negotiation.cpp:733:                                        " videoPort=" + 
+std::to_string(offer_video_port) +
+  src\opennow\webrtc\negotiation.cpp:734:                                        " h264Pt=" + 
+std::to_string(selected_h264_pt) +
+  src\opennow\webrtc\session.cpp:82:    const size_t query_pos = base_url.find('?');
+  src\opennow\webrtc\session.cpp:83:    if (query_pos != std::string::npos)
+  src\opennow\webrtc\session.cpp:84:        base_url.erase(query_pos);
+  src\opennow\webrtc\session.cpp:85:
+  src\opennow\webrtc\session.cpp:86:    if (StartsWith(base_url, "http://"))
+  src\opennow\webrtc\session.cpp:87:        base_url.replace(0, 4, "ws");
+  src\opennow\webrtc\session.cpp:88:    else if (StartsWith(base_url, "https://"))
+  src\opennow\webrtc\session.cpp:89:        base_url.replace(0, 5, "wss");
+  src\opennow\webrtc\session.cpp:90:
+  src\opennow\webrtc\session.cpp:91:    while (!base_url.empty() && base_url.back() == '/')
+  src\opennow\webrtc\session.cpp:92:        base_url.pop_back();
+  src\opennow\webrtc\session.cpp:93:
+> src\opennow\webrtc\session.cpp:94:    if (base_url.size() < 8 || base_url.substr(base_url.size() - 8) != "sign_in")
+> src\opennow\webrtc\session.cpp:95:        base_url += "/sign_in";
+  src\opennow\webrtc\session.cpp:96:
+  src\opennow\webrtc\session.cpp:97:    return base_url + "?peer_id=" + peer_name + 
+"&version=2&peer_role=1&pairing_id=" + session_id;
+  src\opennow\webrtc\session.cpp:98:}
+  src\opennow\webrtc\session.cpp:99:
+  src\opennow\webrtc\session.cpp:100:std::string MakePeerName()
+  src\opennow\webrtc\session.cpp:101:{
+  src\opennow\webrtc\session.cpp:102:    opennow::WriteStreamStartupStage("peer_id_random_begin");
+  src\opennow\webrtc\session.cpp:103:    std::uint64_t random_value = 0;
+  src\opennow\webrtc\session.cpp:104:    const int random_rc = ps4_secure_random(&random_value, sizeof(random_value));
+  src\opennow\webrtc\session.cpp:105:    if (random_rc != 0)
+  src\opennow\webrtc\session.cpp:106:        throw std::runtime_error("PS4 could not generate a secure WebRTC peer 
+identifier (Orbis code " +
+  src\opennow\webrtc\session.cpp:107:                                 std::to_string(random_rc) + ")");
+  src\opennow\webrtc\session.cpp:108:    opennow::WriteStreamStartupStage("peer_id_random_ready");
+  src\opennow\webrtc\session.cpp:109:    return "peer-" + std::to_string(random_value % 10000000000ULL);
+  src\opennow\webrtc\session.cpp:110:}
+  src\opennow\webrtc\session.cpp:111:
+  src\opennow\webrtc\session.cpp:112:} // namespace
+  src\opennow\webrtc\session.cpp:113:
+  src\opennow\webrtc\session.cpp:114:WebRtcSession::WebRtcSession(
+  src\opennow\webrtc\session.cpp:115:    const std::string& signaling_url,
+  src\opennow\webrtc\session.cpp:116:    const std::string& jwt_token,
+  src\opennow\webrtc\session.cpp:117:    const std::string& session_id,
+  src\opennow\webrtc\session.cpp:118:    const std::string& media_ip,
+  src\opennow\webrtc\session.cpp:119:    int media_port,
+  src\opennow\webrtc\session.cpp:120:    const std::vector<opennow::IceServerInfo>& ice_servers)
+  src\opennow\webrtc\session.cpp:276:    }
+  src\opennow\webrtc\session.cpp:277:    setup_peer_connection();
+  src\opennow\webrtc\session.cpp:278:    if (!pc_) {
+  src\opennow\webrtc\session.cpp:279:        current_state_ = "PeerConnection setup failed";
+  src\opennow\webrtc\session.cpp:280:        peer_terminal_kind_.store(
+  src\opennow\webrtc\session.cpp:281:            static_cast<int>(opennow::PeerTerminalKind::Failed),
+  src\opennow\webrtc\session.cpp:282:            std::memory_order_release);
+  src\opennow\webrtc\session.cpp:283:        peer_terminal_.store(true, std::memory_order_release);
+  src\opennow\webrtc\session.cpp:284:        AppendStreamLog("SESSION error peer_connection_setup_failed");
+  src\opennow\webrtc\session.cpp:285:        return;
+  src\opennow\webrtc\session.cpp:286:    }
+  src\opennow\webrtc\session.cpp:287:
+> src\opennow\webrtc\session.cpp:288:    const std::string sign_in_url = BuildSignInUrl(signaling_url_, peer_name_, 
+session_id_);
+> src\opennow\webrtc\session.cpp:289:    signaling_client_ = std::make_unique<SignalingClient>(sign_in_url);
+  src\opennow\webrtc\session.cpp:290:    signaling_client_->set_on_message([this](const std::string& msg) {
+  src\opennow\webrtc\session.cpp:291:        const std::string summary = opennow::webrtc::CompactSignalingMessage(msg);
+  src\opennow\webrtc\session.cpp:292:        if (signaling_rx_count_ == 0)
+  src\opennow\webrtc\session.cpp:293:            
+opennow::WriteStreamStartupStage("signaling_first_message_handler_begin");
+  src\opennow\webrtc\session.cpp:294:        if (summary != "RX hb" && summary.rfind("RX ack=",0) != 0)
+  src\opennow\webrtc\session.cpp:295:            opennow::LogAppLifecycleEvent("SIGNAL_RX",summary.c_str());
+  src\opennow\webrtc\session.cpp:296:        handle_signaling_message(msg);
+  src\opennow\webrtc\session.cpp:297:        if (signaling_rx_count_ == 1)
+  src\opennow\webrtc\session.cpp:298:            
+opennow::WriteStreamStartupStage("signaling_first_message_handler_complete");
+  src\opennow\webrtc\session.cpp:299:    });
+  src\opennow\webrtc\session.cpp:300:
+  src\opennow\webrtc\session.cpp:301:    std::vector<std::string> headers;
+  src\opennow\webrtc\session.cpp:302:    headers.push_back("Origin: https://play.geforcenow.com");
+  src\opennow\webrtc\session.cpp:303:    headers.push_back("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) 
+Chrome/131.0.0.0 Safari/537.36");
+  src\opennow\webrtc\session.cpp:304:    if (!session_id_.empty()) {
+> src\opennow\webrtc\session.cpp:305:        headers.push_back("Sec-WebSocket-Protocol: x-nv-sessionid." + 
+session_id_);
+  src\opennow\webrtc\session.cpp:306:    }
+  src\opennow\webrtc\session.cpp:307:    signaling_client_->set_custom_headers(headers);
+  src\opennow\webrtc\session.cpp:308:
+  src\opennow\webrtc\session.cpp:309:    if (!signaling_client_->connect()) {
+  src\opennow\webrtc\session.cpp:310:        current_state_ = "WebSocket Connect Failed: " + 
+signaling_client_->get_last_error();
+  src\opennow\webrtc\session.cpp:311:        peer_terminal_kind_.store(
+  src\opennow\webrtc\session.cpp:312:            static_cast<int>(opennow::PeerTerminalKind::Failed),
+  src\opennow\webrtc\session.cpp:313:            std::memory_order_release);
+  src\opennow\webrtc\session.cpp:314:        peer_terminal_.store(true, std::memory_order_release);
+  src\opennow\webrtc\session.cpp:315:        AppendStreamLog("SESSION error websocket_connect_failed " + 
+signaling_client_->get_last_error());
+  src\opennow\webrtc\session.cpp:316:        signaling_ready_ = false;
+  src\opennow\webrtc\session.cpp:317:        return;
+  src\opennow\webrtc\session.cpp:318:    }
+  src\opennow\webrtc\session.cpp:319:    signaling_ready_ = true;
+  src\opennow\webrtc\session.cpp:320:    current_state_ = "Signaling connected, waiting for offer";
+  src\opennow\webrtc\session.cpp:321:    AppendStreamLog("SIGNAL connected");
+> src\opennow\webrtc\session.cpp:322:    send_peer_info();
+  src\opennow\webrtc\session.cpp:323:    send_heartbeat();
+  src\opennow\webrtc\session.cpp:324:    if (settings_.audio_enabled) {
+  src\opennow\webrtc\session.cpp:325:        const bool audio_started = audio_->start();
+  src\opennow\webrtc\session.cpp:326:        AppendStreamLog(std::string("AUDIO pipeline_start=") +
+  src\opennow\webrtc\session.cpp:327:                        (audio_started ? "ok" : "failed") + " " + 
+audio_->debug_info());
+  src\opennow\webrtc\session.cpp:328:    }
+  src\opennow\webrtc\session.cpp:329:    start_decoder_worker();
+  src\opennow\webrtc\session.cpp:330:    start_network_worker();
+  src\opennow\webrtc\session.cpp:331:}
+  src\opennow\webrtc\session.cpp:332:
+  src\opennow\webrtc\session.cpp:333:
+  src\opennow\webrtc\session.cpp:334:void WebRtcSession::start_network_worker() {
+  src\opennow\webrtc\session.cpp:335:    if (network_running_.exchange(true))
+  src\opennow\webrtc\session.cpp:336:        return;
+  src\opennow\webrtc\session.cpp:337:
+  src\opennow\webrtc\session.cpp:338:    network_thread_ = std::thread(&WebRtcSession::network_loop, this);
+  src\opennow\webrtc\session.cpp:339:    AppendStreamLog("TRANSPORT worker_started");
+  src\opennow\webrtc\session.cpp:340:}
+  src\opennow\webrtc\session.cpp:341:
+  src\opennow\webrtc\session.cpp:342:void WebRtcSession::network_loop() {
+  src\opennow\webrtc\session.cpp:343:    try {
+  src\opennow\webrtc\session.cpp:344:    auto next_session_poll = std::chrono::steady_clock::now();
+  src\opennow\webrtc\session.cpp:345:    while (network_running_.load(std::memory_order_acquire)) {
+  src\opennow\webrtc\session.cpp:346:        const auto loop_started_at = std::chrono::steady_clock::now();
+  src\opennow\webrtc\session.cpp:347:        if (loop_started_at >= next_session_poll) {
+  src\opennow\webrtc\signaling_diagnostics.hpp:12:{
+  src\opennow\webrtc\signaling_diagnostics.hpp:13:    json_error_t error;
+  src\opennow\webrtc\signaling_diagnostics.hpp:14:    json_t* root = json_loads(msg.c_str(), 0, &error);
+  src\opennow\webrtc\signaling_diagnostics.hpp:15:    if (!root)
+  src\opennow\webrtc\signaling_diagnostics.hpp:16:        return "RX invalid-json bytes=" + std::to_string(msg.size());
+  src\opennow\webrtc\signaling_diagnostics.hpp:17:
+  src\opennow\webrtc\signaling_diagnostics.hpp:18:    std::string summary = "RX message";
+  src\opennow\webrtc\signaling_diagnostics.hpp:19:    json_t* ack = json_object_get(root, "ack");
+  src\opennow\webrtc\signaling_diagnostics.hpp:20:    if (ack && json_is_integer(ack)) {
+  src\opennow\webrtc\signaling_diagnostics.hpp:21:        summary = "RX ack=" + 
+std::to_string(json_integer_value(ack));
+  src\opennow\webrtc\signaling_diagnostics.hpp:22:    } else if (json_object_get(root, "hb")) {
+  src\opennow\webrtc\signaling_diagnostics.hpp:23:        summary = "RX hb";
+> src\opennow\webrtc\signaling_diagnostics.hpp:24:    } else if (json_t* peer_info = json_object_get(root, 
+"peer_info"); peer_info && json_is_object(peer_info)) {
+> src\opennow\webrtc\signaling_diagnostics.hpp:25:        json_t* id = json_object_get(peer_info, "id");
+> src\opennow\webrtc\signaling_diagnostics.hpp:26:        summary = "RX peer_info";
+  src\opennow\webrtc\signaling_diagnostics.hpp:27:        if (id && json_is_integer(id))
+  src\opennow\webrtc\signaling_diagnostics.hpp:28:            summary += " id=" + 
+std::to_string(json_integer_value(id));
+  src\opennow\webrtc\signaling_diagnostics.hpp:29:    } else if (json_t* peer_msg = json_object_get(root, "peer_msg"); 
+peer_msg && json_is_object(peer_msg)) {
+  src\opennow\webrtc\signaling_diagnostics.hpp:30:        const char* raw_payload = 
+json_string_value(json_object_get(peer_msg, "msg"));
+  src\opennow\webrtc\signaling_diagnostics.hpp:31:        if (raw_payload) {
+  src\opennow\webrtc\signaling_diagnostics.hpp:32:            json_error_t payload_error;
+  src\opennow\webrtc\signaling_diagnostics.hpp:33:            json_t* payload = json_loads(raw_payload, 0, 
+&payload_error);
+  src\opennow\webrtc\signaling_diagnostics.hpp:34:            if (payload) {
+  src\opennow\webrtc\signaling_diagnostics.hpp:35:                const char* type = 
+json_string_value(json_object_get(payload, "type"));
+  src\opennow\webrtc\signaling_diagnostics.hpp:36:                const char* candidate = 
+json_string_value(json_object_get(payload, "candidate"));
+> src\opennow\webrtc\signaling_diagnostics.hpp:37:                if (type && std::string(type) == "offer") {
+  src\opennow\webrtc\signaling_diagnostics.hpp:38:                    const char* sdp = 
+json_string_value(json_object_get(payload, "sdp"));
+  src\opennow\webrtc\signaling_diagnostics.hpp:39:                    const char* nvst = 
+json_string_value(json_object_get(payload, "nvstSdp"));
+  src\opennow\webrtc\signaling_diagnostics.hpp:40:                    summary = "RX offer sdpBytes=" + 
+std::to_string(sdp ? std::strlen(sdp) : 0) +
+  src\opennow\webrtc\signaling_diagnostics.hpp:41:                        " nvstBytes=" + std::to_string(nvst ? 
+std::strlen(nvst) : 0);
+  src\opennow\webrtc\signaling_diagnostics.hpp:42:                } else if (candidate) {
+  src\opennow\webrtc\signaling_diagnostics.hpp:43:                    summary = "RX candidate bytes=" + 
+std::to_string(std::strlen(candidate));
+  src\opennow\webrtc\signaling_diagnostics.hpp:44:                } else {
+  src\opennow\webrtc\signaling_diagnostics.hpp:45:                    summary = "RX peer_msg bytes=" + 
+std::to_string(std::strlen(raw_payload));
+  src\opennow\webrtc\signaling_diagnostics.hpp:46:                }
+  src\opennow\webrtc\signaling_diagnostics.hpp:47:                json_decref(payload);
+  src\opennow\webrtc\signaling_diagnostics.hpp:48:            } else {
+  src\opennow\webrtc\signaling_diagnostics.hpp:49:                summary = "RX peer_msg invalid-json bytes=" + 
+std::to_string(std::strlen(raw_payload));
+  src\opennow\webrtc\signaling_diagnostics.hpp:50:            }
+  src\opennow\webrtc\signaling_diagnostics.hpp:51:        }
+  src\opennow\webrtc\signaling_diagnostics.hpp:52:    }
+  src\opennow\webrtc\signaling_diagnostics.hpp:53:
+  src\opennow\webrtc\signaling_diagnostics.hpp:54:    json_decref(root);
+  src\opennow\webrtc\signaling_diagnostics.hpp:55:    return summary;
+  src\opennow\webrtc\signaling_diagnostics.hpp:56:}
+  src\opennow\webrtc\signaling_diagnostics.hpp:57:
+  src\opennow\webrtc\signaling_diagnostics.hpp:58:}
+  src\opennow\webrtc_session.hpp:228:    int gamepad_tx_count_ = 0;
+  src\opennow\webrtc_session.hpp:229:    int gamepad_input_attempt_count_ = 0;
+  src\opennow\webrtc_session.hpp:230:    int gamepad_input_blocked_count_ = 0;
+  src\opennow\webrtc_session.hpp:231:    int gamepad_send_failure_count_ = 0;
+  src\opennow\webrtc_session.hpp:232:    int consecutive_input_send_failures_ = 0;
+  src\opennow\webrtc_session.hpp:233:    int mouse_tx_count_ = 0;
+  src\opennow\webrtc_session.hpp:234:    std::array<uint16_t, 4> gamepad_sequences_ {1, 1, 1, 1};
+  src\opennow\webrtc_session.hpp:235:    bool first_video_packet_logged_ = false;
+  src\opennow\webrtc_session.hpp:236:    bool first_decoded_frame_logged_ = false;
+  src\opennow\webrtc_session.hpp:237:    int last_logged_packet_count_ = 0;
+  src\opennow\webrtc_session.hpp:238:    std::atomic<int> last_logged_frame_count_ {0};
+  src\opennow\webrtc_session.hpp:239:    std::atomic<int> last_logged_decode_error_count_ {0};
+> src\opennow\webrtc_session.hpp:240:    std::chrono::steady_clock::time_point last_peer_info_sent_ {};
+  src\opennow\webrtc_session.hpp:241:    std::chrono::steady_clock::time_point last_heartbeat_sent_ {};
+  src\opennow\webrtc_session.hpp:242:    std::chrono::steady_clock::time_point session_started_at_ {};
+  src\opennow\webrtc_session.hpp:243:    std::chrono::steady_clock::time_point peer_completed_at_ {};
+  src\opennow\webrtc_session.hpp:244:    std::chrono::steady_clock::time_point last_stream_diagnostic_log_ {};
+  src\opennow\webrtc_session.hpp:245:    std::chrono::steady_clock::time_point last_video_metric_snapshot_ {};
+  src\opennow\webrtc_session.hpp:246:    VideoPerformanceCounters last_logged_video_performance_ {};
+  src\opennow\webrtc_session.hpp:247:    std::chrono::steady_clock::time_point last_startup_keyframe_request_ {};
+  src\opennow\webrtc_session.hpp:248:    std::atomic<uint64_t> last_decoded_frame_at_us_ {0};
+  src\opennow\webrtc_session.hpp:249:    std::atomic<uint64_t> last_video_packet_at_us_ {0};
+  src\opennow\webrtc_session.hpp:250:    std::chrono::steady_clock::time_point last_decode_stall_request_at_ {};
+  src\opennow\webrtc_session.hpp:251:    std::chrono::steady_clock::time_point last_rtp_damage_request_at_ {};
+  src\opennow\webrtc_session.hpp:252:    std::chrono::steady_clock::time_point last_keyframe_request_at_ {};
+  src\opennow\webrtc_session.hpp:253:    std::chrono::steady_clock::time_point last_datachannel_open_attempt_ {};
+  src\opennow\webrtc_session.hpp:254:    std::chrono::steady_clock::time_point last_input_heartbeat_sent_ {};
+  src\opennow\webrtc_session.hpp:255:    std::chrono::steady_clock::time_point input_activation_due_ {};
+  src\opennow\webrtc_session.hpp:256:    std::chrono::steady_clock::time_point manual_candidate_due_ {};
+  src\opennow\webrtc_session.hpp:257:    std::vector<std::string> pending_manual_candidates_;
+  src\opennow\webrtc_session.hpp:258:    std::string server_ice_ufrag_;
+  src\opennow\webrtc_session.hpp:259:    std::vector<std::string> pending_local_candidates_;
+  src\opennow\webrtc_session.hpp:260:    std::vector<std::string> last_messages_;
+  src\opennow\webrtc_session.hpp:261:    opennow::webrtc::SenderReportCache sender_reports_;
+  src\opennow\webrtc_session.hpp:262:    uint32_t audio_ssrc_ = 0;
+  src\opennow\webrtc_session.hpp:263:    uint32_t video_ssrc_ = 0;
+  src\opennow\webrtc_session.hpp:264:    uint64_t video_sr_ntp_us_ = 0;
+  src\opennow\webrtc_session.hpp:265:    uint32_t video_sr_rtp_timestamp_ = 0;
+  src\opennow\webrtc_session.hpp:266:    bool have_video_sender_report_ = false;
+  src\opennow\webrtc_session.hpp:267:    uint32_t last_rtp_access_units_dropped_ = 0;
+  src\opennow\webrtc_session.hpp:268:
+  src\opennow\webrtc_session.hpp:269:    void handle_signaling_message(const std::string& msg);
+  src\opennow\webrtc_session.hpp:270:    void setup_peer_connection();
+  src\opennow\webrtc_session.hpp:271:    void start_network_worker();
+  src\opennow\webrtc_session.hpp:272:    void network_loop();
+  src\opennow\webrtc_session.hpp:273:    void start_decoder_worker();
+  src\opennow\webrtc_session.hpp:274:    void decoder_loop();
+  src\opennow\webrtc_session.hpp:275:    void enqueue_decode_unit(const uint8_t* data, size_t size, uint32_t 
+rtp_timestamp);
+  src\opennow\webrtc_session.hpp:276:    void recycle_decode_buffer_locked(std::vector<uint8_t>&& buffer);
+  src\opennow\webrtc_session.hpp:277:    void clear_decoder_queue_locked();
+> src\opennow\webrtc_session.hpp:278:    void send_peer_info();
+  src\opennow\webrtc_session.hpp:279:    void send_peer_payload(json_t* payload);
+  src\opennow\webrtc_session.hpp:280:    void send_heartbeat();
+  src\opennow\webrtc_session.hpp:281:    void maybe_send_keepalive();
+  src\opennow\webrtc_session.hpp:282:    void queue_local_candidates_from_sdp(const std::string& sdp);
+  src\opennow\webrtc_session.hpp:283:    void send_local_candidate(const std::string& candidate);
+  src\opennow\webrtc_session.hpp:284:    void flush_pending_local_candidates();
+  src\opennow\webrtc_session.hpp:285:    void schedule_manual_media_candidates(const std::string& offer_sdp, const 
+std::string& nvst_sdp);
+  src\opennow\webrtc_session.hpp:286:    void maybe_add_manual_media_candidate();
+  src\opennow\webrtc_session.hpp:287:    void maybe_log_stream_diagnostics();
+  src\opennow\webrtc_session.hpp:288:    void maybe_open_datachannel();
+  src\opennow\webrtc_session.hpp:289:    void reset_input_channel_for_retry(const char* reason);
+  src\opennow\webrtc_session.hpp:290:    void note_input_send_result(int sent, const char* label);
+  src\opennow\webrtc_session.hpp:291:    void maybe_send_startup_control_messages();
+  src\opennow\webrtc_session.hpp:292:    void send_datachannel_text(const std::string& label, const std::string& 
+payload);
+  src\opennow\webrtc_session.hpp:293:    int send_datachannel_binary(uint16_t sid, const std::string& label, const 
+uint8_t* payload, size_t size);
+  src\opennow\webrtc_session.hpp:294:    void maybe_send_input_heartbeat();
+  src\opennow\webrtc_session.hpp:295:    void maybe_activate_input();
+  src\opennow\webrtc_session.hpp:296:    void maybe_request_startup_keyframe_retry();
+  src\opennow\webrtc_session.hpp:297:    void maybe_recover_decode_stall();
+  src\opennow\webrtc_session.hpp:298:    void maybe_recover_rtp_damage();
+  src\opennow\webrtc_session.hpp:299:    void log_stream_summary(const char* reason);
+  src\opennow\webrtc_session.hpp:300:    void request_keyframe(const char* reason);
+  src\opennow\webrtc_session.hpp:301:    int next_ack_id();
+  src\opennow\webrtc_session.hpp:302:};
+
+

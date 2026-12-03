@@ -20,10 +20,10 @@
 //
 // DOS SALIDAS, CON PROPOSITOS DISTINTOS
 // -------------------------------------
-//   `/data/gfnps4/trace_boot.txt`    Hitos del arranque: cada subsistema, con su tiempo y su resultado.
+//   `/data/p4ncloud/trace_boot.txt`    Hitos del arranque: cada subsistema, con su tiempo y su resultado.
 //                                    Sirve para responder "cuanto tarda en estar lista la app".
 //
-//   `/data/gfnps4/trace_stream.csv`  **Una fila por frame presentado**, y una fila de resumen cada
+//   `/data/p4ncloud/trace_stream.csv`  **Una fila por frame presentado**, y una fila de resumen cada
 //                                    segundo. Sirve para responder "donde se va el presupuesto de
 //                                    16.666 us", que es LA pregunta de los 60 fps.
 //

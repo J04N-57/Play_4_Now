@@ -1,0 +1,35 @@
+# Historial de cambios (Changelog) — Play 4 Now
+
+Todos los cambios relevantes de **Play 4 Now** desde la publicación inicial en GitHub (`v1.24.1`) hasta **`v1.27`**.
+
+---
+
+## [v1.27] — 2026-12-03
+
+Versión mayor consolidada que reúne todas las mejoras de streaming, micrófono nativo, teclado virtual propio, giroscopio DualShock 4 y rediseño integral de interfaz desarrolladas entre `v1.25` y `v1.26.12` (paquete `IV0000-JOAN00001_00-PLAY4NOWPS400001.pkg`, `param.sfo` `01.27`).
+
+### Interfaz, Biblioteca, Tienda, Ficha de Detalle y Cola
+* **Biblioteca renovada (7 portadas por fila):** cuadrícula ampliada a **7 columnas** eliminando la fila *"Seguir jugando"* para dejar una única sección **Tu Biblioteca** ordenada automáticamente por el último juego jugado (`lastPlayed`).
+* **Logos vectoriales de tiendas y fondo dinámico:** iconos limpios de **Steam, Epic Games, Xbox, Ubisoft, GOG, EA y Battle.net** sobre portadas y fichas, más fondo panorámico dinámico cacheado en `Canvas` que cambia al desplazarse entre portadas.
+* **Descripciones en el idioma de la interfaz:** el catálogo GraphQL y el catálogo público ahora respetan el idioma configurado en Play 4 Now (`es_ES` / `en_US`) con cachés separados por idioma.
+* **Banner destacado en Tienda estilo GeForce NOW:** carrusel superior rotativo con los juegos nuevos y destacados, título, tienda, botón verde **VER DETALLES**, flecha lateral y puntos indicadores.
+* **Búsqueda inmediata sin esperar portadas:** filtrado instantáneo en memoria combinado con búsqueda paralela directa a GraphQL (`GetSearchFilterResults`) para encontrar cualquier juego aunque las portadas o el catálogo completo sigan descargando.
+* **Multi-tienda, bloqueo de cola y reclamo de Free-to-Play:** la Ficha de Detalle lista **todas las tiendas disponibles** con selector interactivo de QR (`L1`/`R1` o `←`/`→`), muestra iconos de **Mando** y **Teclado y ratón**, bloquea la entrada en cola para juegos de pago que no posees (mostrando aviso para adquirirlo en tienda) y permite **reclamar juegos Free-to-Play** directamente desde la app (`/data/p4ncloud/claimed_f2p.cfg`).
+* **Pantalla de cola limpia sin rebote:** detalles alineados a la izquierda con carátula a la derecha, retirados `Consultas:` y el nombre del nodo junto a la cola, y nueva barra de carga unidireccional continua sin rebote.
+
+### Controles, Giroscopio DualShock 4 y Menú lateral en partida
+* **Apuntado por giroscopio DualShock 4 (estilo PSBox):** motor `src/ps4/gyro_aim.{hpp,cpp}` con proyección *Player Space* por gravedad real (`pad.vel`, offset `0x1C`), lectura angular real (`pad.acell`, offset `0x28`), lazo cerrado **SO(3)** con *rebase* automático al mover el pulgar derecho, filtro *smoothstep* C1, suavizado exponencial invariante a `dt` (`5,8 ms` con reloj en microsegundos), 4 curvas de respuesta de stick (**Lineal**, **Suave**, **Exponencial**, **Shooter ADS**), salida como Joystick derecho o Ratón 1:1, botón *Mantener* reasignable en modo escucha (`L2` por defecto) y calibración guiada en mesa por varianza (con `350 ms` de asentamiento).
+* **Teclado virtual propio en partida (ES / EN):** overlay ligero pre-renderizado en la franja inferior (`src/ps4/ui/ui_virtual_keyboard.{hpp,cpp}`) que sustituye al teclado nativo `sceImeDialog` en partida, emulando eventos físicos `down`/`up` (`VK` + `scancode` Set-1 + `Shift`/`Ctrl`/`Alt`/`Win`) con atajos rápidos DualShock 4 y distribución QWERTY español (con `Ñ`) o inglés.
+* **Menú lateral pulido:** texto perfectamente centrado dentro de todas las píldoras, selectores modales flotantes para opciones múltiples, accesos rápidos de giroscopio en *Controles*, vúmetro de micrófono en *General* y retirada del selector redundante de dispositivo de entrada.
+
+### Micrófono nativo, Red, Vídeo y Estabilidad PS4
+* **Micrófono nativo extremo a extremo en GeForce NOW:** captura con `libSceAudioIn` a 16 kHz remuestreada a 48 kHz, tramas Opus de 10 ms (`SSRC=5`, `PT=111`) sobre SRTP, bloque SDP NVST `m=mic` completo y detección de silencio del sistema PS4 (`sceAudioInGetSilentState`).
+* **Motor SCTP interno (`libpeer-orbis`) corregido:** ampliación a 16 streams, entrega ordenada RFC 4960 en `sid=0`, eco de handshake de 4 bytes (`0e 02 03 00`), `m=application 0 udp` y estabilidad bajo congestión UDP con 4 búferes VideoOut (`equeue_vsync`) a 1080p60 sin cierres ni cuelgues de SceShellUI.
+* **Caché de portadas RGB565 (`.t565`) y HUD flotante moderno:** carga instantánea de portadas desde `/data/p4ncloud/covers/` (poda LRU 200 MiB), HUD flotante con fuente Gontserrat y métricas reales (FPS PS4 / NVIDIA, pérdida RTP, RTT, bitrate y servidor) y suavizado inteligente de saltos de cola (`QueuePositionSmoother`).
+
+---
+
+## [v1.24.1] — 2026-11-28
+
+* Primer Release público oficial en GitHub bajo **GNU GPL v3.0 (`GPL-3.0-only`)** con identidad propia **`JOAN00001`** y almacenamiento en `/data/p4ncloud/`.
+* Interfaz modular inicial sobre `p4n::ui::Canvas` (Biblioteca, Tienda, Configuración, Perfil, Acerca de y Menú lateral en partida), persistencia del buffer de audio hasta 20 ms y atribuciones completas en `THIRD_PARTY_NOTICES.md`.

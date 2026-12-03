@@ -53,11 +53,11 @@ std::int64_t NowMs()
 }
 std::string GetAppHome()
 {
-    return "/data/gfnps4";
+    return "/data/p4ncloud";
 }
 void EnsureAppHome()
 {
-    mkdir("/data/gfnps4", 0700);
+    mkdir("/data/p4ncloud", 0700);
 }
 
 JsonPtr LoadJson(const std::string& body)

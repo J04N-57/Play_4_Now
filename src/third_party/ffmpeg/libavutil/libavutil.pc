@@ -1,7 +1,7 @@
-prefix=C:UsersADMINI~1DOCUME~1ChatGPTPS4APP~1/build/libpeer-ps4/dist
+prefix=C:DevPLAY_4~1/build/libpeer-ps4/dist
 exec_prefix=${prefix}
-libdir=C:UsersADMINI~1DOCUME~1ChatGPTPS4APP~1/build/libpeer-ps4/dist/lib
-includedir=C:UsersADMINI~1DOCUME~1ChatGPTPS4APP~1/build/libpeer-ps4/dist/include
+libdir=C:DevPLAY_4~1/build/libpeer-ps4/dist/lib
+includedir=C:DevPLAY_4~1/build/libpeer-ps4/dist/include
 
 Name: libavutil
 Description: FFmpeg utility library

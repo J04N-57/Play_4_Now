@@ -32,6 +32,25 @@
 #include "../opennow/http_client.hpp"
 #include "../opennow/stream_diagnostics.hpp"
 #include "../opennow/stream_startup_diagnostics.hpp"
+#include "ui/ui_image_decode.hpp"  // v1.18: decodificador stb_image para portadas y banners
+#include "../opennow/play_history.hpp"
+#include "ui/ui_canvas.hpp"
+#include "ui/ui_font.hpp"
+#include "ui/ui_image_cache.hpp"
+#include "ui/ui_launch_overlay.hpp"
+#include "ui/ui_library_view.hpp"
+#include "ui/ui_store_view.hpp"
+#include "ui/ui_profile_menu.hpp"
+#include "ui/ui_search_view.hpp"
+#include "ui/ui_settings_view.hpp"
+#include "ui/ui_stream_menu.hpp"
+#include "ui/ui_virtual_keyboard.hpp"
+#include "gyro_aim.hpp"
+#include "ui/ui_about_view.hpp"
+#include "ui/ui_account_view.hpp"
+#include "ui/ui_game_detail_view.hpp"
+#include "ui/ui_stats_hud.hpp"
+#include "ui/ui_topbar.hpp"
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
 #include <libavutil/pixfmt.h>
@@ -51,9 +70,11 @@
 #include <string>
 #include <memory>
 #include <thread>
+#include <csignal>
 #include <pthread.h>   // pthread_self() para la prioridad del hilo principal durante el stream (v3.64)
 #include <chrono>
 #include <exception>
+#include <deque>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -298,6 +319,24 @@ static int gameLanguage = 0;
 // En modo NATIVO se conserva el comportamiento de siempre.
 static int scaleMode = 0;   // 0 = 720P FIJO, 1 = 1080P FIJO
 static int savedScaleMode = 0;
+static bool rumbleEnabled = true;
+static bool savedRumbleEnabled = true;
+static int stickDeadzonePct = 12;
+static int savedStickDeadzonePct = 12;
+static bool micEnabled = false;
+static bool savedMicEnabled = false;
+// v1.26.9: Apuntado por giroscopio DualShock 4 (modo Mantener, L2 por defecto)
+static p4n::gyro::GyroConfig g_gyroConfig{};
+static p4n::gyro::GyroConfig g_savedGyroConfig{};
+static p4n::gyro::GyroFilterState g_gyroFilter{};
+static p4n::gyro::GyroCalibrator g_gyroCalibrator{};
+static bool g_gyroListeningButton = false;
+static bool g_gyroListenWaitCrossRelease = false;
+static Uint32 g_gyroListenStartedMs = 0;
+static Uint32 g_gyroUiSuppressUntilMs = 0;
+static int32_t g_gyroMotionHandleEnabled = -1;
+static uint64_t g_gyroLastSampleUs = 0;
+static uint32_t g_videoOutWatchdogSessionGen = 0;
 static int decoderMode = 0;
 static int savedDecoderMode = 0;
 static int sharpnessLevel = 0;
@@ -341,7 +380,37 @@ static std::atomic<int> probeSpeedMbps10(0);
 static std::atomic<uint64_t> probeSpeedBytes(0);
 static std::atomic<int> probeElapsedMs(0);
 static SDL_Thread* probeThread = NULL;
-struct CatalogGame { char title[160]; char store[24]; char launchAppId[96]; char imageUrl[640]; uint8_t linked; };
+struct CatalogGame {
+    char title[160];
+    char store[24];
+    char allStores[160];
+    char launchAppId[96];
+    char imageUrl[640];
+    char heroImageUrl[512];
+    char description[512];
+    char lastPlayed[32];
+    char storeUrl[256];
+    char genres[128];
+    char publisher[64];
+    uint8_t linked;
+    uint8_t supportedControls;
+};
+static constexpr int kLiveSearchIndexBase = 10000;
+static constexpr int kMaxLiveSearchGames = 120;
+static CatalogGame liveSearchCatalogGames[kMaxLiveSearchGames];
+static CatalogGame pendingLiveSearchGames[kMaxLiveSearchGames];
+static std::atomic<int> liveSearchCatalogCount(0);
+static std::atomic<int> pendingLiveSearchCount(0);
+static std::atomic<bool> pendingLiveSearchReady(false);
+static std::atomic<bool> liveSearchRunning(false);
+static std::atomic<uint64_t> liveSearchGeneration(0);
+static SDL_Thread* liveSearchThread = NULL;
+static std::string g_liveSearchResultQuery;
+static std::string g_pendingLiveSearchQuery;
+static std::mutex g_liveSearchQueryMutex;
+static std::vector<CatalogGame> g_claimedFreeGames;
+static std::unordered_set<std::string> g_claimedFreeIds;
+static std::unordered_set<std::string> g_claimedFreeTitleKeys;
 static CatalogGame catalogGames[2400];
 // Network workers build a private snapshot. The UI thread publishes it between
 // frames so catalog rendering/input never races partially-written game rows.
@@ -353,6 +422,19 @@ static std::atomic<int> catalogCount(0);
 static std::atomic<int> catalogHttpStatus(0);
 static std::atomic<int> catalogError(0);
 static SDL_Thread* catalogThread = NULL;
+// v1.25: Catalogo de Tienda completamente independiente de la Biblioteca personal (catalogGames[]).
+static CatalogGame storeCatalogGames[2400];
+static CatalogGame pendingStoreCatalogGames[2400];
+static std::atomic<int> pendingStoreCatalogCount(0);
+static std::atomic<bool> pendingStoreCatalogReady(false);
+static std::atomic<int> storeCatalogState(0); // 0 idle, 1 loading, 2 ready, 3 error
+static std::atomic<int> storeCatalogCount(0);
+static std::atomic<bool> storeCatalogIsAuthenticated(false);
+static std::atomic<bool> pendingStoreCatalogIsAuth(false);
+static std::atomic<bool> pendingStoreCatalogFinal(false);
+static std::atomic<bool> storeCatalogWorkerRunning(false);
+static std::atomic<bool> storeCatalogStopRequested(false);
+static SDL_Thread* storeCatalogThread = NULL;
 static SDL_mutex* networkMutex = NULL;
 static int catalogSelection = 0;
 static int catalogOffset = 0;
@@ -377,6 +459,7 @@ static opennow::QrLoginChallenge authChallenge;
 static std::string authError;
 static std::atomic<int> launchState(0); // 0 idle, 1 preparando, 2 lista, 3 error
 static std::atomic<bool> launchCancelled(false);
+static std::atomic<bool> launchWorkerRunning(false);
 static SDL_Thread* launchThread=NULL;
 static SDL_Thread* stopThread=NULL;
 static SDL_Thread* streamStartThread=NULL;
@@ -385,11 +468,14 @@ static SDL_mutex* launchMutex=NULL;
 static opennow::SessionInfo pendingGameSession;
 static char launchError[512]{};
 static std::atomic<int> launchQueuePosition{0};
+static std::atomic<int> launchRawQueuePosition{0};
+static std::atomic<int> launchServerSwitchCount{0};
 static std::atomic<int> launchSeatEtaMs{0};
 static std::atomic<int> launchPollCount{0};
 static std::atomic<int> launchCloudStatus{0};
 static std::chrono::steady_clock::time_point launchStartedAt{};
 static std::chrono::steady_clock::time_point launchReadyAt{};
+static char launchServerHost[96] = "";
 static bool launchUiLoopEnteredLogged=false;
 static bool launchUiPadPollLogged=false;
 static bool launchUiDrawBeginLogged=false;
@@ -473,7 +559,7 @@ constexpr int kHomeRows = 3;
 // tarjetas ni su orden: eso es lo que garantiza que el indice visual y el logico sean siempre el mismo.
 static void buildHomeCards(HomeCard out[kHomeCardCount], bool signedIn, bool streamActive) {
     out[0]={"PRUEBA DE CONEXION","RED Y SERVICIO",HomeAction::kServiceProbe};
-    out[1]={"AJ - CONFIGURACION","RESOLUCION, BITRATE E IDIOMA",HomeAction::kSettings};
+    out[1]={"CONFIGURACION","RESOLUCION, BITRATE E IDIOMA",HomeAction::kSettings};
     out[2]={signedIn?"SESION GFN INICIADA":"INICIAR SESION GFN",
             signedIn?"ABRIR CUENTA / CERRAR SESION":"INICIO CON CODIGO QR",HomeAction::kLogin};
     out[3]={streamActive?"ABRIR CATALOGO":"JUGAR DESDE GEFORCE NOW",
@@ -482,7 +568,7 @@ static void buildHomeCards(HomeCard out[kHomeCardCount], bool signedIn, bool str
             HomeAction::kCatalog};
     out[4]={"PROBAR MANDO","GAMEPAD TESTER",HomeAction::kControllerTest};
     // ACERCA DE: la tarjeta que habia desaparecido. Siempre presente, siempre en el indice 5.
-    out[5]={"ACERCA DE","PROYECTO AJ / GFN PS4",HomeAction::kAbout};
+    out[5]={"ACERCA DE","PLAY 4 NOW / GFN PS4",HomeAction::kAbout};
 }
 
 // Indice de la tarjeta del centro de juego que lleva a una accion concreta.
@@ -518,11 +604,185 @@ static void homeSelectionAnimReset() {
     g_homeSelectionSmooth=-1.0f;
     g_homeSelectionLastTick=0;
 }
+
+// =============================================================================================
+// NUEVA INTERFAZ MODULAR (FASE 2, v1.19): BIBLIOTECA + BANNER DINAMICO + OVERLAY DE INICIO
+// =============================================================================================
+static p4n::ui::Canvas g_p4nCanvas;
+static p4n::ui::Canvas g_p4nLaunchBaseCanvas;
+static bool g_p4nLaunchBaseValid = false;
+static p4n::ui::FontRenderer g_p4nFont;
+static p4n::ui::RgbaImage g_p4nBrandLogo;
+static p4n::ui::UiImageCache g_p4nImageCache;
+static p4n::ui::LibraryViewState g_p4nLibraryState{};
+static p4n::ui::LibraryLayout g_p4nLibraryLayout{};
+static std::vector<p4n::ui::LibraryGameItem> g_p4nLibraryRecentGames;
+static std::vector<p4n::ui::LibraryGameItem> g_p4nLibraryGames;
+static p4n::ui::StoreViewState g_p4nStoreState{};
+static p4n::ui::StoreLayout g_p4nStoreLayout{};
+static std::vector<p4n::ui::StoreGameItem> g_p4nStoreGames;
+static p4n::ui::GameDetailState g_p4nGameDetailState{};
+static p4n::ui::GameDetailLayout g_p4nGameDetailLayout{};
+static int g_gameDetailReturnPage = 0;
+static bool g_lastLaunchedFromStore = false;
+static p4n::ui::SearchViewState g_p4nSearchState{};
+static p4n::ui::SearchLayout g_p4nSearchLayout{};
+static std::vector<p4n::ui::StoreGameItem> g_p4nSearchGames;
+static p4n::ui::SettingsViewState g_p4nSettingsState{};
+static p4n::ui::SettingsLayout g_p4nSettingsLayout{};
+static p4n::ui::AboutViewState g_p4nAboutState{};
+static p4n::ui::AboutLayout g_p4nAboutLayout{};
+static p4n::ui::AccountViewState g_p4nAccountState{};
+static p4n::ui::AccountLayout g_p4nAccountLayout{};
+static std::vector<p4n::ui::StoreGameItem> g_p4nStoreMasterCatalog;
+static bool g_p4nStoreMasterValid = false;
+static p4n::ui::StreamMenuState g_p4nStreamMenuState{};
+static p4n::ui::Canvas g_p4nStreamMenuCanvas;
+static int g_p4nStreamMenuOffsetX = 20;
+static int g_p4nStreamMenuOffsetY = 20;
+static Uint32 g_p4nStreamMenuLastRefreshMs = 0;
+// v1.26.8: Teclado virtual propio en partida (emulacion de teclado fisico ES/EN)
+static p4n::ui::VirtualKeyboardState g_p4nVirtualKeyboardState{};
+static p4n::ui::Canvas g_p4nVirtualKeyboardCanvas;
+static int g_p4nVirtualKeyboardOffsetX = 400;
+static int g_p4nVirtualKeyboardOffsetY = 680;
+static bool g_virtualKeyboardOpen = false;
+static uint16_t g_vkPrevButtons = 0;
+static bool g_vkStickLatch[4]{};
+static Uint32 g_vkNavRepeatNextMs = 0;
+static int g_vkNavRepeatDir = 0;
+// v1.25: HUD flotante moderno pre-renderizado (Gontserrat + Canvas BGRA)
+static p4n::ui::Canvas g_p4nStatsHudCanvas;
+static std::vector<uint8_t> g_p4nStatsHudBgra;
+static int g_p4nStatsHudOffsetX = 0;
+static int g_p4nStatsHudOffsetY = 20;
+static Uint32 g_p4nStatsHudLastSampleMs = 0;
+static uint64_t g_hudPrevPresented = 0;
+static uint64_t g_hudPrevAccessUnits = 0;
+static uint64_t g_hudPrevBytes = 0;
+static uint64_t g_hudPrevDrops = 0;
+static uint32_t g_hudPrevPkts = 0;
+static uint32_t g_hudPrevGaps = 0;
+static p4n::ui::StatsHudData g_p4nStatsHudData{};
+static p4n::ui::TouchpadGestureTracker g_touchpadTracker{};
+static std::string g_cloudSessionIdTracked;
+static std::chrono::steady_clock::time_point g_cloudSessionStartedAt{};
+static bool g_cloudSessionHadAds = false;
+static std::array<float, 60> g_streamFrametimesMs{};
+static int g_streamFrametimeCount = 0;
+static uint64_t g_streamLastFrameUs = 0;
+static int g_startupAutoRetryCount = 0;
+static bool g_streamImeOpen = false;
+static uint16_t g_streamImeInput[256]{};
+static uint16_t g_streamImeTitle[96]{};
+static uint16_t g_streamImePlaceholder[64]{};
+static std::deque<opennow::input::KeyboardStroke> g_streamKeyQueue;
+static bool g_streamKeyStepDown = false;
+static Uint32 g_streamKeyNextAtMs = 0;
+struct StreamKeyEventStep {
+    uint16_t keycode = 0;
+    uint16_t scancode = 0;
+    uint16_t modifiers = 0;
+    bool down = false;
+    uint32_t delayAfterMs = 40;
+};
+struct StreamPadMacroStep {
+    uint16_t buttons = 0;
+    uint32_t durationMs = 100;
+};
+static std::deque<StreamKeyEventStep> g_streamMacroKeyQueue;
+static Uint32 g_streamMacroKeyNextAtMs = 0;
+static std::deque<StreamPadMacroStep> g_streamPadMacroQueue;
+static Uint32 g_streamPadMacroStepUntilMs = 0;
+static void clearStreamShortcutMacros();
+static bool sampleStreamPadMacro(uint16_t& outButtons);
+static void enqueueStreamKeyChord(uint16_t modKeycode, uint16_t modScancode, uint16_t modFlag,
+                                  uint16_t mainKeycode, uint16_t mainScancode, const char* tag);
+static void enqueueStreamPadMacro(bool withXboxX, const char* tag);
+static bool g_streamMenuOptTouchWasDown = false;
+static bool g_streamMenuStickLatch[4]{};
+static void openStreamKeyboardAsync();
+static void closeVirtualKeyboard(const char* reason);
+static void updateVideoOutVirtualKeyboardOverlay();
+static void enqueueVirtualKeyStroke(const opennow::input::KeyboardStroke& stroke);
+static void pollStreamKeyboardAsync();
+static void pumpStreamKeyQueue();
+static void toggleInGameSideMenu(const char* source);
+static void executeStreamMenuCommand(const p4n::ui::StreamMenuCommand& cmd, const char* source);
+static bool processInGamePadMenuAndGestures(uint16_t& b, float lx, float ly, const OrbisPadData* touchPad, const char* source);
+static void recordStreamFrametimeSample();
+static void updateVideoOutMenuOverlay();
+static void resetStreamStatsHudCounters();
+static void refreshStreamStatsHud(bool forceRender);
+static bool g_p4nUiDirty = true;
+static bool g_p4nCanvasBlitPending = true;
+static uint64_t g_p4nLastImageRev = 0;
+static Uint32 g_p4nLastAnimTick = 0;
+static int g_launchReturnPage = 0;
+static int g_lastLaunchedCatalogIndex = -1;
+static bool g_autoCatalogFetchedAfterLogin = false;
+static int g_lastObservedAuthState = 0;
+static void rebuildLibraryViewGames();
+static void rebuildStoreMasterCatalog();
+static void rebuildStoreViewGames();
+static void rebuildSearchViewGames();
+static p4n::ui::StoreGameItem buildStoreItemFromCatalog(int idx, int totalCount);
+static void executeLibraryCommand(const p4n::ui::LibraryCommand& cmd);
+static void executeStoreCommand(const p4n::ui::StoreCommand& cmd);
+static void executeSearchCommand(const p4n::ui::SearchCommand& cmd);
+static void executeSettingsCommand(const p4n::ui::SettingsCommand& cmd);
+static void executeAboutCommand(const p4n::ui::AboutCommand& cmd);
+static void executeAccountCommand(const p4n::ui::AccountCommand& cmd);
+static void executeGameDetailCommand(const p4n::ui::GameDetailCommand& cmd);
+static void openGameDetailPage(int catalogIdx, bool fromStore);
+static void openAccountPage();
+static void openAboutPage();
+static void prepareStreamLaunchWallpaper();
+static void drawStreamWaitingWallpaper(bool isPendingOwner);
+static std::vector<p4n::ui::SettingsRegionEntry> buildSettingsRegionEntries();
+static std::string buildProfileLinkedSummary();
+static bool hasUnsavedSettingsChanges();
+static void executeProfileMenuAction(p4n::ui::ProfileAction action);
+static void startGameByCatalogIndex(int selectedIndex, int returnPage, bool fromStore = false);
+static void toggleTitleStoreFavorite(const char* rawTitle, const char* rawStore);
+static void toggleCatalogIndexFavorite(int gameIndex, bool fromStore = false);
+static const CatalogGame* lookupCatalogGame(int idx, bool fromStore);
+static void syncStoreLinkedFlags();
+static void startStoreCatalogFetch();
+static void publishPendingStoreCatalog();
+static void toggleLibrarySelectedFavorite();
+static void toggleStoreSelectedFavorite();
+static void toggleSearchSelectedFavorite();
+static bool encodeQrMatrixForUi(const std::string& text, p4n::ui::QrMatrix& out);
+static bool saveCatalogFavorites();
+static void syncCatalogLocaleFromUiLanguage();
+static void loadClaimedFreeGames();
+static bool saveClaimedFreeGames();
+static void applyClaimedFreeGamesToCatalogs();
+static void claimFreeGame(int catalogIdx, bool fromStore, const std::string& selectedStore);
+static void startLiveStoreSearch(const std::string& query);
+static void publishPendingLiveSearch();
+static void openUiTab(p4n::ui::UiTab tab);
+static void switchTopBarTab(int direction);
+static void syncImageCacheTargets(int canvasW, int canvasH);
+static void markP4nUiDirty() { g_p4nUiDirty = true; g_p4nCanvasBlitPending = true; }
 static std::string activeSessionId;
 static std::string activeGameTitle;
 static bool g_activeRecoverableSession = false;
+// v1.19.1: verificacion asincrona de sesion en la nube tras corte involuntario del peer.
+static SDL_Thread* g_sessionVerifyThread = nullptr;
+static std::atomic<int> g_sessionVerifyState{0}; // 0 idle, 1 running, 2 alive, 3 ended, 4 error
+static std::atomic<uint64_t> g_sessionVerifyGen{0};
+static opennow::SessionInfo g_sessionVerifyInfo{};
+static std::string g_sessionVerifyTargetId;
+static void startRecoverableSessionVerify(const char* reason);
+static void pollRecoverableSessionVerify();
 static int lastMouseX=0,lastMouseY=0;
 static void leaveStream(bool close_cloud_session = true);
+static std::string settingsRegionLabel();
+static void applySharpness();
+static bool saveSettings();
+static void startPreparedStream();
 static std::chrono::steady_clock::time_point activeStreamStartedAt{};
 static bool streamMenuVisible=false;
 static bool streamStatsVisible=false;
@@ -579,41 +839,30 @@ static Uint32 streamInputSuppressDeadline=0;
 static int g_mainThreadPriorityOriginal = -1;   // -1 = no se ha tocado
 static bool g_mainThreadPriorityRaised = false;
 
-static void setStreamingThreadPriority(bool streaming) {
 #ifdef __ORBIS__
-    const OrbisPthread self = pthread_self();
-    if(streaming) {
-        if(g_mainThreadPriorityRaised) return;
-        int32_t original = 0;
-        if(scePthreadGetprio(self, &original) == 0) {
-            g_mainThreadPriorityOriginal = original;
-            // Se sube a la misma prioridad que usa el decodificador para si mismo. No mas alto: la
-            // red y el propio decodificador tienen que seguir avanzando.
-            if(scePthreadSetprio(self, 0x100) == 0) {
-                g_mainThreadPriorityRaised = true;
-                char d[176];
-                snprintf(d,sizeof(d),
-                         "prio=%d -> 0x100 motivo=input_lag_decodificador_se_pone_al_maximo",
-                         (int)original);
-                opennow::LogAppLifecycleEvent("STREAM_MAIN_THREAD_PRIORITY", d);
-            } else {
-                opennow::LogAppLifecycleEvent("STREAM_MAIN_THREAD_PRIORITY_FAIL","scePthreadSetprio");
-            }
-        } else {
-            opennow::LogAppLifecycleEvent("STREAM_MAIN_THREAD_PRIORITY_FAIL","scePthreadGetprio");
-        }
-    } else {
-        if(!g_mainThreadPriorityRaised) return;
-        if(g_mainThreadPriorityOriginal >= 0) {
-            (void)scePthreadSetprio(self, g_mainThreadPriorityOriginal);
-        }
-        g_mainThreadPriorityRaised = false;
-        g_mainThreadPriorityOriginal = -1;
-        opennow::LogAppLifecycleEvent("STREAM_MAIN_THREAD_PRIORITY_RESTORED","fuera_de_partida");
-    }
-#else
-    (void)streaming;
+extern "C" int32_t sceGnmSubmitDone(void);
+// sceKernelAvailableFlexibleMemorySize declarada en orbis/libkernel.h (se invoca via puntero tipado)
 #endif
+
+static void pumpGnmSubmitDone() {
+#ifdef __ORBIS__
+    // PSBox / XCloud4: llamar periodicamente a sceGnmSubmitDone() evita fallos
+    // CE-34878-0 del sistema al suspender o mantener la app activa en PS4.
+    static std::mutex s_gnmSubmitMutex;
+    std::lock_guard<std::mutex> lock(s_gnmSubmitMutex);
+    (void)sceGnmSubmitDone();
+#endif
+}
+
+static void setStreamingThreadPriority(bool streaming) {
+    // Desactivado en v1.11 (hallazgo de PSBox/XCloud4): elevar el hilo principal a 0x100
+    // expulsaba a los hilos de Videodec2, red y servicio del kernel de Sony.
+    (void)g_mainThreadPriorityOriginal;
+    (void)g_mainThreadPriorityRaised;
+    if (streaming) {
+        opennow::LogAppLifecycleEvent("STREAM_MAIN_THREAD_PRIORITY",
+                                      "prio=700_default motivo=evitar_starvation_videodec2_y_kernel");
+    }
 }
 
 static bool settingsRegionPickerVisible=false;
@@ -684,18 +933,14 @@ static bool readFreshSdlPs4State(SDL_Joystick* joystick,OrbisPadData& state) {
         opennow::LogAppLifecycleEvent("GAMEPAD_FRESH_PS4_READ_READY",detail);
         readyLogged=true;
     }
-    static int previous[6]={-1,-1,-1,-1,-1,-1};
-    static Uint32 lastSampleLog=0;
-    const int current[6]={fresh.leftStick.x,fresh.leftStick.y,fresh.rightStick.x,fresh.rightStick.y,fresh.analogButtons.l2,fresh.analogButtons.r2};
-    bool changed=false;
-    for(int i=0;i<6;i++) if(previous[i]<0 || std::abs(current[i]-previous[i])>=2) changed=true;
-    const Uint32 now=SDL_GetTicks();
-    if(changed && static_cast<Uint32>(now-lastSampleLog)>=120u) {
+    // v1.26.2: registrar muestra inicial una sola vez para no saturar diagnostic.log cada 120 ms.
+    static bool firstSampleLogged=false;
+    if(!firstSampleLogged) {
+        firstSampleLogged=true;
         char detail[160]; snprintf(detail,sizeof(detail),"sticks_u8=%d,%d,%d,%d triggers_u8=%d,%d buttons=0x%08X",
-            current[0],current[1],current[2],current[3],current[4],current[5],fresh.buttons);
+            fresh.leftStick.x,fresh.leftStick.y,fresh.rightStick.x,fresh.rightStick.y,
+            fresh.analogButtons.l2,fresh.analogButtons.r2,fresh.buttons);
         opennow::LogAppLifecycleEvent("GAMEPAD_FRESH_PS4_SAMPLE",detail);
-        for(int i=0;i<6;i++) previous[i]=current[i];
-        lastSampleLog=now;
     }
     return true;
 }
@@ -927,7 +1172,7 @@ static bool restoreSdlFromVideoOut() {
     }
 
     stage("window_create_begin");
-    window = SDL_CreateWindow("AJ - GeForce NOW PS4", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, W, H, 0);
+    window = SDL_CreateWindow("Play 4 Now", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, W, H, 0);
     if(!window) {
         opennow::LogAppLifecycleEvent("VIDEOOUT_HANDOFF_SDL_RESTORE_FAIL", "stage=window");
         return false;
@@ -1071,6 +1316,7 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
     // COSTE: ninguno apreciable. El primer frame tras la restauracion regenera las texturas que use,
     // y solo las que use (el cache es por texto, no por pantalla).
     textCache.clear();
+    markP4nUiDirty();
     stage("text_cache_cleared");
 
     // Do NOT touch the renderer here.
@@ -1177,7 +1423,7 @@ static bool fallbackFromPiglet(const char* reason) {
             opennow::LogAppLifecycleEvent("PIGLET_FALLBACK_SDL_VIDEO_FAIL",SDL_GetError());
         }
     }
-    window=SDL_CreateWindow("AJ - GeForce NOW PS4",SDL_WINDOWPOS_UNDEFINED,SDL_WINDOWPOS_UNDEFINED,W,H,0);
+    window=SDL_CreateWindow("Play 4 Now",SDL_WINDOWPOS_UNDEFINED,SDL_WINDOWPOS_UNDEFINED,W,H,0);
     if(!window) {
         opennow::LogAppLifecycleEvent("PIGLET_RUNTIME_FALLBACK_FAILED","stage=window");
         return false;
@@ -1317,7 +1563,8 @@ static void presentFrame() {
                         static uint64_t s_cpySum=0, s_cpyFrames=0, s_cpyLastLog=0;
                         s_cpySum += (t_cpy1 > t_cpy0) ? (t_cpy1 - t_cpy0) : 0;
                         ++s_cpyFrames;
-                        if(s_cpyLastLog == 0 || (t_cpy1 - s_cpyLastLog) >= 1000000ULL) {
+                        const uint64_t cpyIntervalUs = (page == 6) ? 15000000ULL : 1000000ULL;
+                        if(s_cpyLastLog == 0 || (t_cpy1 - s_cpyLastLog) >= cpyIntervalUs) {
                             s_cpyLastLog = t_cpy1;
                             const uint64_t n2 = s_cpyFrames ? s_cpyFrames : 1;
                             int winW=0, winH=0;
@@ -1362,7 +1609,8 @@ static void presentFrame() {
                 s_cSum += (t_copy1 > t_copy0) ? (t_copy1 - t_copy0) : 0;
                 s_uSum += (t_update1 > t_update0) ? (t_update1 - t_update0) : 0;
                 ++s_pFrames;
-                if(s_pLastLog == 0 || (t_update1 - s_pLastLog) >= 1000000ULL) {
+                const uint64_t psIntervalUs = (page == 6) ? 15000000ULL : 1000000ULL;
+                if(s_pLastLog == 0 || (t_update1 - s_pLastLog) >= psIntervalUs) {
                     s_pLastLog = t_update1;
                     const uint64_t n3 = s_pFrames ? s_pFrames : 1;
                     char ps[224];
@@ -1414,13 +1662,244 @@ static bool initPs4Pad() {
 static float nativeStick(uint8_t value) {
     return std::clamp((static_cast<float>(value)-127.5f)/127.5f,-1.0f,1.0f);
 }
+// v1.26.2: Control seguro de vibracion DualShock 4 via libScePad (scePadSetVibration)
+// con resolucion completa de handles (scePad, genericJoysticks y gameControllers),
+// telemetria de retorno y pulso local de prueba de 200 ms al activar en menu lateral.
+static uint8_t g_lastVibeLarge = 0;
+static uint8_t g_lastVibeSmall = 0;
+static uint16_t g_lastRumbleSeq = 0;
+static Uint32 g_lastRumbleActiveMs = 0;
+static Uint32 g_localVibePulseUntilMs = 0;
+static uint32_t g_vibeCallLogCount = 0;
+static int32_t resolvePs4PadVibrationHandle() {
+    if (ps4PadReady && ps4PadHandle >= 0) return ps4PadHandle;
+    for (int i = 0; i < 8; ++i) {
+        if (genericJoysticks[i] && isSdlPs4Joystick(genericJoysticks[i])) {
+            const SDL_JoystickID inst = SDL_JoystickInstanceID(genericJoysticks[i]);
+            if (inst > 0) return static_cast<int32_t>(inst);
+        }
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (gameControllers[i]) {
+            SDL_Joystick* joy = SDL_GameControllerGetJoystick(gameControllers[i]);
+            if (joy && isSdlPs4Joystick(joy)) {
+                const SDL_JoystickID inst = SDL_JoystickInstanceID(joy);
+                if (inst > 0) return static_cast<int32_t>(inst);
+            }
+        }
+    }
+    return -1;
+}
+static void ensurePs4MotionSensorEnabled(int32_t handle) {
+#ifdef __ORBIS__
+    if (handle < 0 || handle == g_gyroMotionHandleEnabled) return;
+    // OpenOrbis orbis/Pad.h declara scePadSetMotionSensorState() sin parametros;
+    // se invoca con su firma ABI real de libScePad (int32_t handle, bool enable).
+    using SetMotionSensorFn = int32_t (*)(int32_t, bool);
+    const auto fn = reinterpret_cast<SetMotionSensorFn>(&scePadSetMotionSensorState);
+    const int32_t rc = fn(handle, true);
+    g_gyroMotionHandleEnabled = handle;
+    char det[96];
+    std::snprintf(det, sizeof(det), "handle=%d rc=0x%08X", static_cast<int>(handle), static_cast<unsigned>(rc));
+    opennow::LogAppLifecycleEvent("GYRO_MOTION_SENSOR_INIT", det);
+#else
+    (void)handle;
+#endif
+}
+
+static bool readActiveDualShockPadData(OrbisPadData& outPad) {
+    const int32_t h = resolvePs4PadVibrationHandle();
+    if (h < 0) return false;
+    ensurePs4MotionSensorEnabled(h);
+    OrbisPadData fresh{};
+    if (scePadReadState(h, &fresh) < 0 || !fresh.connected) return false;
+    outPad = fresh;
+    return true;
+}
+
+static void startGyroButtonListening() {
+    g_gyroCalibrator.Cancel();
+    g_gyroListeningButton = true;
+    g_gyroListenWaitCrossRelease = true;
+    g_gyroListenStartedMs = SDL_GetTicks();
+    opennow::LogAppLifecycleEvent("GYRO_BUTTON_LISTEN_BEGIN", "waiting_release_cross=1");
+    markP4nUiDirty();
+}
+
+static void startGyroCalibration() {
+    g_gyroListeningButton = false;
+    const int32_t h = resolvePs4PadVibrationHandle();
+    if (h >= 0) ensurePs4MotionSensorEnabled(h);
+    g_gyroCalibrator.Start(SDL_GetTicks(), 1500u);
+    opennow::LogAppLifecycleEvent("GYRO_CALIBRATION_BEGIN", "duration_ms=1500");
+    markP4nUiDirty();
+}
+
+static void pollGyroSettingsModes() {
+    if (page != 1) {
+        if (g_gyroListeningButton) g_gyroListeningButton = false;
+        if (g_gyroCalibrator.running) g_gyroCalibrator.Cancel();
+        return;
+    }
+    const Uint32 nowMs = SDL_GetTicks();
+
+    // 1. Modo escucha de boton de activacion (solo mantener)
+    if (g_gyroListeningButton) {
+        if (static_cast<Uint32>(nowMs - g_gyroListenStartedMs) >= 6500u) {
+            g_gyroListeningButton = false;
+            g_gyroUiSuppressUntilMs = nowMs + 220u;
+            opennow::LogAppLifecycleEvent("GYRO_BUTTON_LISTEN_CANCEL", "reason=timeout");
+            markP4nUiDirty();
+            return;
+        }
+        OrbisPadData pad{};
+        if (!readActiveDualShockPadData(pad)) return;
+        const bool crossDown = (pad.buttons & ORBIS_PAD_BUTTON_CROSS) != 0u;
+        if (g_gyroListenWaitCrossRelease) {
+            if (!crossDown) {
+                g_gyroListenWaitCrossRelease = false;
+            }
+            return;
+        }
+        // Circulo u Options cancelan sin alterar el boton actual
+        if ((pad.buttons & (ORBIS_PAD_BUTTON_CIRCLE | ORBIS_PAD_BUTTON_OPTIONS)) != 0u) {
+            g_gyroListeningButton = false;
+            g_gyroUiSuppressUntilMs = nowMs + 280u;
+            opennow::LogAppLifecycleEvent("GYRO_BUTTON_LISTEN_CANCEL", "reason=circle_or_options");
+            markP4nUiDirty();
+            return;
+        }
+        p4n::gyro::GyroButtonId captured = g_gyroConfig.button;
+        if (p4n::gyro::DetectPressedGyroButton(pad.buttons, pad.analogButtons.l2, pad.analogButtons.r2, captured)) {
+            g_gyroConfig.button = captured;
+            g_gyroListeningButton = false;
+            g_gyroUiSuppressUntilMs = nowMs + 320u;
+            (void)saveSettings();
+            opennow::LogAppLifecycleEvent("GYRO_BUTTON_BOUND",
+                p4n::gyro::GyroButtonLabel(captured, 1));
+            markP4nUiDirty();
+        }
+        return;
+    }
+
+    // 2. Calibracion guiada en reposo (~1,5 s tras 350 ms de asentamiento) con barra de estabilidad en vivo.
+    // NOTA ABI CRITICA (verificada en diagnostic_8.log v1.26.9):
+    // En OpenOrbis <orbis/_types/pad.h>, los campos `vel` (offset 0x1C) y `acell` (offset 0x28)
+    // estan intercambiados respecto al ScePadData real de PS4:
+    //   - pad.vel   (0x1C) = acelerometro en G (~1.000 G en reposo sobre una mesa)
+    //   - pad.acell (0x28) = velocidad angular real del giroscopio en rad/s (~0.000 en reposo)
+    if (g_gyroCalibrator.running) {
+        OrbisPadData pad{};
+        if (readActiveDualShockPadData(pad)) {
+            const float gyroX = pad.acell.x;
+            const float gyroY = pad.acell.y;
+            const float gyroZ = pad.acell.z;
+            const float accelG = std::sqrt(pad.vel.x * pad.vel.x + pad.vel.y * pad.vel.y + pad.vel.z * pad.vel.z);
+            const bool done = g_gyroCalibrator.Update(nowMs, gyroX, gyroY, gyroZ, g_gyroConfig);
+            // Redibujar la UI de Configuracion cada ~80 ms (~12 Hz) para no bajar el bucle de 60 FPS a 20 FPS
+            static Uint32 s_lastGyroCalibRedrawMs = 0;
+            if (done || static_cast<Uint32>(nowMs - s_lastGyroCalibRedrawMs) >= 80u) {
+                s_lastGyroCalibRedrawMs = nowMs;
+                markP4nUiDirty();
+            }
+            if (done) {
+                if (g_gyroCalibrator.lastResult > 0) {
+                    (void)saveSettings();
+                    char det[192];
+                    std::snprintf(det, sizeof(det),
+                                  "ok=1 samples=%d bias=%.5f,%.5f,%.5f var=%.6f peak=%.4f accel_g=%.3f",
+                                  g_gyroCalibrator.samples, g_gyroConfig.biasX, g_gyroConfig.biasY,
+                                  g_gyroConfig.biasZ, g_gyroCalibrator.maxVariance,
+                                  g_gyroCalibrator.peakMotionRadS, accelG);
+                    opennow::LogAppLifecycleEvent("GYRO_CALIBRATION_DONE", det);
+                } else {
+                    char det[160];
+                    std::snprintf(det, sizeof(det),
+                                  "ok=0 samples=%d var=%.6f peak=%.4f last_gyro=%.3f,%.3f,%.3f accel_g=%.3f",
+                                  g_gyroCalibrator.samples, g_gyroCalibrator.maxVariance,
+                                  g_gyroCalibrator.peakMotionRadS, gyroX, gyroY, gyroZ, accelG);
+                    opennow::LogAppLifecycleEvent("GYRO_CALIBRATION_FAILED", det);
+                }
+            }
+        }
+    }
+}
+
+static void applyPs4PadVibration(uint8_t largeMotor, uint8_t smallMotor, bool force = false) {
+    if (!force && largeMotor == g_lastVibeLarge && smallMotor == g_lastVibeSmall) return;
+    const int32_t h = resolvePs4PadVibrationHandle();
+    int rc = -1;
+    if (h >= 0) {
+        OrbisPadVibeParam vp{};
+        vp.lgMotor = largeMotor;
+        vp.smMotor = smallMotor;
+        rc = scePadSetVibration(h, &vp);
+    }
+    if ((largeMotor != 0 || smallMotor != 0 || rc < 0 || h < 0) &&
+        (g_vibeCallLogCount < 12 || (g_vibeCallLogCount % 50) == 0)) {
+        ++g_vibeCallLogCount;
+        char det[144];
+        std::snprintf(det, sizeof(det), "handle=%d rc=0x%08X lg=%u sm=%u",
+                      static_cast<int>(h), static_cast<unsigned>(rc),
+                      static_cast<unsigned>(largeMotor), static_cast<unsigned>(smallMotor));
+        opennow::LogAppLifecycleEvent("PAD_VIBRATION_APPLIED", det);
+    }
+    g_lastVibeLarge = largeMotor;
+    g_lastVibeSmall = smallMotor;
+}
+static void stopPs4PadVibration() {
+    g_localVibePulseUntilMs = 0;
+    applyPs4PadVibration(0, 0, true);
+    g_lastRumbleActiveMs = 0;
+}
+static void triggerLocalPadVibrationPulse(uint8_t largeMotor, uint8_t smallMotor, uint32_t durationMs) {
+    g_localVibePulseUntilMs = SDL_GetTicks() + durationMs;
+    applyPs4PadVibration(largeMotor, smallMotor, true);
+}
+static void updateStreamPadVibration() {
+    const Uint32 nowMs = SDL_GetTicks();
+    if (g_localVibePulseUntilMs != 0) {
+        if (static_cast<Sint32>(nowMs - g_localVibePulseUntilMs) >= 0) {
+            stopPs4PadVibration();
+        }
+        return;
+    }
+    if (!rumbleEnabled || !hasPublishedStream() || page != 5 ||
+        streamMenuVisible || g_streamExitPromptActive || g_streamImeOpen || g_virtualKeyboardOpen) {
+        if (g_lastVibeLarge != 0 || g_lastVibeSmall != 0) stopPs4PadVibration();
+        return;
+    }
+    const GamepadRumbleState r = activeStream->get_gamepad_rumble();
+    if (r.sequence != g_lastRumbleSeq) {
+        g_lastRumbleSeq = r.sequence;
+        applyPs4PadVibration(r.large_motor, r.small_motor);
+        g_lastRumbleActiveMs = (r.large_motor != 0 || r.small_motor != 0) ? nowMs : 0;
+    } else if ((g_lastVibeLarge != 0 || g_lastVibeSmall != 0) &&
+               g_lastRumbleActiveMs != 0 && (nowMs - g_lastRumbleActiveMs) > 2500u) {
+        // Apagado de seguridad si se pierde el paquete de parada durante un corte de red.
+        stopPs4PadVibration();
+    }
+}
+static int cycleStickDeadzonePct(int currentPct, int direction) {
+    static constexpr int kDeadzoneSteps[] = {0, 5, 10, 12, 15, 20};
+    constexpr int kCount = static_cast<int>(sizeof(kDeadzoneSteps) / sizeof(kDeadzoneSteps[0]));
+    int bestIdx = 3; // 12%
+    int bestDiff = 999;
+    for (int i = 0; i < kCount; ++i) {
+        const int d = std::abs(kDeadzoneSteps[i] - currentPct);
+        if (d < bestDiff) { bestDiff = d; bestIdx = i; }
+    }
+    const int nextIdx = (bestIdx + (direction >= 0 ? 1 : -1) + kCount) % kCount;
+    return kDeadzoneSteps[nextIdx];
+}
 static float calibratedStickValue(int value,int slot,bool native) {
     const bool hasCenter=inputCalibrationReady && inputCalibrationNative==native;
-    const float center=hasCenter?static_cast<float>(inputAxisCenter[slot]):(native?127.5f:0.0f);
+    if(!hasCenter && native && std::abs(value-128)<=2) return 0.0f;
+    const float center=hasCenter?static_cast<float>(inputAxisCenter[slot]):(native?128.0f:0.0f);
     const float delta=static_cast<float>(value)-center;
     const float range=delta<0?center-(native?0.0f:-32768.0f):(native?255.0f:32767.0f)-center;
     float normalized=range>1.0f?delta/range:0.0f;
-    constexpr float deadzone=0.12f;
+    const float deadzone=std::clamp(static_cast<float>(stickDeadzonePct)/100.0f, 0.0f, 0.25f);
     const float magnitude=std::fabs(normalized);
     if(magnitude<=deadzone) return 0.0f;
     normalized=std::copysign((magnitude-deadzone)/(1.0f-deadzone),normalized);
@@ -1685,12 +2164,12 @@ static int statsVideoKbps=0,statsVideoFps=0,statsDecodeFps=0,statsSwapFps=0;
 // El texto del indice 2 dice **720P** a proposito: es lo que de verdad se pide. `resolution_to_wh()`
 // fuerza 720p en los tres modos, asi que prometer 1080p seria mentir en los otros dos sitios donde se
 // dibuja este array (el perfil del catalogo).
-static const char* resolutions[] = {"AUTO (720P)", "720P", "720P (1080P NO DISPONIBLE)"};
+static const char* resolutions[] = {"AUTO (720P)", "720P", "1080P (1920x1080)"};
 static void resolution_to_wh(int mode, int& w, int& h) {
     switch(mode) {
         case 0:  w = 1280; h = 720;  break; // Auto -> 720p base
         case 1:  w = 1280; h = 720;  break; // 720p explicito
-        case 2:  w = 1280; h = 720;  break; // 1080p -> FORZADO a 720p (ver bloque de abajo)
+        case 2:  w = 1920; h = 1080; break; // v1.14: 1080p60 real con Videodec2 HW + SSE2 3 franjas
         default: w = 1280; h = 720;  break; // Fallback seguro
     }
     // 1080P DESHABILITADO: SE APLICA 720P (objetivo v3.30, punto A del plan).
@@ -1711,15 +2190,12 @@ static void resolution_to_wh(int mode, int& w, int& h) {
     //
     // Por las dos razones, el modo 1080p se fuerza a 720p y se registra el motivo una sola vez.
     if (mode == 2) {
-        static bool s_logged1080Blocked = false;
-        w = 1280; h = 720;
-        if (!s_logged1080Blocked) {
-            s_logged1080Blocked = true;
-            // Nota: este log se emite desde una funcion sin acceso a LogAppLifecycleEvent en el
-            // arranque mas temprano, asi que se usa WriteStreamStartupStage que ya esta enlazado.
+        static bool s_logged1080Enabled = false;
+        if (!s_logged1080Enabled) {
+            s_logged1080Enabled = true;
             opennow::LogAppLifecycleEvent(
-                "VIDEOOUT_1080P_BLOCKED",
-                "reason=framebuffer_1080p_crashed_app_1_flip_vs_119; applied=1280x720");
+                "VIDEOOUT_1080P_ENABLED",
+                "mode=1920x1080_hwdec_3stripe_vsync");
         }
     }
 }
@@ -1727,33 +2203,103 @@ static const char* kPublicCatalogUrl = "https://static.nvidiagrid.net/supported-
 static void rebuildVisibleCatalog();
 static void startCatalogFetch();
 // Keep the quick account library separate from the optional full catalog cache.
-static const char* kAccountCatalogSnapshotPath = "/data/gfnps4/account_library_cache_v3.json";
-static const char* kAccountCatalogSnapshotTempPath = "/data/gfnps4/account_library_cache_v3.tmp";
-static const char* kFullCatalogSnapshotPath = "/data/gfnps4/full_catalog_cache_v1.json";
-static const char* kFullCatalogSnapshotTempPath = "/data/gfnps4/full_catalog_cache_v1.tmp";
+static const char* kAccountCatalogSnapshotPath = "/data/p4ncloud/account_library_cache_v7_es.json";
+static const char* kAccountCatalogSnapshotTempPath = "/data/p4ncloud/account_library_cache_v7_es.tmp";
+static const char* kFullCatalogSnapshotPath = "/data/p4ncloud/full_catalog_cache_v5_es.json";
+static const char* kFullCatalogSnapshotTempPath = "/data/p4ncloud/full_catalog_cache_v5_es.tmp";
+static const char* kAccountCatalogSnapshotPathEn = "/data/p4ncloud/account_library_cache_v7_en.json";
+static const char* kAccountCatalogSnapshotTempPathEn = "/data/p4ncloud/account_library_cache_v7_en.tmp";
+static const char* kFullCatalogSnapshotPathEn = "/data/p4ncloud/full_catalog_cache_v5_en.json";
+static const char* kFullCatalogSnapshotTempPathEn = "/data/p4ncloud/full_catalog_cache_v5_en.tmp";
 static constexpr std::time_t kCatalogSnapshotMaxAge = 24 * 60 * 60;
+
+static const char* activeCatalogSnapshotPath(bool fullCatalog, bool tempFile = false) {
+    const bool en = (language == 1);
+    if (fullCatalog) {
+        if (tempFile) return en ? kFullCatalogSnapshotTempPathEn : kFullCatalogSnapshotTempPath;
+        return en ? kFullCatalogSnapshotPathEn : kFullCatalogSnapshotPath;
+    }
+    if (tempFile) return en ? kAccountCatalogSnapshotTempPathEn : kAccountCatalogSnapshotTempPath;
+    return en ? kAccountCatalogSnapshotPathEn : kAccountCatalogSnapshotPath;
+}
+static void removeAllCatalogSnapshots(bool accountOnly = false) {
+    std::remove(kAccountCatalogSnapshotPath); std::remove(kAccountCatalogSnapshotTempPath);
+    std::remove(kAccountCatalogSnapshotPathEn); std::remove(kAccountCatalogSnapshotTempPathEn);
+    if (!accountOnly) {
+        std::remove(kFullCatalogSnapshotPath); std::remove(kFullCatalogSnapshotTempPath);
+        std::remove(kFullCatalogSnapshotPathEn); std::remove(kFullCatalogSnapshotTempPathEn);
+    }
+}
+static void syncCatalogLocaleFromUiLanguage() {
+    opennow::GfnClient::SetCatalogLocale(language == 1 ? "en_US" : "es_ES");
+}
+static std::string joinStoresFromVariants(const std::vector<opennow::GameVariant>& variants,
+                                          const std::vector<std::string>& availStores,
+                                          const std::string& fallbackStore) {
+    std::vector<std::string> uniq;
+    auto addStore = [&](const std::string& raw) {
+        if (raw.empty()) return;
+        std::string up = raw;
+        for (char& c : up) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+        for (const auto& ex : uniq) {
+            std::string eup = ex;
+            for (char& c : eup) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+            if (eup == up) return;
+        }
+        uniq.push_back(raw);
+    };
+    for (const auto& v : variants) addStore(v.store);
+    for (const auto& s : availStores) addStore(s);
+    if (uniq.empty() && !fallbackStore.empty()) addStore(fallbackStore);
+    std::string out;
+    for (size_t i = 0; i < uniq.size(); ++i) {
+        if (i > 0) out.push_back('|');
+        out += uniq[i];
+    }
+    return out;
+}
+static std::vector<std::string> splitStoresField(const char* allStores, const char* primaryStore) {
+    std::vector<std::string> out;
+    if (allStores && allStores[0]) {
+        std::string cur;
+        for (const char* p = allStores; ; ++p) {
+            if (*p == '|' || *p == ' ') {
+                if (!cur.empty()) out.push_back(cur);
+                cur.clear();
+                if (*p == ' ') break;
+            } else {
+                cur.push_back(*p);
+            }
+        }
+    }
+    if (out.empty() && primaryStore && primaryStore[0]) {
+        out.emplace_back(primaryStore);
+    }
+    return out;
+}
 
 static bool catalogSnapshotIsFresh(bool fullCatalog) {
     struct stat info{};
-    const char* path=fullCatalog?kFullCatalogSnapshotPath:kAccountCatalogSnapshotPath;
-    if(stat(path,&info)!=0 || info.st_size<=0 || info.st_size>4*1024*1024) return false;
+    const char* path=activeCatalogSnapshotPath(fullCatalog,false);
+    if(stat(path,&info)!=0 || info.st_size<=0 || info.st_size>16*1024*1024) return false;
     const std::time_t now=std::time(nullptr);
     return now>0 && info.st_mtime<=now+300 && now-info.st_mtime<=kCatalogSnapshotMaxAge;
 }
 
 static bool loadCatalogSnapshot(bool fullCatalog=false) {
     if(!catalogSnapshotIsFresh(fullCatalog)) return false;
-    FILE* file=fopen(fullCatalog?kFullCatalogSnapshotPath:kAccountCatalogSnapshotPath,"rb");
+    FILE* file=fopen(activeCatalogSnapshotPath(fullCatalog,false),"rb");
     if(!file) return false;
     if(fseek(file,0,SEEK_END)!=0) { fclose(file); return false; }
     const long size=ftell(file);
-    if(size<=0 || size>4*1024*1024 || fseek(file,0,SEEK_SET)!=0) { fclose(file); return false; }
+    if(size<=0 || size>16*1024*1024 || fseek(file,0,SEEK_SET)!=0) { fclose(file); return false; }
     std::vector<char> json(static_cast<size_t>(size)+1,0);
     const size_t read=fread(json.data(),1,static_cast<size_t>(size),file);
     fclose(file);
     if(read!=static_cast<size_t>(size)) return false;
     cJSON* root=cJSON_ParseWithLength(json.data(),read);
     if(!cJSON_IsArray(root)) { if(root) cJSON_Delete(root); return false; }
+    CatalogGame* destArr = fullCatalog ? pendingStoreCatalogGames : pendingCatalogGames;
     int count=0;
     for(cJSON* item=root->child;item && count<2400;item=item->next) {
         cJSON* title=cJSON_GetObjectItemCaseSensitive(item,"title");
@@ -1762,153 +2308,152 @@ static bool loadCatalogSnapshot(bool fullCatalog=false) {
         cJSON* image=cJSON_GetObjectItemCaseSensitive(item,"image");
         if(!cJSON_IsString(title) || !title->valuestring || !title->valuestring[0] ||
            !cJSON_IsString(appId) || !appId->valuestring || !appId->valuestring[0]) continue;
-        CatalogGame& game=pendingCatalogGames[count];
+        CatalogGame& game=destArr[count];
         strncpy(game.title,title->valuestring,sizeof(game.title)-1); game.title[sizeof(game.title)-1]='\0';
         const char* storeName=cJSON_IsString(store)&&store->valuestring?store->valuestring:"GFN";
         strncpy(game.store,storeName,sizeof(game.store)-1); game.store[sizeof(game.store)-1]='\0';
+        cJSON* allSt=cJSON_GetObjectItemCaseSensitive(item,"allStores");
+        const char* allStTxt=(cJSON_IsString(allSt)&&allSt->valuestring&&allSt->valuestring[0])?allSt->valuestring:storeName;
+        strncpy(game.allStores,allStTxt,sizeof(game.allStores)-1); game.allStores[sizeof(game.allStores)-1]='\0';
         strncpy(game.launchAppId,appId->valuestring,sizeof(game.launchAppId)-1); game.launchAppId[sizeof(game.launchAppId)-1]='\0';
         const char* imageUrl=cJSON_IsString(image)&&image->valuestring?image->valuestring:"";
         strncpy(game.imageUrl,imageUrl,sizeof(game.imageUrl)-1); game.imageUrl[sizeof(game.imageUrl)-1]='\0';
+        cJSON* hero=cJSON_GetObjectItemCaseSensitive(item,"hero");
+        const char* heroUrl=cJSON_IsString(hero)&&hero->valuestring?hero->valuestring:"";
+        strncpy(game.heroImageUrl,heroUrl,sizeof(game.heroImageUrl)-1); game.heroImageUrl[sizeof(game.heroImageUrl)-1]='\0';
+        cJSON* desc=cJSON_GetObjectItemCaseSensitive(item,"desc");
+        const char* descTxt=cJSON_IsString(desc)&&desc->valuestring?desc->valuestring:"";
+        strncpy(game.description,descTxt,sizeof(game.description)-1); game.description[sizeof(game.description)-1]='\0';
+        cJSON* lp=cJSON_GetObjectItemCaseSensitive(item,"lastPlayed");
+        const char* lpTxt=cJSON_IsString(lp)&&lp->valuestring?lp->valuestring:"";
+        strncpy(game.lastPlayed,lpTxt,sizeof(game.lastPlayed)-1); game.lastPlayed[sizeof(game.lastPlayed)-1]='\0';
+        cJSON* surl=cJSON_GetObjectItemCaseSensitive(item,"storeUrl");
+        const char* surlTxt=cJSON_IsString(surl)&&surl->valuestring?surl->valuestring:"";
+        strncpy(game.storeUrl,surlTxt,sizeof(game.storeUrl)-1); game.storeUrl[sizeof(game.storeUrl)-1]='\0';
+        cJSON* gen=cJSON_GetObjectItemCaseSensitive(item,"genres");
+        const char* genTxt=cJSON_IsString(gen)&&gen->valuestring?gen->valuestring:"";
+        strncpy(game.genres,genTxt,sizeof(game.genres)-1); game.genres[sizeof(game.genres)-1]='\0';
+        cJSON* pub=cJSON_GetObjectItemCaseSensitive(item,"publisher");
+        const char* pubTxt=cJSON_IsString(pub)&&pub->valuestring?pub->valuestring:"";
+        strncpy(game.publisher,pubTxt,sizeof(game.publisher)-1); game.publisher[sizeof(game.publisher)-1]='\0';
         cJSON* linked=cJSON_GetObjectItemCaseSensitive(item,"linked");
         game.linked=fullCatalog?(cJSON_IsTrue(linked)?1:0):1;
+        cJSON* ctrls=cJSON_GetObjectItemCaseSensitive(item,"controls");
+        game.supportedControls=(cJSON_IsNumber(ctrls) && ctrls->valueint>=0 && ctrls->valueint<=3)?static_cast<uint8_t>(ctrls->valueint):0u;
         ++count;
     }
     cJSON_Delete(root);
     if(count==0) return false;
-    pendingCatalogCount.store(count,std::memory_order_relaxed);
-    pendingCatalogReady.store(true,std::memory_order_release);
-    catalogHttpStatus.store(200); catalogError.store(0);
-    pendingCatalogIsFull.store(fullCatalog,std::memory_order_release);
-    catalogFullLoaded.store(fullCatalog,std::memory_order_release);
-    opennow::LogAppLifecycleEvent("CATALOG_CACHE_STAGED",("games="+std::to_string(count)+(fullCatalog?" source=full":" source=account")).c_str());
+    if(fullCatalog) {
+        pendingStoreCatalogCount.store(count,std::memory_order_relaxed);
+        pendingStoreCatalogIsAuth.store(true,std::memory_order_release);
+        pendingStoreCatalogFinal.store(true,std::memory_order_release);
+        pendingStoreCatalogReady.store(true,std::memory_order_release);
+        catalogFullLoaded.store(true,std::memory_order_release);
+    } else {
+        pendingCatalogCount.store(count,std::memory_order_relaxed);
+        pendingCatalogReady.store(true,std::memory_order_release);
+        catalogHttpStatus.store(200); catalogError.store(0);
+        pendingCatalogIsFull.store(false,std::memory_order_release);
+    }
+    opennow::LogAppLifecycleEvent("CATALOG_CACHE_STAGED",("games="+std::to_string(count)+(fullCatalog?" source=store_full":" source=account")).c_str());
     return true;
 }
 
-static void saveCatalogSnapshot(const CatalogGame* games,int count,bool fullCatalog=false) {
-    if(count<=0 || count>2400) return;
-    cJSON* root=cJSON_CreateArray();
-    if(!root) return;
-    for(int i=0;i<count;i++) {
-        const CatalogGame& game=games[i];
-        cJSON* item=cJSON_CreateObject();
-        if(!item || !cJSON_AddStringToObject(item,"title",game.title) ||
-           !cJSON_AddStringToObject(item,"store",game.store) ||
-           !cJSON_AddStringToObject(item,"appId",game.launchAppId) ||
-           !cJSON_AddStringToObject(item,"image",game.imageUrl) ||
-           !cJSON_AddBoolToObject(item,"linked",game.linked!=0)) {
-            if(item) cJSON_Delete(item);
-            cJSON_Delete(root);
-            return;
+static void appendJsonEscaped(std::string& out, const char* s) {
+    out.push_back('"');
+    if (s) {
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+            const unsigned char c = *p;
+            switch (c) {
+            case '"':  out.append("\\\""); break;
+            case '\\': out.append("\\\\"); break;
+            case '\b': out.append("\\b"); break;
+            case '\f': out.append("\\f"); break;
+            case '\n': out.append("\\n"); break;
+            case '\r': out.append("\\r"); break;
+            case '\t': out.append("\\t"); break;
+            default:
+                if (c < 0x20) {
+                    char hex[8];
+                    std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned>(c));
+                    out.append(hex);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+            }
         }
-        cJSON_AddItemToArray(root,item);
     }
-    char* encoded=cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if(!encoded) return;
-    const size_t size=strlen(encoded);
-    if(size==0 || size>4*1024*1024) { cJSON_free(encoded); return; }
-    mkdir("/data/gfnps4",0777);
-    FILE* file=fopen(fullCatalog?kFullCatalogSnapshotTempPath:kAccountCatalogSnapshotTempPath,"wb");
-    bool ok=file!=nullptr;
-    if(file) {
-        ok=fwrite(encoded,1,size,file)==size && fflush(file)==0 && fsync(fileno(file))==0;
-        if(fclose(file)!=0) ok=false;
-    }
-    cJSON_free(encoded);
-    const char* tempPath=fullCatalog?kFullCatalogSnapshotTempPath:kAccountCatalogSnapshotTempPath;
-    const char* snapshotPath=fullCatalog?kFullCatalogSnapshotPath:kAccountCatalogSnapshotPath;
-    if(ok && rename(tempPath,snapshotPath)==0)
-        opennow::LogAppLifecycleEvent("CATALOG_CACHE_SAVED",("games="+std::to_string(count)+(fullCatalog?" source=full":" source=account")).c_str());
-    else std::remove(tempPath);
+    out.push_back('"');
 }
 
+static void saveCatalogSnapshot(const CatalogGame* games,int count,bool fullCatalog=false) {
+    if(!games || count<=0 || count>2400) return;
+    opennow::LogAppLifecycleEvent("CATALOG_SNAPSHOT_BEGIN",
+        ("games="+std::to_string(count)+(fullCatalog?" source=full":" source=account")).c_str());
+    mkdir("/data/p4ncloud",0777);
+    const char* tempPath=activeCatalogSnapshotPath(fullCatalog,true);
+    const char* snapshotPath=activeCatalogSnapshotPath(fullCatalog,false);
+    FILE* file=fopen(tempPath,"wb");
+    if(!file) {
+        opennow::LogAppLifecycleEvent("CATALOG_SNAPSHOT_FAILED","stage=fopen");
+        return;
+    }
+    std::string buf;
+    buf.reserve(65536);
+    buf.push_back('[');
+    bool ok=true;
+    size_t totalBytes=0;
+    auto flushBuf=[&]() {
+        if(!buf.empty()) {
+            if(fwrite(buf.data(),1,buf.size(),file)!=buf.size()) ok=false;
+            else totalBytes+=buf.size();
+            buf.clear();
+        }
+    };
+    for(int i=0;i<count && ok;++i) {
+        const CatalogGame& game=games[i];
+        if(i>0) buf.push_back(',');
+        buf.append("{\"title\":");      appendJsonEscaped(buf,game.title);
+        buf.append(",\"store\":");      appendJsonEscaped(buf,game.store);
+        buf.append(",\"allStores\":");  appendJsonEscaped(buf,game.allStores[0]?game.allStores:game.store);
+        buf.append(",\"appId\":");      appendJsonEscaped(buf,game.launchAppId);
+        buf.append(",\"image\":");      appendJsonEscaped(buf,game.imageUrl);
+        buf.append(",\"hero\":");       appendJsonEscaped(buf,game.heroImageUrl);
+        buf.append(",\"desc\":");       appendJsonEscaped(buf,game.description);
+        buf.append(",\"lastPlayed\":"); appendJsonEscaped(buf,game.lastPlayed);
+        buf.append(",\"storeUrl\":");   appendJsonEscaped(buf,game.storeUrl);
+        buf.append(",\"genres\":");     appendJsonEscaped(buf,game.genres);
+        buf.append(",\"publisher\":");  appendJsonEscaped(buf,game.publisher);
+        buf.append(",\"controls\":");   buf.append(std::to_string(static_cast<unsigned>(game.supportedControls)));
+        buf.append(",\"linked\":");     buf.append(game.linked!=0?"true}":"false}");
+        if(buf.size()>=49152) flushBuf();
+    }
+    buf.push_back(']');
+    flushBuf();
+    if(ok && (fflush(file)!=0 || fsync(fileno(file))!=0)) ok=false;
+    if(fclose(file)!=0) ok=false;
+    if(ok && rename(tempPath,snapshotPath)==0)
+        opennow::LogAppLifecycleEvent("CATALOG_CACHE_SAVED",
+            ("games="+std::to_string(count)+" bytes="+std::to_string(totalBytes)+(fullCatalog?" source=full":" source=account")).c_str());
+    else {
+        std::remove(tempPath);
+        opennow::LogAppLifecycleEvent("CATALOG_SNAPSHOT_FAILED","stage=write_or_rename");
+    }
+}
 struct CatalogCoverJob { std::string url; uint64_t generation; };
 static std::string catalogCoverCachePath(const std::string& url) {
     uint64_t hash=1469598103934665603ULL;
     for(unsigned char c:url) { hash^=c; hash*=1099511628211ULL; }
-    char path[128]; snprintf(path,sizeof(path),"/data/gfnps4/covers/%016llx.jpg",static_cast<unsigned long long>(hash));
+    char path[128]; snprintf(path,sizeof(path),"/data/p4ncloud/covers/%016llx.jpg",static_cast<unsigned long long>(hash));
     return path;
 }
 static bool decodeCatalogJpeg(const std::string& bytes,std::vector<uint8_t>& rgba,int& width,int& height) {
+    // v1.18: FFmpeg se compila solo con H.264 (CONFIG_MJPEG_DECODER=0, CONFIG_PNG_DECODER=0).
+    // Usamos stb_image del toolchain OpenOrbis via ui_image_decode para decodificar JPEG/PNG reales.
     if(bytes.empty() || bytes.size()>4*1024*1024) return false;
-    const bool png=bytes.size()>=8 && static_cast<unsigned char>(bytes[0])==0x89 && bytes.compare(1,3,"PNG")==0;
-    const AVCodec* codec=avcodec_find_decoder(png?AV_CODEC_ID_PNG:AV_CODEC_ID_MJPEG);
-    if(!codec) return false;
-    AVCodecContext* context=avcodec_alloc_context3(codec);
-    AVPacket* packet=av_packet_alloc();
-    AVFrame* frame=av_frame_alloc();
-    if(context) {
-        // Reject oversized cover dimensions before the decoder allocates the
-        // output frame. The post-decode width/height check alone is too late
-        // for a small compressed image with a hostile/broken IHDR or SOF.
-        context->max_pixels=1600LL*1600LL;
-        context->thread_count=1;
-        context->thread_type=0;
-        context->err_recognition=AV_EF_EXPLODE;
-    }
-    bool ok=false;
-    if(context && packet && frame && avcodec_open2(context,codec,nullptr)>=0 &&
-       av_new_packet(packet,static_cast<int>(bytes.size()))>=0) {
-        memcpy(packet->data,bytes.data(),bytes.size());
-        if(avcodec_send_packet(context,packet)>=0 && avcodec_receive_frame(context,frame)>=0 &&
-           frame->width>0 && frame->height>0 && frame->width<=1600 && frame->height<=1600) {
-            int hs=0,vs=0;
-            switch(static_cast<AVPixelFormat>(frame->format)) {
-            case AV_PIX_FMT_YUV420P: case AV_PIX_FMT_YUVJ420P: hs=1;vs=1;break;
-            case AV_PIX_FMT_YUV422P: case AV_PIX_FMT_YUVJ422P: hs=1;vs=0;break;
-            case AV_PIX_FMT_YUV444P: case AV_PIX_FMT_YUVJ444P: hs=0;vs=0;break;
-            default: break;
-            }
-            const auto format=static_cast<AVPixelFormat>(frame->format);
-            if(format==AV_PIX_FMT_RGB24 || format==AV_PIX_FMT_RGBA || format==AV_PIX_FMT_BGRA ||
-               format==AV_PIX_FMT_RGB0 || format==AV_PIX_FMT_BGR0) {
-                const int sourceWidth=frame->width,sourceHeight=frame->height;
-                const float scale=std::min(1.0f,std::min(640.0f/sourceWidth,480.0f/sourceHeight));
-                width=std::max(1,static_cast<int>(sourceWidth*scale));
-                height=std::max(1,static_cast<int>(sourceHeight*scale));
-                const int channels=(format==AV_PIX_FMT_RGB24?3:4);
-                rgba.resize(static_cast<size_t>(width)*height*4);
-                for(int y=0;y<height;++y) for(int x=0;x<width;++x) {
-                    const int sx=std::min(sourceWidth-1,x*sourceWidth/width);
-                    const int sy=std::min(sourceHeight-1,y*sourceHeight/height);
-                    const uint8_t* src=frame->data[0]+sy*frame->linesize[0]+sx*channels;
-                    uint8_t* dst=rgba.data()+(static_cast<size_t>(y)*width+x)*4;
-                    const bool bgra=(format==AV_PIX_FMT_BGRA || format==AV_PIX_FMT_BGR0);
-                    dst[0]=src[bgra?2:0]; dst[1]=src[1]; dst[2]=src[bgra?0:2]; dst[3]=(channels==4 && (format==AV_PIX_FMT_RGBA || format==AV_PIX_FMT_BGRA))?src[3]:255;
-                }
-                ok=true;
-            }
-            if(frame->data[0] && frame->data[1] && frame->data[2] &&
-               (format==AV_PIX_FMT_YUV420P || format==AV_PIX_FMT_YUVJ420P ||
-                format==AV_PIX_FMT_YUV422P || format==AV_PIX_FMT_YUVJ422P ||
-                format==AV_PIX_FMT_YUV444P || format==AV_PIX_FMT_YUVJ444P)) {
-                const int sourceWidth=frame->width,sourceHeight=frame->height;
-                const float scale=std::min(1.0f,std::min(640.0f/sourceWidth,480.0f/sourceHeight));
-                width=std::max(1,static_cast<int>(sourceWidth*scale));
-                height=std::max(1,static_cast<int>(sourceHeight*scale));
-                rgba.resize(static_cast<size_t>(width)*height*4);
-                const bool full=(format==AV_PIX_FMT_YUVJ420P || format==AV_PIX_FMT_YUVJ422P || format==AV_PIX_FMT_YUVJ444P);
-                for(int y=0;y<height;++y) for(int x=0;x<width;++x) {
-                    const int sx=std::min(sourceWidth-1,x*sourceWidth/width);
-                    const int sy=std::min(sourceHeight-1,y*sourceHeight/height);
-                    const int yy=frame->data[0][sy*frame->linesize[0]+sx];
-                    const int uu=frame->data[1][(sy>>vs)*frame->linesize[1]+(sx>>hs)]-128;
-                    const int vv=frame->data[2][(sy>>vs)*frame->linesize[2]+(sx>>hs)]-128;
-                    int r,g,b;
-                    if(full) { r=yy+((359*vv+128)>>8); g=yy-((88*uu+183*vv+128)>>8); b=yy+((454*uu+128)>>8); }
-                    else { const int c=std::max(0,yy-16); r=(298*c+409*vv+128)>>8; g=(298*c-100*uu-208*vv+128)>>8; b=(298*c+516*uu+128)>>8; }
-                    const size_t out=(static_cast<size_t>(y)*width+x)*4;
-                    rgba[out]=static_cast<uint8_t>(std::clamp(r,0,255)); rgba[out+1]=static_cast<uint8_t>(std::clamp(g,0,255));
-                    rgba[out+2]=static_cast<uint8_t>(std::clamp(b,0,255)); rgba[out+3]=255;
-                }
-                ok=true;
-            }
-        }
-    }
-    if(frame) av_frame_free(&frame);
-    if(packet) av_packet_free(&packet);
-    if(context) avcodec_free_context(&context);
-    return ok;
+    return p4n::ui::DecodeImageToRgba(bytes.data(),bytes.size(),640,480,rgba,width,height);
 }
 static int loadCatalogCover(void* opaque) {
     std::unique_ptr<CatalogCoverJob> job(static_cast<CatalogCoverJob*>(opaque));
@@ -1939,7 +2484,7 @@ static int loadCatalogCover(void* opaque) {
         }
         ok=decodeCatalogJpeg(bytes,pixels,width,height);
         if(ok && fetched) {
-            mkdir("/data/gfnps4",0777); mkdir("/data/gfnps4/covers",0777);
+            mkdir("/data/p4ncloud",0777); mkdir("/data/p4ncloud/covers",0777);
             FILE* out=fopen(path.c_str(),"wb");
             if(out) { fwrite(bytes.data(),1,bytes.size(),out); fclose(out); }
         } else if(!ok && !bytes.empty()) std::remove(path.c_str());
@@ -2128,12 +2673,10 @@ static void freeQrTextures() {
 }
 
 static void maintainCatalogCover() {
+    // v1.20: Biblioteca (0), Tienda (3), Buscar (9) y Overlay de inicio (6) usan g_p4nImageCache
+    // (pool Keep-Alive de 2 hilos). Evitamos descargas duplicadas en el hilo heredado.
     std::string wanted;
-    const int count=catalogVisibleCount;
-    if(page==3 && catalogState.load()==2 && count>0 && catalogSelection>=0 && catalogSelection<count) {
-        const int index=catalogVisible[catalogSelection];
-        wanted=catalogGames[index].imageUrl;
-    } else if(page==6) wanted=launchCoverUrl;
+    (void)catalogVisibleCount;
     if(wanted!=catalogCoverDesiredUrl) {
         catalogCoverDesiredUrl=wanted;
         catalogCoverSelectionChangedAt=SDL_GetTicks();
@@ -2204,19 +2747,294 @@ static void rebuildVisibleCatalog() {
         catalogOffset=std::min(catalogOffset,catalogSelection);
         if(catalogSelection>=catalogOffset+9) catalogOffset=catalogSelection-8;
     }
+    rebuildStoreMasterCatalog();
+    rebuildLibraryViewGames();
+    rebuildStoreViewGames();
+    rebuildSearchViewGames();
+}
+static bool encodeQrMatrixForUi(const std::string& text, p4n::ui::QrMatrix& out) {
+    out.size = 0;
+    out.modules.clear();
+    if (text.empty()) return false;
+    uint8_t tempBuf[qrcodegen_BUFFER_LEN_MAX]{};
+    uint8_t qrBuf[qrcodegen_BUFFER_LEN_MAX]{};
+    if (!qrcodegen_encodeText(text.c_str(), tempBuf, qrBuf,
+                              qrcodegen_Ecc_LOW, 1, 16, qrcodegen_Mask_AUTO, true)) {
+        return false;
+    }
+    const int sz = qrcodegen_getSize(qrBuf);
+    if (sz < 21 || sz > 177) return false;
+    out.size = sz;
+    out.modules.resize(static_cast<size_t>(sz) * static_cast<size_t>(sz), 0u);
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            out.modules[static_cast<size_t>(y) * static_cast<size_t>(sz) + static_cast<size_t>(x)] =
+                qrcodegen_getModule(qrBuf, x, y) ? 1u : 0u;
+        }
+    }
+    return true;
+}
+static const CatalogGame* lookupCatalogGame(int idx, bool fromStore) {
+    if (idx < 0) return nullptr;
+    if (idx >= kLiveSearchIndexBase) {
+        const int li = idx - kLiveSearchIndexBase;
+        const int lc = std::min(liveSearchCatalogCount.load(std::memory_order_acquire), kMaxLiveSearchGames);
+        if (li >= 0 && li < lc && liveSearchCatalogGames[li].title[0]) return &liveSearchCatalogGames[li];
+        return nullptr;
+    }
+    if (fromStore) {
+        const int sc = std::min(storeCatalogCount.load(std::memory_order_acquire), 2400);
+        if (idx < sc && storeCatalogGames[idx].title[0]) return &storeCatalogGames[idx];
+        return nullptr;
+    }
+    const int lc = std::min(catalogCount.load(std::memory_order_acquire), 2400);
+    if (idx < lc && catalogGames[idx].title[0]) return &catalogGames[idx];
+    return nullptr;
+}
+static void syncStoreLinkedFlags() {
+    const int libCount = std::min(catalogCount.load(std::memory_order_acquire), 2400);
+    const int stCount = std::min(storeCatalogCount.load(std::memory_order_acquire), 2400);
+    if (stCount <= 0) return;
+    std::unordered_set<std::string> ownedAppIds;
+    std::unordered_set<std::string> ownedTitleKeys;
+    ownedAppIds.reserve(static_cast<size_t>(libCount) * 2 + 16);
+    ownedTitleKeys.reserve(static_cast<size_t>(libCount) * 2 + 16);
+    for (int i = 0; i < libCount; ++i) {
+        if (catalogGames[i].linked == 0) continue;
+        if (catalogGames[i].launchAppId[0]) ownedAppIds.insert(catalogGames[i].launchAppId);
+        if (catalogGames[i].title[0]) ownedTitleKeys.insert(catalogFavoriteKey(catalogGames[i].title, catalogGames[i].store));
+    }
+    for (int i = 0; i < stCount; ++i) {
+        const bool byId = storeCatalogGames[i].launchAppId[0] && ownedAppIds.find(storeCatalogGames[i].launchAppId) != ownedAppIds.end();
+        const bool byKey = storeCatalogGames[i].title[0] && ownedTitleKeys.find(catalogFavoriteKey(storeCatalogGames[i].title, storeCatalogGames[i].store)) != ownedTitleKeys.end();
+        if (byId || byKey) storeCatalogGames[i].linked = 1;
+    }
+    const int lsCount = std::min(liveSearchCatalogCount.load(std::memory_order_acquire), kMaxLiveSearchGames);
+    for (int i = 0; i < lsCount; ++i) {
+        const bool byId = liveSearchCatalogGames[i].launchAppId[0] && ownedAppIds.find(liveSearchCatalogGames[i].launchAppId) != ownedAppIds.end();
+        const bool byKey = liveSearchCatalogGames[i].title[0] && ownedTitleKeys.find(catalogFavoriteKey(liveSearchCatalogGames[i].title, liveSearchCatalogGames[i].store)) != ownedTitleKeys.end();
+        if (byId || byKey) liveSearchCatalogGames[i].linked = 1;
+    }
+}
+static p4n::ui::StoreGameItem buildStoreItemFromGame(const CatalogGame& g, int catalogIdx, int rankIdx, int totalCount) {
+    p4n::ui::StoreGameItem item{};
+    item.catalogIndex = catalogIdx;
+    item.title = g.title;
+    item.description = g.description;
+    item.store = g.store;
+    item.availableStores = splitStoresField(g.allStores, g.store);
+    item.publisher = g.publisher;
+    item.imageUrl = g.imageUrl;
+    item.heroImageUrl = g.heroImageUrl;
+    item.storeUrl = g.storeUrl;
+    item.genresText = g.genres;
+    item.linked = (g.linked != 0);
+    item.hasLaunchId = (g.launchAppId[0] != '\0');
+    item.favorite = catalogFavoriteIndex.find(catalogFavoriteKey(g.title, g.store)) != catalogFavoriteIndex.end();
+    item.supportedControls = g.supportedControls;
+    p4n::ui::ClassifyStoreGame(item, rankIdx, totalCount);
+    return item;
+}
+static p4n::ui::StoreGameItem buildStoreItemFromCatalog(int idx, int totalCount) {
+    return buildStoreItemFromGame(storeCatalogGames[idx], idx, idx, totalCount);
+}
+static void rebuildStoreMasterCatalog() {
+    g_p4nStoreMasterCatalog.clear();
+    const int count = std::min(storeCatalogCount.load(std::memory_order_acquire), 2400);
+    g_p4nStoreMasterCatalog.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        if (!storeCatalogGames[i].title[0]) continue;
+        g_p4nStoreMasterCatalog.push_back(buildStoreItemFromCatalog(i, count));
+    }
+    g_p4nStoreMasterValid = true;
+}
+static void rebuildStoreViewGames() {
+    if (!g_p4nStoreMasterValid) rebuildStoreMasterCatalog();
+    g_p4nStoreGames.clear();
+    g_p4nStoreGames.reserve(g_p4nStoreMasterCatalog.size() + 64u);
+    const bool hasSearch = !g_p4nStoreState.searchQuery.empty();
+    std::unordered_set<std::string> seenSearchKeys;
+    if (hasSearch) {
+        seenSearchKeys.reserve(128);
+        // 1. Resultados inmediatos de la busqueda remota en vivo (sin esperar portadas ni las 40 paginas)
+        const int lsCount = std::min(liveSearchCatalogCount.load(std::memory_order_acquire), kMaxLiveSearchGames);
+        std::string activeLiveQuery;
+        { std::lock_guard<std::mutex> lk(g_liveSearchQueryMutex); activeLiveQuery = g_liveSearchResultQuery; }
+        if (lsCount > 0 && upperAscii(activeLiveQuery) == upperAscii(g_p4nStoreState.searchQuery)) {
+            for (int i = 0; i < lsCount; ++i) {
+                if (!liveSearchCatalogGames[i].title[0]) continue;
+                auto item = buildStoreItemFromGame(liveSearchCatalogGames[i], kLiveSearchIndexBase + i, i, lsCount);
+                const std::string dedupKey = upperAscii(item.title);
+                if (seenSearchKeys.insert(dedupKey).second) {
+                    g_p4nStoreGames.push_back(std::move(item));
+                }
+            }
+        }
+        // 2. Coincidencias locales en el catalogo de Tienda ya descargado
+        for (const auto& item : g_p4nStoreMasterCatalog) {
+            if (p4n::ui::StoreItemMatchesSearch(item, g_p4nStoreState.searchQuery)) {
+                const std::string dedupKey = upperAscii(item.title);
+                if (seenSearchKeys.insert(dedupKey).second) {
+                    g_p4nStoreGames.push_back(item);
+                }
+            }
+        }
+    } else {
+        for (const auto& item : g_p4nStoreMasterCatalog) {
+            if (p4n::ui::StoreItemMatchesCategory(item, g_p4nStoreState.activeCategory)) {
+                g_p4nStoreGames.push_back(item);
+            }
+        }
+    }
+    p4n::ui::ClampStoreState(g_p4nStoreState, static_cast<int>(g_p4nStoreGames.size()));
+    markP4nUiDirty();
+}
+static void rebuildSearchViewGames() {
+    g_p4nSearchGames.clear();
+    const int count = std::min(storeCatalogCount.load(std::memory_order_acquire), 2400);
+    const std::string qUp = upperAscii(catalogSearch);
+    g_p4nSearchState.query = catalogSearch;
+    g_p4nSearchGames.reserve(static_cast<size_t>(std::min(count, 256)));
+    for (int i = 0; i < count; ++i) {
+        if (!storeCatalogGames[i].title[0]) continue;
+        if (!qUp.empty()) {
+            const std::string tUp = upperAscii(storeCatalogGames[i].title);
+            const std::string pUp = upperAscii(storeCatalogGames[i].publisher);
+            const std::string gUp = upperAscii(storeCatalogGames[i].genres);
+            if (tUp.find(qUp) == std::string::npos &&
+                pUp.find(qUp) == std::string::npos &&
+                gUp.find(qUp) == std::string::npos) {
+                continue;
+            }
+        }
+        p4n::ui::StoreGameItem item = buildStoreItemFromCatalog(i, count);
+        if (p4n::ui::SearchItemMatchesFilter(item, g_p4nSearchState.activeFilter)) {
+            g_p4nSearchGames.push_back(std::move(item));
+        }
+    }
+    p4n::ui::ClampSearchState(g_p4nSearchState, static_cast<int>(g_p4nSearchGames.size()));
+    markP4nUiDirty();
+}
+static void rebuildLibraryViewGames() {
+    g_p4nLibraryGames.clear();
+    g_p4nLibraryRecentGames.clear();
+    const int count=std::min(catalogCount.load(std::memory_order_acquire),2400);
+    g_p4nLibraryGames.reserve(static_cast<size_t>(count));
+    for(int i=0;i<count;++i) {
+        const CatalogGame& g=catalogGames[i];
+        if(g.linked==0 || !g.title[0]) continue;
+        const bool isFav=catalogFavoriteIndex.find(catalogFavoriteKey(g.title,g.store))!=catalogFavoriteIndex.end();
+        p4n::ui::LibraryGameItem item{};
+        item.catalogIndex=i;
+        item.title=g.title;
+        item.description=g.description;
+        item.store=g.store;
+        item.imageUrl=g.imageUrl;
+        item.heroImageUrl=g.heroImageUrl;
+        item.lastPlayed=g.lastPlayed;
+        item.favorite=isFav;
+        item.supportedControls=g.supportedControls;
+        g_p4nLibraryGames.push_back(std::move(item));
+    }
+    // v1.26.12: Sin fila "Seguir jugando" — "Tu Biblioteca" se ordena directamente por ultimo juego jugado
+    std::stable_sort(g_p4nLibraryGames.begin(), g_p4nLibraryGames.end(),
+        [](const p4n::ui::LibraryGameItem& a, const p4n::ui::LibraryGameItem& b) {
+            if (!a.lastPlayed.empty() && b.lastPlayed.empty()) return true;
+            if (a.lastPlayed.empty() && !b.lastPlayed.empty()) return false;
+            if (a.lastPlayed != b.lastPlayed) return a.lastPlayed > b.lastPlayed;
+            if (a.favorite != b.favorite) return a.favorite;
+            return a.catalogIndex < b.catalogIndex;
+        });
+    g_p4nLibraryRecentGames.clear();
+    p4n::ui::ClampLibraryState(g_p4nLibraryState,
+                               static_cast<int>(g_p4nLibraryRecentGames.size()),
+                               static_cast<int>(g_p4nLibraryGames.size()));
+    markP4nUiDirty();
+}
+static void toggleTitleStoreFavorite(const char* rawTitle, const char* rawStore) {
+    if (!rawTitle || !rawTitle[0]) return;
+    const std::string title = upperAscii(rawTitle);
+    const std::string store = upperAscii(rawStore ? rawStore : "");
+    auto it = std::find_if(catalogFavorites.begin(), catalogFavorites.end(), [&](const CatalogFavorite& favorite) {
+        return upperAscii(favorite.title) == title && upperAscii(favorite.store) == store;
+    });
+    const bool added = (it == catalogFavorites.end());
+    if (added) catalogFavorites.push_back({rawTitle, rawStore ? rawStore : ""});
+    else catalogFavorites.erase(it);
+    if (!saveCatalogFavorites()) {
+        if (added) catalogFavorites.pop_back();
+        else catalogFavorites.push_back({rawTitle, rawStore ? rawStore : ""});
+        rebuildCatalogFavoriteIndex();
+        return;
+    }
+    rebuildCatalogFavoriteIndex();
+    opennow::LogAppLifecycleEvent("FAVORITE_CHANGED", added ? "added" : "removed");
+    g_p4nStoreMasterValid = false;
+    rebuildVisibleCatalog();
+    if (page == 10 && g_p4nGameDetailState.catalogIndex >= 0) {
+        if (const CatalogGame* dg = lookupCatalogGame(g_p4nGameDetailState.catalogIndex, g_p4nGameDetailState.fromStore)) {
+            g_p4nGameDetailState.favorite =
+                (catalogFavoriteIndex.find(catalogFavoriteKey(dg->title, dg->store)) != catalogFavoriteIndex.end());
+        }
+        markP4nUiDirty();
+    }
+}
+static void toggleCatalogIndexFavorite(int gameIndex, bool fromStore) {
+    const CatalogGame* g = lookupCatalogGame(gameIndex, fromStore);
+    if (!g) return;
+    toggleTitleStoreFavorite(g->title, g->store);
+}
+static void toggleLibrarySelectedFavorite() {
+    const int catIdx = p4n::ui::LibraryFocusedCatalogIndex(g_p4nLibraryState, g_p4nLibraryRecentGames, g_p4nLibraryGames);
+    if (catIdx >= 0) toggleCatalogIndexFavorite(catIdx, false);
+}
+static void toggleStoreSelectedFavorite() {
+    if (g_p4nStoreGames.empty()) return;
+    const int idx = std::clamp(g_p4nStoreState.selectedIndex, 0, static_cast<int>(g_p4nStoreGames.size()) - 1);
+    toggleCatalogIndexFavorite(g_p4nStoreGames[static_cast<size_t>(idx)].catalogIndex, true);
+}
+static void toggleSearchSelectedFavorite() {
+    if (g_p4nSearchGames.empty()) return;
+    const int idx = std::clamp(g_p4nSearchState.selectedIndex, 0, static_cast<int>(g_p4nSearchGames.size()) - 1);
+    toggleCatalogIndexFavorite(g_p4nSearchGames[static_cast<size_t>(idx)].catalogIndex, true);
 }
 static void publishPendingCatalog() {
     if(!pendingCatalogReady.exchange(false,std::memory_order_acquire)) return;
     const int count=std::min(pendingCatalogCount.load(std::memory_order_relaxed),2400);
     if(count<=0) return;
+    opennow::LogAppLifecycleEvent("CATALOG_PUBLISH_BEGIN",("games="+std::to_string(count)).c_str());
     memcpy(catalogGames,pendingCatalogGames,static_cast<size_t>(count)*sizeof(CatalogGame));
-    catalogFullLoaded.store(pendingCatalogIsFull.load(std::memory_order_acquire),std::memory_order_release);
     catalogCount.store(count,std::memory_order_release);
+    applyClaimedFreeGamesToCatalogs();
+    opennow::LogAppLifecycleEvent("CATALOG_PUBLISH_COPIED",("games="+std::to_string(catalogCount.load())).c_str());
+    syncStoreLinkedFlags();
+    g_p4nStoreMasterValid = false;
     rebuildVisibleCatalog();
     catalogHttpStatus.store(200);
     catalogError.store(0);
     catalogState.store(2,std::memory_order_release);
     opennow::LogAppLifecycleEvent("CATALOG_READY",("games="+std::to_string(count)+" published=ui").c_str());
+}
+static void publishPendingStoreCatalog() {
+    if(!pendingStoreCatalogReady.exchange(false,std::memory_order_acquire)) return;
+    const int count=std::min(pendingStoreCatalogCount.load(std::memory_order_relaxed),2400);
+    if(count<=0) return;
+    const bool isAuth = pendingStoreCatalogIsAuth.load(std::memory_order_acquire);
+    const bool isFinal = pendingStoreCatalogFinal.load(std::memory_order_acquire);
+    opennow::LogAppLifecycleEvent("STORE_CATALOG_PUBLISH_BEGIN",
+        ("games="+std::to_string(count)+" auth="+(isAuth?"1":"0")+" final="+(isFinal?"1":"0")).c_str());
+    memcpy(storeCatalogGames,pendingStoreCatalogGames,static_cast<size_t>(count)*sizeof(CatalogGame));
+    storeCatalogCount.store(count,std::memory_order_release);
+    storeCatalogIsAuthenticated.store(isAuth,std::memory_order_release);
+    if(isFinal) catalogFullLoaded.store(isAuth,std::memory_order_release);
+    applyClaimedFreeGamesToCatalogs();
+    syncStoreLinkedFlags();
+    g_p4nStoreMasterValid = false;
+    rebuildStoreViewGames();
+    storeCatalogState.store(2,std::memory_order_release);
+    markP4nUiDirty();
+    opennow::LogAppLifecycleEvent(isFinal ? "STORE_CATALOG_READY" : "STORE_CATALOG_PROGRESSIVE_PUBLISH",
+        ("games="+std::to_string(count)+" published=ui auth="+(isAuth?"1":"0")).c_str());
 }
 static void cycleCatalogFilter(int direction=1) {
     catalogStoreFilter=(catalogStoreFilter+direction+7)%7;
@@ -2224,13 +3042,12 @@ static void cycleCatalogFilter(int direction=1) {
     opennow::LogAppLifecycleEvent("CATALOG_FILTER",catalogFilters[catalogStoreFilter]);
     opennow::TraceAppAction("CATALOG_FILTER",catalogFilters[catalogStoreFilter]);
     if(page==3 && catalogStoreFilter==1 && !catalogFullLoaded.load(std::memory_order_acquire)) {
-        catalogFullRequested.store(true,std::memory_order_release);
-        startCatalogFetch();
+        startStoreCatalogFetch();
     }
 }
 static void loadCatalogFavorites() {
     catalogFavorites.clear();
-    FILE* file=fopen("/data/gfnps4/favorites.cfg","r");
+    FILE* file=fopen("/data/p4ncloud/favorites.cfg","r");
     if(!file) return;
     char line[224];
     while(fgets(line,sizeof(line),file)) {
@@ -2250,8 +3067,8 @@ static void loadCatalogFavorites() {
     opennow::LogAppLifecycleEvent("FAVORITES_LOADED",std::to_string(catalogFavorites.size()).c_str());
 }
 static bool saveCatalogFavorites() {
-    mkdir("/data/gfnps4",0777);
-    FILE* file=fopen("/data/gfnps4/favorites.tmp","w");
+    mkdir("/data/p4ncloud",0777);
+    FILE* file=fopen("/data/p4ncloud/favorites.tmp","w");
     if(!file) return false;
     bool ok=true;
     for(const auto& favorite:catalogFavorites) {
@@ -2260,8 +3077,287 @@ static bool saveCatalogFavorites() {
     if(fflush(file)!=0) ok=false;
     if(fsync(fileno(file))!=0) ok=false;
     if(fclose(file)!=0) ok=false;
-    if(!ok || rename("/data/gfnps4/favorites.tmp","/data/gfnps4/favorites.cfg")!=0) return false;
+    if(!ok || rename("/data/p4ncloud/favorites.tmp","/data/p4ncloud/favorites.cfg")!=0) return false;
     return true;
+}
+// v1.26.12: Persistencia de juegos Free-to-Play reclamados directamente desde Play 4 Now
+static void rebuildClaimedFreeIndex() {
+    g_claimedFreeIds.clear();
+    g_claimedFreeTitleKeys.clear();
+    for (const auto& g : g_claimedFreeGames) {
+        if (g.launchAppId[0]) g_claimedFreeIds.insert(g.launchAppId);
+        if (g.title[0]) g_claimedFreeTitleKeys.insert(upperAscii(g.title));
+    }
+}
+static void loadClaimedFreeGames() {
+    g_claimedFreeGames.clear();
+    FILE* file = fopen("/data/p4ncloud/claimed_f2p.cfg", "rb");
+    if (!file) { rebuildClaimedFreeIndex(); return; }
+    if (fseek(file, 0, SEEK_END) != 0) { fclose(file); rebuildClaimedFreeIndex(); return; }
+    const long sz = ftell(file);
+    if (sz <= 0 || sz > 2 * 1024 * 1024 || fseek(file, 0, SEEK_SET) != 0) { fclose(file); rebuildClaimedFreeIndex(); return; }
+    std::vector<char> buf(static_cast<size_t>(sz) + 1, 0);
+    const size_t rd = fread(buf.data(), 1, static_cast<size_t>(sz), file);
+    fclose(file);
+    if (rd != static_cast<size_t>(sz)) { rebuildClaimedFreeIndex(); return; }
+    cJSON* root = cJSON_ParseWithLength(buf.data(), rd);
+    if (cJSON_IsArray(root)) {
+        for (cJSON* item = root->child; item && g_claimedFreeGames.size() < 256; item = item->next) {
+            cJSON* t = cJSON_GetObjectItemCaseSensitive(item, "title");
+            cJSON* aid = cJSON_GetObjectItemCaseSensitive(item, "appId");
+            if (!cJSON_IsString(t) || !t->valuestring || !t->valuestring[0] ||
+                !cJSON_IsString(aid) || !aid->valuestring || !aid->valuestring[0]) continue;
+            CatalogGame g{};
+            strncpy(g.title, t->valuestring, sizeof(g.title) - 1);
+            strncpy(g.launchAppId, aid->valuestring, sizeof(g.launchAppId) - 1);
+            auto cpField = [&](const char* k, char* dst, size_t n, const char* defVal = "") {
+                cJSON* f = cJSON_GetObjectItemCaseSensitive(item, k);
+                const char* v = (cJSON_IsString(f) && f->valuestring) ? f->valuestring : defVal;
+                strncpy(dst, v, n - 1); dst[n - 1] = '\0';
+            };
+            cpField("store", g.store, sizeof(g.store), "STEAM");
+            cpField("allStores", g.allStores, sizeof(g.allStores), g.store);
+            cpField("image", g.imageUrl, sizeof(g.imageUrl));
+            cpField("hero", g.heroImageUrl, sizeof(g.heroImageUrl));
+            cpField("desc", g.description, sizeof(g.description));
+            cpField("lastPlayed", g.lastPlayed, sizeof(g.lastPlayed));
+            cpField("storeUrl", g.storeUrl, sizeof(g.storeUrl));
+            cpField("genres", g.genres, sizeof(g.genres));
+            cpField("publisher", g.publisher, sizeof(g.publisher));
+            cJSON* ctrl = cJSON_GetObjectItemCaseSensitive(item, "controls");
+            g.supportedControls = (cJSON_IsNumber(ctrl) && ctrl->valueint >= 0 && ctrl->valueint <= 3)
+                                      ? static_cast<uint8_t>(ctrl->valueint) : 3u;
+            g.linked = 1;
+            g_claimedFreeGames.push_back(g);
+        }
+    }
+    if (root) cJSON_Delete(root);
+    rebuildClaimedFreeIndex();
+    opennow::LogAppLifecycleEvent("CLAIMED_F2P_LOADED", std::to_string(g_claimedFreeGames.size()).c_str());
+}
+static bool saveClaimedFreeGames() {
+    mkdir("/data/p4ncloud", 0777);
+    FILE* file = fopen("/data/p4ncloud/claimed_f2p.tmp", "wb");
+    if (!file) return false;
+    std::string out;
+    out.reserve(g_claimedFreeGames.size() * 512 + 64);
+    out.push_back('[');
+    for (size_t i = 0; i < g_claimedFreeGames.size(); ++i) {
+        const CatalogGame& g = g_claimedFreeGames[i];
+        if (i > 0) out.push_back(',');
+        out.append("{\"title\":");      appendJsonEscaped(out, g.title);
+        out.append(",\"store\":");      appendJsonEscaped(out, g.store);
+        out.append(",\"allStores\":");  appendJsonEscaped(out, g.allStores[0] ? g.allStores : g.store);
+        out.append(",\"appId\":");      appendJsonEscaped(out, g.launchAppId);
+        out.append(",\"image\":");      appendJsonEscaped(out, g.imageUrl);
+        out.append(",\"hero\":");       appendJsonEscaped(out, g.heroImageUrl);
+        out.append(",\"desc\":");       appendJsonEscaped(out, g.description);
+        out.append(",\"lastPlayed\":"); appendJsonEscaped(out, g.lastPlayed);
+        out.append(",\"storeUrl\":");   appendJsonEscaped(out, g.storeUrl);
+        out.append(",\"genres\":");     appendJsonEscaped(out, g.genres);
+        out.append(",\"publisher\":");  appendJsonEscaped(out, g.publisher);
+        out.append(",\"controls\":");   out.append(std::to_string(static_cast<unsigned>(g.supportedControls)));
+        out.push_back('}');
+    }
+    out.push_back(']');
+    bool ok = (fwrite(out.data(), 1, out.size(), file) == out.size());
+    if (ok && (fflush(file) != 0 || fsync(fileno(file)) != 0)) ok = false;
+    if (fclose(file) != 0) ok = false;
+    if (!ok || rename("/data/p4ncloud/claimed_f2p.tmp", "/data/p4ncloud/claimed_f2p.cfg") != 0) {
+        std::remove("/data/p4ncloud/claimed_f2p.tmp");
+        return false;
+    }
+    return true;
+}
+static void applyClaimedFreeGamesToCatalogs() {
+    if (g_claimedFreeGames.empty()) return;
+    int lc = std::min(catalogCount.load(std::memory_order_acquire), 2400);
+    for (const auto& cg : g_claimedFreeGames) {
+        bool found = false;
+        for (int i = 0; i < lc; ++i) {
+            if ((cg.launchAppId[0] && strcmp(catalogGames[i].launchAppId, cg.launchAppId) == 0) ||
+                upperAscii(catalogGames[i].title) == upperAscii(cg.title)) {
+                catalogGames[i].linked = 1;
+                if (!catalogGames[i].allStores[0] && cg.allStores[0]) {
+                    strncpy(catalogGames[i].allStores, cg.allStores, sizeof(catalogGames[i].allStores) - 1);
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found && lc < 2400) {
+            catalogGames[lc] = cg;
+            catalogGames[lc].linked = 1;
+            ++lc;
+        }
+    }
+    catalogCount.store(lc, std::memory_order_release);
+
+    const int sc = std::min(storeCatalogCount.load(std::memory_order_acquire), 2400);
+    for (int i = 0; i < sc; ++i) {
+        if ((storeCatalogGames[i].launchAppId[0] && g_claimedFreeIds.count(storeCatalogGames[i].launchAppId)) ||
+            g_claimedFreeTitleKeys.count(upperAscii(storeCatalogGames[i].title))) {
+            storeCatalogGames[i].linked = 1;
+        }
+    }
+    const int lsc = std::min(liveSearchCatalogCount.load(std::memory_order_acquire), kMaxLiveSearchGames);
+    for (int i = 0; i < lsc; ++i) {
+        if ((liveSearchCatalogGames[i].launchAppId[0] && g_claimedFreeIds.count(liveSearchCatalogGames[i].launchAppId)) ||
+            g_claimedFreeTitleKeys.count(upperAscii(liveSearchCatalogGames[i].title))) {
+            liveSearchCatalogGames[i].linked = 1;
+        }
+    }
+}
+static void claimFreeGame(int catalogIdx, bool fromStore, const std::string& selectedStore) {
+    const CatalogGame* src = lookupCatalogGame(catalogIdx, fromStore);
+    if (!src || !src->launchAppId[0]) return;
+    CatalogGame claimed = *src;
+    if (!selectedStore.empty()) {
+        strncpy(claimed.store, selectedStore.c_str(), sizeof(claimed.store) - 1);
+        claimed.store[sizeof(claimed.store) - 1] = '\0';
+    }
+    if (!claimed.allStores[0]) {
+        strncpy(claimed.allStores, claimed.store, sizeof(claimed.allStores) - 1);
+        claimed.allStores[sizeof(claimed.allStores) - 1] = '\0';
+    }
+    const std::string nowIso = opennow::CurrentUtcIsoTimestamp();
+    strncpy(claimed.lastPlayed, nowIso.c_str(), sizeof(claimed.lastPlayed) - 1);
+    claimed.lastPlayed[sizeof(claimed.lastPlayed) - 1] = '\0';
+    claimed.linked = 1;
+
+    bool updated = false;
+    for (auto& ex : g_claimedFreeGames) {
+        if (strcmp(ex.launchAppId, claimed.launchAppId) == 0 || upperAscii(ex.title) == upperAscii(claimed.title)) {
+            ex = claimed;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated && g_claimedFreeGames.size() < 256) {
+        g_claimedFreeGames.push_back(claimed);
+    }
+    rebuildClaimedFreeIndex();
+    (void)saveClaimedFreeGames();
+    applyClaimedFreeGamesToCatalogs();
+    syncStoreLinkedFlags();
+    g_p4nStoreMasterValid = false;
+    rebuildLibraryViewGames();
+    rebuildStoreViewGames();
+
+    if (page == 10) {
+        g_p4nGameDetailState.linked = true;
+        g_p4nGameDetailState.justClaimed = true;
+        g_p4nGameDetailState.store = claimed.store;
+        g_p4nGameDetailState.selectedAction = 0;
+        g_p4nGameDetailState.qrModalOpen = false;
+    }
+    char det[192];
+    std::snprintf(det, sizeof(det), "appId=%.48s store=%.24s title=%.80s",
+                  claimed.launchAppId, claimed.store, claimed.title);
+    opennow::LogAppLifecycleEvent("F2P_GAME_CLAIMED", det);
+    markP4nUiDirty();
+}
+// v1.26.12: Busqueda remota instantanea en GeForce NOW (sin esperar portadas ni las 40 paginas)
+struct LiveSearchArgs {
+    std::string query;
+    uint64_t generation = 0;
+    opennow::AuthSession auth;
+    bool authenticated = false;
+};
+static int liveStoreSearchWorker(void* opaque) {
+    std::unique_ptr<LiveSearchArgs> args(static_cast<LiveSearchArgs*>(opaque));
+    struct Guard { ~Guard() { liveSearchRunning.store(false, std::memory_order_release); } } guard;
+    if (!args || args->query.empty() || !args->authenticated) return 0;
+    try {
+        syncCatalogLocaleFromUiLanguage();
+        opennow::GfnClient client;
+        const std::string vpcId = client.ResolveCatalogVpcId(args->auth);
+        if (liveSearchGeneration.load(std::memory_order_acquire) != args->generation) return 0;
+        const opennow::CatalogPage pageRes = client.FetchCatalogPage(args->auth, args->query, "", vpcId);
+        if (liveSearchGeneration.load(std::memory_order_acquire) != args->generation) return 0;
+        int cnt = 0;
+        for (const auto& game : pageRes.games) {
+            if (cnt >= kMaxLiveSearchGames) break;
+            if (game.title.empty()) continue;
+            CatalogGame& dst = pendingLiveSearchGames[cnt];
+            memset(&dst, 0, sizeof(dst));
+            strncpy(dst.title, game.title.c_str(), sizeof(dst.title) - 1);
+            const std::string st = game.store.empty() ? "GFN" : game.store;
+            strncpy(dst.store, st.c_str(), sizeof(dst.store) - 1);
+            const std::string allSt = joinStoresFromVariants(game.variants, {}, st);
+            strncpy(dst.allStores, allSt.c_str(), sizeof(dst.allStores) - 1);
+            const std::string appId = game.launch_app_id.empty() ? game.id : game.launch_app_id;
+            strncpy(dst.launchAppId, appId.c_str(), sizeof(dst.launchAppId) - 1);
+            strncpy(dst.imageUrl, game.image_url.c_str(), sizeof(dst.imageUrl) - 1);
+            strncpy(dst.heroImageUrl, game.hero_image_url.c_str(), sizeof(dst.heroImageUrl) - 1);
+            strncpy(dst.description, game.description.c_str(), sizeof(dst.description) - 1);
+            strncpy(dst.storeUrl, game.store_url.c_str(), sizeof(dst.storeUrl) - 1);
+            strncpy(dst.publisher, game.publisher.c_str(), sizeof(dst.publisher) - 1);
+            std::string gjoin;
+            for (size_t gi = 0; gi < game.genres.size(); ++gi) { if (gi > 0) gjoin += ", "; gjoin += game.genres[gi]; }
+            strncpy(dst.genres, gjoin.c_str(), sizeof(dst.genres) - 1);
+            dst.linked = game.is_in_library ? 1 : 0;
+            dst.supportedControls = game.supported_controls;
+            ++cnt;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_liveSearchQueryMutex);
+            g_pendingLiveSearchQuery = args->query;
+        }
+        pendingLiveSearchCount.store(cnt, std::memory_order_relaxed);
+        pendingLiveSearchReady.store(true, std::memory_order_release);
+        opennow::LogAppLifecycleEvent("STORE_LIVE_SEARCH_OK",
+            ("results=" + std::to_string(cnt) + " len=" + std::to_string(args->query.size())).c_str());
+    } catch (const std::exception& ex) {
+        opennow::LogAppLifecycleEvent("STORE_LIVE_SEARCH_ERR", ex.what());
+    } catch (...) {}
+    return 0;
+}
+static void startLiveStoreSearch(const std::string& query) {
+    if (liveSearchThread && !liveSearchRunning.load(std::memory_order_acquire)) {
+        SDL_WaitThread(liveSearchThread, NULL);
+        liveSearchThread = NULL;
+    }
+    const uint64_t gen = liveSearchGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (query.size() < 2) {
+        liveSearchCatalogCount.store(0, std::memory_order_release);
+        pendingLiveSearchReady.store(false, std::memory_order_release);
+        { std::lock_guard<std::mutex> lk(g_liveSearchQueryMutex); g_liveSearchResultQuery.clear(); }
+        return;
+    }
+    if (authState.load() != 3) return;
+    if (liveSearchThread) return; // Evitar superponer hilos; la busqueda local ya responde en vivo
+    auto* args = new LiveSearchArgs();
+    args->query = query;
+    args->generation = gen;
+    args->authenticated = true;
+    SDL_LockMutex(authMutex); args->auth = authSession; SDL_UnlockMutex(authMutex);
+    liveSearchRunning.store(true, std::memory_order_release);
+    liveSearchThread = SDL_CreateThreadWithStackSize(liveStoreSearchWorker, "gfn-live-search", 2u * 1024u * 1024u, args);
+    if (!liveSearchThread) {
+        delete args;
+        liveSearchRunning.store(false, std::memory_order_release);
+    }
+}
+static void publishPendingLiveSearch() {
+    if (liveSearchThread && !liveSearchRunning.load(std::memory_order_acquire)) {
+        SDL_WaitThread(liveSearchThread, NULL);
+        liveSearchThread = NULL;
+    }
+    if (!pendingLiveSearchReady.exchange(false, std::memory_order_acquire)) return;
+    const int cnt = std::min(pendingLiveSearchCount.load(std::memory_order_relaxed), kMaxLiveSearchGames);
+    if (cnt > 0) {
+        memcpy(liveSearchCatalogGames, pendingLiveSearchGames, static_cast<size_t>(cnt) * sizeof(CatalogGame));
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_liveSearchQueryMutex);
+        g_liveSearchResultQuery = g_pendingLiveSearchQuery;
+    }
+    liveSearchCatalogCount.store(cnt, std::memory_order_release);
+    applyClaimedFreeGamesToCatalogs();
+    syncStoreLinkedFlags();
+    rebuildStoreViewGames();
+    markP4nUiDirty();
 }
 static bool catalogGameIsFavorite(int gameIndex) {
     if(gameIndex<0 || gameIndex>=catalogCount.load()) return false;
@@ -2346,8 +3442,20 @@ static void openCatalogSearchKeyboard() {
     if(rc!=0) { opennow::LogAppLifecycleEvent("CATALOG_IME_FAILED",("rc="+std::to_string(rc)).c_str()); return; }
     while(sceImeDialogGetStatus()==ORBIS_DIALOG_STATUS_RUNNING) SDL_Delay(16);
     OrbisDialogResult result{}; sceImeDialogGetResult(&result); sceImeDialogTerm();
-    if(result.endstatus==ORBIS_DIALOG_OK) { catalogSearch=u16ToUtf8(input); rebuildVisibleCatalog(); opennow::LogAppLifecycleEvent("CATALOG_IME_ACCEPTED",("length="+std::to_string(catalogSearch.size())).c_str()); }
-    else opennow::LogAppLifecycleEvent("CATALOG_IME_CANCELLED");
+    if(result.endstatus==ORBIS_DIALOG_OK) {
+        catalogSearch=u16ToUtf8(input);
+        g_p4nStoreState.searchQuery=catalogSearch;
+        g_p4nStoreState.selectedIndex=0;
+        g_p4nStoreState.scrollRow=0;
+        g_p4nStoreState.focusZone=p4n::ui::StoreFocusZone::Grid;
+        startLiveStoreSearch(catalogSearch);
+        rebuildStoreViewGames();
+        rebuildVisibleCatalog();
+        markP4nUiDirty();
+        opennow::LogAppLifecycleEvent("CATALOG_IME_ACCEPTED",("length="+std::to_string(catalogSearch.size())).c_str());
+    } else opennow::LogAppLifecycleEvent("CATALOG_IME_CANCELLED");
+    catalogSearchActive=false;
+    SDL_StopTextInput();
 }
 static void editCatalogSearch(const char* input) {
     if(!catalogSearchActive || !input) return;
@@ -2362,7 +3470,7 @@ static void editCatalogSearch(const char* input) {
     rebuildVisibleCatalog();
 }
 static void eraseCatalogSearchChar() {
-    if(catalogSearchActive && !catalogSearch.empty()) { catalogSearch.pop_back(); opennow::LogAppLifecycleEvent("CATALOG_SEARCH_CHANGED",("length="+std::to_string(catalogSearch.size())).c_str()); rebuildVisibleCatalog(); }
+    if(catalogSearchActive && !catalogSearch.empty()) { catalogSearch.pop_back(); g_p4nStoreState.searchQuery=catalogSearch; opennow::LogAppLifecycleEvent("CATALOG_SEARCH_CHANGED",("length="+std::to_string(catalogSearch.size())).c_str()); rebuildStoreViewGames(); rebuildVisibleCatalog(); markP4nUiDirty(); }
 }
 
 struct RGB { Uint8 r, g, b; };
@@ -2776,13 +3884,13 @@ static const char* translateUi(const char* text) {
     static const std::unordered_map<std::string,std::string> en={
         {"TU BIBLIOTECA, TU SESION, TU PERFIL DE STREAMING","YOUR LIBRARY, YOUR SESSION, YOUR STREAMING PROFILE"},
         {"CENTRO DE JUEGO","GAME HUB"},{"PRUEBA DE CONEXION","CONNECTION TEST"},{"RED Y SERVICIO","NETWORK AND SERVICE"},
-        {"AJ - CONFIGURACION","AJ SETTINGS"},{"RESOLUCION Y BITRATE","RESOLUTION AND BITRATE"},
+        {"CONFIGURACION","SETTINGS"},{"RESOLUCION Y BITRATE","RESOLUTION AND BITRATE"},
         {"SESION GFN INICIADA","GFN SIGNED IN"},{"INICIAR SESION GFN","SIGN IN TO GFN"},{"ABRIR CATALOGO","OPEN CATALOG"},
         {"CODIGO QR NVIDIA","NVIDIA QR CODE"},{"JUGAR DESDE GEFORCE NOW","PLAY ON GEFORCE NOW"},{"BIBLIOTECA DE JUEGOS","GAME LIBRARY"},
         {"INICIA SESION PRIMERO","SIGN IN FIRST"},{"VOLVER A LA SESION ACTIVA","RETURN TO ACTIVE SESSION"},{"NO SE CREA OTRA SESION","NO NEW SESSION WILL BE CREATED"},
-        {"CRUCETA: ELEGIR     X: ABRIR","D-PAD: SELECT     X: OPEN"},{"CONFIGURACION AJ","AJ SETTINGS"},
-        {"PROBAR MANDO","TEST CONTROLLER"},{"ACERCA DE","ABOUT"},{"PROYECTO AJ / GFN PS4","AJ / GFN PS4 PROJECT"},
-        {"ACERCA DE AJ / GEFORCE NOW PS4","ABOUT AJ / GEFORCE NOW PS4"},{"CREADO POR AJ","CREATED BY AJ"},
+        {"CRUCETA: ELEGIR     X: ABRIR","D-PAD: SELECT     X: OPEN"},{"PERFIL DE GEFORCE NOW","GEFORCE NOW PROFILE"},
+        {"ACERCA DE","ABOUT"},{"PLAY 4 NOW / GFN PS4","PLAY 4 NOW / GFN PS4"},
+        {"ACERCA DE PLAY 4 NOW","ABOUT PLAY 4 NOW"},{"VOLVER A BIBLIOTECA","RETURN TO LIBRARY"},
         {"CLIENTE NATIVO EXPERIMENTAL PARA PLAYSTATION 4.","EXPERIMENTAL NATIVE CLIENT FOR PLAYSTATION 4."},
         {"INTEGRACION CON WEBRTC PARA TRANSMISION EN LA NUBE, CON","WEBRTC INTEGRATION FOR CLOUD STREAMING, WITH"},
         {"DECODIFICACION POR HARDWARE Y PRESENTACION DIRECTA EN","HARDWARE DECODING AND DIRECT PRESENTATION ON"},
@@ -2814,7 +3922,7 @@ static const char* translateUi(const char* text) {
         {"VER AVISO DE VERSION BETA","SHOW BETA VERSION NOTICE"},
         {"IMPORTANTE LEER","IMPORTANT - READ"},
         {"ESPANOL","SPANISH"},
-        {"AJ / GEFORCE NOW PS4","AJ / GEFORCE NOW PS4"},
+        {"PLAY 4 NOW","PLAY 4 NOW"},
         {"MODO DE JUEGO SEGUN RED","NETWORK-ADAPTATION MODE"},{"LATENCIA","LOW LATENCY"},
         {"CALIDAD OPTIMA","OPTIMAL QUALITY"},{"SIN AJUSTE LOCAL","NO LOCAL ADJUSTMENT"},
         {"SE APLICA AL INICIAR: LATENCIA LIMITA A 720P/15 MBPS; NVIDIA AUN PUEDE ADAPTAR.","APPLIES ON START: LOW LATENCY CAPS AT 720P/15 MBPS; NVIDIA MAY STILL ADAPT."},
@@ -2892,7 +4000,7 @@ static const char* translateUi(const char* text) {
         ,{"CLIENTE NATIVO EXPERIMENTAL DE GEFORCE NOW PARA PLAYSTATION 4.","EXPERIMENTAL NATIVE GEFORCE NOW CLIENT FOR PLAYSTATION 4."}
         ,{"ESTE PROYECTO ES UNA PRUEBA DE COMPATIBILIDAD INDEPENDIENTE Y","THIS PROJECT IS AN INDEPENDENT COMPATIBILITY TEST AND"}
         ,{"NO ESTA AFILIADO NI RESPALDADO POR NVIDIA CORPORATION.","IS NOT AFFILIATED WITH OR ENDORSED BY NVIDIA CORPORATION."}
-        ,{"CREADO POR AJ.","CREATED BY AJ."}
+        ,{"CIRCULO: VOLVER A BIBLIOTECA","CIRCLE: RETURN TO LIBRARY"}
         ,{"INTEGRACION DE PROTOCOLO WEBRTC PARA TRANSMISION EN LA NUBE,","WEBRTC PROTOCOL INTEGRATION FOR CLOUD STREAMING,"}
         ,{"DECODIFICACION DE VIDEO H.264 POR SOFTWARE CON PRESENTACION","H.264 SOFTWARE VIDEO DECODING WITH DIRECT"}
         ,{"DIRECTA POR HARDWARE GPU (LIBSCEVIDEOOUT 1080P60), AUDIO","GPU HARDWARE PRESENTATION (LIBSCEVIDEOOUT 1080P60), AUDIO"}
@@ -2952,105 +4060,998 @@ static bool loadUiFont() {
     return true;
 }
 
-// Pre-render the 820x360 in-game menu overlay using Gontserrat font directly into BGRA pixels
-static void updateVideoOutMenuOverlay() {
-    if (!uiFontReady) return;
-
-    constexpr int box_w = 820;
-    constexpr int box_h = 300;
-    constexpr int pitch = box_w * 4;
-    constexpr int border_thick = 3;
-    std::vector<uint8_t> buffer(static_cast<size_t>(box_w) * box_h * 4, 0);
-
-    // 1. Draw solid dark background (#0A0E15) with vibrant cyan border (#00A4FF)
-    for (int y = 0; y < box_h; ++y) {
-        uint8_t* row = buffer.data() + static_cast<size_t>(y) * pitch;
-        const bool is_y_border = (y < border_thick || y >= box_h - border_thick);
-        for (int x = 0; x < box_w; ++x) {
-            uint8_t* px = row + static_cast<size_t>(x) * 4;
-            const bool is_x_border = (x < border_thick || x >= box_w - border_thick);
-            if (is_y_border || is_x_border) {
-                // Vibrant Cyan border (#00A4FF -> B=255, G=164, R=0, A=255)
-                px[0] = 255; px[1] = 164; px[2] = 0; px[3] = 255;
-            } else {
-                // Dark slate background (#0A0E15 -> B=21, G=14, R=10, A=255)
-                px[0] = 21;  px[1] = 14;  px[2] = 10; px[3] = 255;
+static void recordStreamFrametimeSample() {
+    const uint64_t nowUs = getProcessTimeUs();
+    if (g_streamLastFrameUs > 0 && nowUs > g_streamLastFrameUs) {
+        const float dtMs = std::clamp(static_cast<float>(nowUs - g_streamLastFrameUs) / 1000.0f, 1.0f, 60.0f);
+        if (g_streamFrametimeCount < static_cast<int>(g_streamFrametimesMs.size())) {
+            g_streamFrametimesMs[static_cast<size_t>(g_streamFrametimeCount++)] = dtMs;
+        } else {
+            for (size_t i = 1; i < g_streamFrametimesMs.size(); ++i) {
+                g_streamFrametimesMs[i - 1] = g_streamFrametimesMs[i];
             }
+            g_streamFrametimesMs.back() = dtMs;
+        }
+    }
+    g_streamLastFrameUs = nowUs;
+}
+
+static bool mapAsciiCharToKeyboardStroke(char ch, opennow::input::KeyboardStroke& stroke) {
+    if (ch >= 'a' && ch <= 'z') {
+        return opennow::input::MapAsciiKey(ch, stroke);
+    }
+    if (ch >= 'A' && ch <= 'Z') {
+        if (!opennow::input::MapAsciiKey(static_cast<char>(ch - 'A' + 'a'), stroke)) return false;
+        stroke.modifiers |= 0x0001;
+        return true;
+    }
+    if (ch == '\n' || ch == '\r') {
+        stroke = {0x0d, 0x1c, 0};
+        return true;
+    }
+    if (ch == '\t') {
+        stroke = {0x09, 0x0f, 0};
+        return true;
+    }
+    static const char* kShiftPairs = "!1@2#3$4%5^6&7*8(9)0_-+= {[}]|\":;\'<,>.?/";
+    for (size_t i = 0; kShiftPairs[i] && kShiftPairs[i + 1]; i += 2) {
+        if (kShiftPairs[i] == ch) {
+            if (!opennow::input::MapAsciiKey(kShiftPairs[i + 1], stroke)) return false;
+            stroke.modifiers |= 0x0001;
+            return true;
+        }
+    }
+    return opennow::input::MapAsciiKey(ch, stroke);
+}
+
+static void enqueueAsciiTextToStream(const std::string& text) {
+    for (char ch : text) {
+        opennow::input::KeyboardStroke stroke{};
+        if (mapAsciiCharToKeyboardStroke(ch, stroke)) {
+            g_streamKeyQueue.push_back(stroke);
+        }
+    }
+}
+
+static void updateVideoOutVirtualKeyboardOverlay() {
+    if (!g_p4nFont.HasTrueType() && !uiFontReady) return;
+
+    int fbW = 1920, fbH = 1080;
+    if (!opennow::PS4VideoOutRenderer::GetFramebufferSize(fbW, fbH)) {
+        fbW = (g_ownCanvas && g_ownCanvas->w > 0) ? g_ownCanvas->w : (W > 0 ? W : 1920);
+        fbH = (g_ownCanvas && g_ownCanvas->h > 0) ? g_ownCanvas->h : (H > 0 ? H : 1080);
+    }
+
+    int kw = 1120, kh = 376, ox = 400, oy = 680;
+    p4n::ui::ComputeVirtualKeyboardDimensions(fbW, fbH, kw, kh, ox, oy);
+    if (g_p4nVirtualKeyboardCanvas.Width() != kw || g_p4nVirtualKeyboardCanvas.Height() != kh) {
+        g_p4nVirtualKeyboardCanvas.Resize(kw, kh);
+    }
+    g_p4nVirtualKeyboardOffsetX = ox;
+    g_p4nVirtualKeyboardOffsetY = oy;
+
+    g_p4nVirtualKeyboardState.language = language;
+    g_p4nVirtualKeyboardState.open = g_virtualKeyboardOpen;
+    p4n::ui::ClampVirtualKeyboardState(g_p4nVirtualKeyboardState);
+
+    (void)p4n::ui::DrawVirtualKeyboard(
+        g_p4nVirtualKeyboardCanvas, g_p4nFont, g_p4nVirtualKeyboardState, SDL_GetTicks());
+
+    const int pitch = kw * 4;
+    const size_t needBytes = static_cast<size_t>(pitch) * static_cast<size_t>(kh);
+    static std::vector<uint8_t> s_vkbBgraScratch;
+    if (s_vkbBgraScratch.size() != needBytes) {
+        s_vkbBgraScratch.assign(needBytes, 0);
+    }
+    g_p4nVirtualKeyboardCanvas.CopyToBgraPitch(s_vkbBgraScratch.data(), kw, kh, pitch);
+    opennow::PS4VideoOutRenderer::SetMenuOverlayPosition(ox, oy);
+    opennow::PS4VideoOutRenderer::SetMenuOverlayBuffer(s_vkbBgraScratch.data(), kw, kh, pitch);
+    opennow::PS4VideoOutRenderer::SetInGameMenuActive(true);
+}
+
+static void enqueueVirtualKeyStroke(const opennow::input::KeyboardStroke& stroke) {
+    if (stroke.keycode == 0 || page != 5 || !hasPublishedStream()) return;
+    const auto tap = opennow::input::MakeKeyboardTap(stroke);
+    if (tap.size == 0) return;
+    if (g_streamMacroKeyQueue.empty()) {
+        g_streamMacroKeyNextAtMs = 0;  // Envio inmediato sin retardo
+    }
+    for (size_t i = 0; i < tap.size; ++i) {
+        const auto& ev = tap.events[i];
+        const uint32_t delayMs = ev.pressed ? 20u : 14u;
+        g_streamMacroKeyQueue.push_back({ev.stroke.keycode, ev.stroke.scancode, ev.stroke.modifiers, ev.pressed, delayMs});
+    }
+}
+
+static void closeVirtualKeyboard(const char* reason) {
+    if (!g_virtualKeyboardOpen) return;
+    g_virtualKeyboardOpen = false;
+    g_p4nVirtualKeyboardState.open = false;
+    g_p4nVirtualKeyboardState.shiftOnce = false;
+    g_p4nVirtualKeyboardState.ctrlHeld = false;
+    g_p4nVirtualKeyboardState.altHeld = false;
+    g_p4nVirtualKeyboardState.winHeld = false;
+    g_p4nStreamMenuState.keyboardOpen = false;
+    g_vkPrevButtons = 0;
+    g_vkNavRepeatDir = 0;
+    g_vkNavRepeatNextMs = 0;
+    std::fill(std::begin(g_vkStickLatch), std::end(g_vkStickLatch), false);
+    if (!g_streamExitPromptActive && !streamMenuVisible) {
+        opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
+    }
+    suppressStreamInputBriefly();
+    opennow::LogAppLifecycleEvent("STREAM_VKB_CLOSED", reason ? reason : "close");
+}
+
+static void openStreamKeyboardAsync() {
+    if (page != 5 || !hasPublishedStream()) return;
+    if (g_virtualKeyboardOpen) {
+        closeVirtualKeyboard("toggle");
+        return;
+    }
+    // Cerrar el panel lateral si estaba abierto para mostrar el teclado virtual propio en la franja inferior.
+    if (g_streamExitPromptActive || streamMenuVisible) {
+        g_streamExitPromptActive = false;
+        streamMenuVisible = false;
+        g_p4nStreamMenuState.pickerOpen = false;
+        g_p4nStreamMenuState.confirmEndSession = false;
+    }
+    p4n::ui::ResetVirtualKeyboardState(g_p4nVirtualKeyboardState, language);
+    g_virtualKeyboardOpen = true;
+    g_p4nStreamMenuState.keyboardOpen = true;
+    // Bloquear botones ya pulsados al abrir para que X (del menú lateral) no pulse una tecla al instante.
+    g_vkPrevButtons = 0xFFFFu;
+    g_vkNavRepeatDir = 0;
+    g_vkNavRepeatNextMs = 0;
+    std::fill(std::begin(g_vkStickLatch), std::end(g_vkStickLatch), false);
+    updateVideoOutVirtualKeyboardOverlay();
+    suppressStreamInputBriefly();
+    opennow::LogAppLifecycleEvent("STREAM_VKB_OPENED", language == 1 ? "lang=EN" : "lang=ES");
+}
+
+static void pollStreamKeyboardAsync() {
+    if (!g_streamImeOpen) return;
+    const auto status = sceImeDialogGetStatus();
+    if (status == ORBIS_DIALOG_STATUS_RUNNING) return;
+
+    OrbisDialogResult result{};
+    sceImeDialogGetResult(&result);
+    sceImeDialogTerm();
+    g_streamImeOpen = false;
+    g_p4nStreamMenuState.keyboardOpen = false;
+    suppressStreamInputBriefly();
+
+    if (result.endstatus == ORBIS_DIALOG_OK && page == 5 && hasPublishedStream()) {
+        const std::string typed = u16ToUtf8(g_streamImeInput);
+        if (!typed.empty()) {
+            enqueueAsciiTextToStream(typed);
+            opennow::LogAppLifecycleEvent("STREAM_IME_TEXT_QUEUED",
+                ("chars=" + std::to_string(typed.size())).c_str());
+        } else {
+            opennow::LogAppLifecycleEvent("STREAM_IME_ACCEPTED_EMPTY");
+        }
+    } else {
+        opennow::LogAppLifecycleEvent("STREAM_IME_CANCELLED");
+    }
+}
+
+static void clearStreamShortcutMacros() {
+    g_streamMacroKeyQueue.clear();
+    g_streamMacroKeyNextAtMs = 0;
+    g_streamPadMacroQueue.clear();
+    g_streamPadMacroStepUntilMs = 0;
+}
+
+static bool sampleStreamPadMacro(uint16_t& outButtons) {
+    outButtons = 0;
+    if (g_streamPadMacroQueue.empty()) {
+        g_streamPadMacroStepUntilMs = 0;
+        return false;
+    }
+    if (page != 5 || !hasPublishedStream() || g_streamImeOpen || g_virtualKeyboardOpen || g_streamExitPromptActive || streamMenuVisible) {
+        g_streamPadMacroQueue.clear();
+        g_streamPadMacroStepUntilMs = 0;
+        return false;
+    }
+    const Uint32 nowMs = SDL_GetTicks();
+    if (g_streamPadMacroStepUntilMs == 0) {
+        g_streamPadMacroStepUntilMs = nowMs + g_streamPadMacroQueue.front().durationMs;
+    }
+    while (!g_streamPadMacroQueue.empty() && static_cast<Sint32>(nowMs - g_streamPadMacroStepUntilMs) >= 0) {
+        g_streamPadMacroQueue.pop_front();
+        if (!g_streamPadMacroQueue.empty()) {
+            g_streamPadMacroStepUntilMs = nowMs + g_streamPadMacroQueue.front().durationMs;
+        } else {
+            g_streamPadMacroStepUntilMs = 0;
+        }
+    }
+    if (g_streamPadMacroQueue.empty()) return false;
+    outButtons = g_streamPadMacroQueue.front().buttons;
+    return true;
+}
+
+static void enqueueStreamKeyChord(uint16_t modKeycode, uint16_t modScancode, uint16_t modFlag,
+                                  uint16_t mainKeycode, uint16_t mainScancode, const char* tag) {
+    clearStreamShortcutMacros();
+    // Pausa inicial de 120 ms tras cerrar el menú lateral para que el juego/launcher reciba el foco limpio.
+    g_streamMacroKeyNextAtMs = SDL_GetTicks() + 120u;
+    g_streamMacroKeyQueue.push_back({modKeycode, modScancode, modFlag, true, 45u});
+    g_streamMacroKeyQueue.push_back({mainKeycode, mainScancode, modFlag, true, 75u});
+    g_streamMacroKeyQueue.push_back({mainKeycode, mainScancode, modFlag, false, 45u});
+    g_streamMacroKeyQueue.push_back({modKeycode, modScancode, 0u, false, 30u});
+    opennow::LogAppLifecycleEvent("STREAM_MENU_SHORTCUT", tag ? tag : "key_chord");
+}
+
+static void enqueueStreamPadMacro(bool withXboxX, const char* tag) {
+    clearStreamShortcutMacros();
+    // 0x0400 = Botón Guía (XInput Guide / Steam), 0x4000 = Botón X (Cuadrado en DS4 -> Steam Big Picture Keyboard).
+    g_streamPadMacroQueue.push_back({0x0000u, 140u});
+    if (withXboxX) {
+        g_streamPadMacroQueue.push_back({0x0400u, 120u});
+        g_streamPadMacroQueue.push_back({static_cast<uint16_t>(0x0400u | 0x4000u), 220u});
+        g_streamPadMacroQueue.push_back({0x0400u, 90u});
+    } else {
+        g_streamPadMacroQueue.push_back({0x0400u, 180u});
+    }
+    g_streamPadMacroQueue.push_back({0x0000u, 60u});
+    g_streamPadMacroStepUntilMs = 0;
+    opennow::LogAppLifecycleEvent("STREAM_MENU_SHORTCUT", tag ? tag : "pad_macro");
+}
+
+static void pumpStreamKeyQueue() {
+    if (page != 5 || !hasPublishedStream() || g_streamImeOpen) {
+        g_streamKeyQueue.clear();
+        g_streamKeyStepDown = false;
+        g_streamMacroKeyQueue.clear();
+        g_streamMacroKeyNextAtMs = 0;
+        return;
+    }
+    const Uint32 nowMs = SDL_GetTicks();
+
+    // 1. Cola de atajos compuestos (Alt+F2, Shift+F2, Shift+Tab) desde la pestaña Atajos (v1.23.1)
+    if (!g_streamMacroKeyQueue.empty()) {
+        if (g_streamMacroKeyNextAtMs == 0 || static_cast<Sint32>(nowMs - g_streamMacroKeyNextAtMs) >= 0) {
+            const StreamKeyEventStep step = g_streamMacroKeyQueue.front();
+            g_streamMacroKeyQueue.pop_front();
+            activeStream->send_keyboard_key(step.keycode, step.scancode, step.modifiers, step.down);
+            g_streamMacroKeyNextAtMs = nowMs + step.delayAfterMs;
+        }
+        return;
+    }
+
+    // 2. Cola de texto ASCII del teclado nativo de PS4
+    if (g_streamKeyQueue.empty()) {
+        g_streamKeyStepDown = false;
+        return;
+    }
+    if (g_streamKeyNextAtMs != 0 && static_cast<Sint32>(nowMs - g_streamKeyNextAtMs) < 0) return;
+
+    const auto& stroke = g_streamKeyQueue.front();
+    if (!g_streamKeyStepDown) {
+        activeStream->send_keyboard_key(stroke.keycode, stroke.scancode, stroke.modifiers, true);
+        g_streamKeyStepDown = true;
+        g_streamKeyNextAtMs = nowMs + 18u;
+    } else {
+        activeStream->send_keyboard_key(stroke.keycode, stroke.scancode, stroke.modifiers, false);
+        g_streamKeyQueue.pop_front();
+        g_streamKeyStepDown = false;
+        g_streamKeyNextAtMs = nowMs + 18u;
+    }
+}
+
+// Renderiza el panel lateral modular en partida (Fase 5, v1.22) sobre p4n::ui::Canvas
+// y lo publica tanto para PS4VideoOutRenderer (BGRA anclado a la izquierda) como para SDL.
+static void updateVideoOutMenuOverlay() {
+    if (!g_p4nFont.HasTrueType() && !uiFontReady) return;
+
+    int fbW = 1920, fbH = 1080;
+    if (!opennow::PS4VideoOutRenderer::GetFramebufferSize(fbW, fbH)) {
+        fbW = (g_ownCanvas && g_ownCanvas->w > 0) ? g_ownCanvas->w : (W > 0 ? W : 1920);
+        fbH = (g_ownCanvas && g_ownCanvas->h > 0) ? g_ownCanvas->h : (H > 0 ? H : 1080);
+    }
+
+    int panelW = 580, panelH = 1040, offX = 20, offY = 20;
+    p4n::ui::ComputeStreamMenuDimensions(fbW, fbH, panelW, panelH, offX, offY);
+    if (g_p4nStreamMenuCanvas.Width() != panelW || g_p4nStreamMenuCanvas.Height() != panelH) {
+        g_p4nStreamMenuCanvas.Resize(panelW, panelH);
+    }
+    g_p4nStreamMenuOffsetX = offX;
+    g_p4nStreamMenuOffsetY = offY;
+
+    g_p4nStreamMenuState.language = language;
+    g_p4nStreamMenuState.micEnabled = micEnabled;
+    g_p4nStreamMenuState.micDeviceOpen = hasPublishedStream() && activeStream->is_microphone_device_open();
+    g_p4nStreamMenuState.micLevelPct = hasPublishedStream() ? activeStream->get_microphone_level() : 0;
+    g_p4nStreamMenuState.micRateHz = hasPublishedStream() ? activeStream->get_microphone_rate() : 0;
+    g_p4nStreamMenuState.hudEnabled = opennow::PS4VideoOutRenderer::IsStatsHudActive() || streamStatsVisible;
+    g_p4nStreamMenuState.sharpnessLevel = sharpnessLevel;
+    g_p4nStreamMenuState.rumbleEnabled = rumbleEnabled;
+    g_p4nStreamMenuState.stickDeadzonePct = stickDeadzonePct;
+    g_p4nStreamMenuState.gyroEnabled = g_gyroConfig.enabled;
+    g_p4nStreamMenuState.gyroButton = g_gyroConfig.button;
+    g_p4nStreamMenuState.gyroSensitivityPct = g_gyroConfig.sensitivityPct;
+    g_p4nStreamMenuState.gyroOutputMode = g_gyroConfig.outputMode;
+    g_p4nStreamMenuState.inputDevice = inputDevice;
+    g_p4nStreamMenuState.keyboardOpen = (g_virtualKeyboardOpen || g_streamImeOpen);
+    g_p4nStreamMenuState.appVersion = GFN_APP_VERSION;
+    p4n::ui::ClampStreamMenuState(g_p4nStreamMenuState);
+
+    p4n::ui::StreamTelemetrySnapshot tel{};
+    tel.gameTitle = !activeGameTitle.empty() ? activeGameTitle : launchTitle;
+    tel.regionName = settingsRegionLabel();
+    static std::string s_cachedMenuTier;
+    if (authState.load() == 3) {
+        if (authMutex && SDL_TryLockMutex(authMutex) == 0) {
+            s_cachedMenuTier = authSession.user.membership_tier;
+            SDL_UnlockMutex(authMutex);
+        }
+        tel.membershipTier = s_cachedMenuTier;
+    }
+    tel.adsRequired = g_cloudSessionHadAds;
+    const auto clockOrigin = (g_cloudSessionStartedAt.time_since_epoch().count() != 0)
+                                 ? g_cloudSessionStartedAt
+                                 : activeStreamStartedAt;
+    if (clockOrigin.time_since_epoch().count() != 0) {
+        tel.elapsedSec = static_cast<int>(std::max<int64_t>(
+            0, std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::steady_clock::now() - clockOrigin).count()));
+    }
+    tel.limitMinutes = p4n::ui::InferSessionLimitMinutes(
+        tel.membershipTier, tel.adsRequired);
+
+    const int voFps = opennow::PS4VideoOutRenderer::g_net_fps.load(std::memory_order_relaxed);
+    tel.directVideoOut = (videoOutDirectActive && g_videoOutHandoffDone);
+    tel.fps = (tel.directVideoOut && voFps > 0) ? voFps : (statsVideoFps > 0 ? statsVideoFps : voFps);
+    tel.decodeFps = statsDecodeFps > 0 ? statsDecodeFps : opennow::PS4VideoOutRenderer::g_net_decode_fps.load(std::memory_order_relaxed);
+    tel.kbps = statsVideoKbps > 0 ? statsVideoKbps : opennow::PS4VideoOutRenderer::g_net_kbps.load(std::memory_order_relaxed);
+    tel.resW = opennow::PS4VideoOutRenderer::g_net_res_w.load(std::memory_order_relaxed);
+    tel.resH = opennow::PS4VideoOutRenderer::g_net_res_h.load(std::memory_order_relaxed);
+    static Uint32 s_lastNetPollMs = 0;
+    static int s_cachedRttMs = 0;
+    static int s_cachedLoss10 = 0;
+    static bool s_cachedHwDec = true;
+    const Uint32 nowTicks = SDL_GetTicks();
+    if (hasPublishedStream() && !activeStream->is_terminal()) {
+        if (s_lastNetPollMs == 0 || (nowTicks - s_lastNetPollMs) >= 1000u) {
+            s_lastNetPollMs = nowTicks;
+            const int rtt = activeStream->get_network_rtt_ms();
+            s_cachedRttMs = (rtt > 0) ? rtt : opennow::PS4VideoOutRenderer::g_net_rtt.load(std::memory_order_relaxed);
+            const auto net = activeStream->get_network_counters();
+            const uint64_t denom = static_cast<uint64_t>(net.packets_received) + static_cast<uint64_t>(net.sequence_gaps);
+            s_cachedLoss10 = (denom > 0)
+                ? static_cast<int>(std::min<uint64_t>(999, (static_cast<uint64_t>(net.sequence_gaps) * 1000ULL) / denom))
+                : 0;
+            s_cachedHwDec = activeStream->uses_hardware_frames();
+            if (s_cachedRttMs > 0) {
+                opennow::PS4VideoOutRenderer::g_net_rtt.store(s_cachedRttMs, std::memory_order_relaxed);
+            }
+        }
+        tel.rttMs = s_cachedRttMs;
+        tel.lossPercent10 = s_cachedLoss10;
+        tel.hardwareDecode = s_cachedHwDec;
+        if (tel.resW <= 0 || tel.resH <= 0) {
+            tel.resW = activeStream->stream_width();
+            tel.resH = activeStream->stream_height();
+        }
+    } else {
+        tel.rttMs = opennow::PS4VideoOutRenderer::g_net_rtt.load(std::memory_order_relaxed);
+    }
+    tel.frametimeMs = g_streamFrametimesMs;
+    tel.frametimeCount = g_streamFrametimeCount;
+
+    (void)p4n::ui::DrawStreamMenu(
+        g_p4nStreamMenuCanvas,
+        g_p4nFont,
+        g_p4nStreamMenuState,
+        tel,
+        g_p4nBrandLogo.valid() ? &g_p4nBrandLogo : nullptr,
+        nowTicks);
+
+    const int pitch = panelW * 4;
+    const size_t needBytes = static_cast<size_t>(pitch) * static_cast<size_t>(panelH);
+    static std::vector<uint8_t> s_menuBgraScratch;
+    if (s_menuBgraScratch.size() != needBytes) {
+        s_menuBgraScratch.assign(needBytes, 0);
+    }
+    g_p4nStreamMenuCanvas.CopyToBgraPitch(s_menuBgraScratch.data(), panelW, panelH, pitch);
+    opennow::PS4VideoOutRenderer::SetMenuOverlayPosition(offX, offY);
+    opennow::PS4VideoOutRenderer::SetMenuOverlayBuffer(s_menuBgraScratch.data(), panelW, panelH, pitch);
+    g_p4nStreamMenuLastRefreshMs = nowTicks;
+}
+
+static void resetStreamStatsHudCounters() {
+    g_p4nStatsHudLastSampleMs = 0;
+    g_hudPrevPresented = 0;
+    g_hudPrevAccessUnits = 0;
+    g_hudPrevBytes = 0;
+    g_hudPrevDrops = 0;
+    g_hudPrevPkts = 0;
+    g_hudPrevGaps = 0;
+    g_p4nStatsHudData = p4n::ui::StatsHudData{};
+    opennow::PS4VideoOutRenderer::SetStatsHudBuffer(nullptr, 0, 0, 0);
+}
+
+static void refreshStreamStatsHud(bool forceRender) {
+    if (!hasPublishedStream() || activeStream->is_terminal()) return;
+    const bool hudOn = streamStatsVisible || opennow::PS4VideoOutRenderer::IsStatsHudActive();
+
+    const Uint32 nowMs = SDL_GetTicks();
+    const bool sampleDue = (g_p4nStatsHudLastSampleMs == 0) ||
+                           (static_cast<Uint32>(nowMs - g_p4nStatsHudLastSampleMs) >= 1000u);
+    if (!forceRender && !sampleDue) {
+        return;
+    }
+
+    const auto perf = activeStream->get_video_performance();
+    const auto net = activeStream->get_network_counters();
+    const int rtt = activeStream->get_network_rtt_ms();
+    const bool directVo = (videoOutDirectActive && g_videoOutHandoffDone);
+    const uint64_t curPresented = directVo
+        ? static_cast<uint64_t>(opennow::PS4VideoOutRenderer::GetPresentedFrames())
+        : perf.presented_frames;
+    const uint64_t curAu = perf.access_units;
+    const uint64_t curBytes = perf.access_unit_bytes;
+    const uint64_t curDrops =
+        static_cast<uint64_t>(net.access_units_dropped) +
+        perf.decode_queue_drops +
+        static_cast<uint64_t>(AVFrameHolder::instance().getFrameDropStat()) +
+        (directVo ? static_cast<uint64_t>(opennow::PS4VideoOutRenderer::GetDroppedFrames()) : 0ULL);
+
+    if (g_p4nStatsHudLastSampleMs == 0) {
+        g_p4nStatsHudLastSampleMs = nowMs;
+        g_hudPrevPresented = curPresented;
+        g_hudPrevAccessUnits = curAu;
+        g_hudPrevBytes = curBytes;
+        g_hudPrevDrops = curDrops;
+        g_hudPrevPkts = net.packets_received;
+        g_hudPrevGaps = net.sequence_gaps;
+        const int voFps = opennow::PS4VideoOutRenderer::g_net_fps.load(std::memory_order_relaxed);
+        g_p4nStatsHudData.streamFps = (directVo && voFps > 0) ? voFps : statsVideoFps;
+        g_p4nStatsHudData.nvidiaFps = statsDecodeFps > 0 ? statsDecodeFps : g_p4nStatsHudData.streamFps;
+        g_p4nStatsHudData.bitrateKbps = statsVideoKbps;
+        g_p4nStatsHudData.packetLossPct10 = 0;
+        g_p4nStatsHudData.packetLossCount = 0;
+        g_p4nStatsHudData.droppedFps = 0;
+        g_p4nStatsHudData.totalDroppedFrames = curDrops;
+    } else {
+        const Uint32 elapsedMs = std::max<Uint32>(1u, static_cast<Uint32>(nowMs - g_p4nStatsHudLastSampleMs));
+        if (elapsedMs >= 250u) {
+            const uint64_t dPres = (curPresented >= g_hudPrevPresented) ? (curPresented - g_hudPrevPresented) : 0ULL;
+            const uint64_t dAu   = (curAu >= g_hudPrevAccessUnits) ? (curAu - g_hudPrevAccessUnits) : 0ULL;
+            const uint64_t dBytes= (curBytes >= g_hudPrevBytes) ? (curBytes - g_hudPrevBytes) : 0ULL;
+            const uint64_t dDrop = (curDrops >= g_hudPrevDrops) ? (curDrops - g_hudPrevDrops) : 0ULL;
+            const uint32_t dPkts = (net.packets_received >= g_hudPrevPkts) ? (net.packets_received - g_hudPrevPkts) : 0u;
+            const uint32_t dGaps = (net.sequence_gaps >= g_hudPrevGaps) ? (net.sequence_gaps - g_hudPrevGaps) : 0u;
+
+            const int sFps = static_cast<int>((dPres * 1000ULL) / elapsedMs);
+            const int nFps = static_cast<int>((dAu * 1000ULL) / elapsedMs);
+            const int kbps = static_cast<int>((dBytes * 8ULL) / elapsedMs);
+            const int dropFps = static_cast<int>((dDrop * 1000ULL + elapsedMs / 2u) / elapsedMs);
+            const uint64_t pktDenom = static_cast<uint64_t>(dPkts) + static_cast<uint64_t>(dGaps);
+            const int lossPct10 = (pktDenom > 0)
+                ? static_cast<int>(std::min<uint64_t>(1000ULL, (static_cast<uint64_t>(dGaps) * 1000ULL) / pktDenom))
+                : 0;
+
+            g_p4nStatsHudData.streamFps = sFps;
+            g_p4nStatsHudData.nvidiaFps = nFps;
+            g_p4nStatsHudData.bitrateKbps = kbps;
+            g_p4nStatsHudData.packetLossPct10 = lossPct10;
+            g_p4nStatsHudData.packetLossCount = dGaps;
+            g_p4nStatsHudData.droppedFps = dropFps;
+            g_p4nStatsHudData.totalDroppedFrames = curDrops;
+
+            statsVideoFps = sFps;
+            statsDecodeFps = nFps;
+            statsVideoKbps = kbps;
+
+            g_p4nStatsHudLastSampleMs = nowMs;
+            g_hudPrevPresented = curPresented;
+            g_hudPrevAccessUnits = curAu;
+            g_hudPrevBytes = curBytes;
+            g_hudPrevDrops = curDrops;
+            g_hudPrevPkts = net.packets_received;
+            g_hudPrevGaps = net.sequence_gaps;
         }
     }
 
-    // 2. Helper to rasterize text with Gontserrat font directly onto buffer
-    auto renderTextToOverlay = [&](int start_x, int start_y, const char* str, int font_px, uint8_t r, uint8_t g, uint8_t b) {
-        if (!str || !*str) return;
-        const float scale = stbtt_ScaleForPixelHeight(&uiFont, static_cast<float>(font_px));
-        int ascent = 0, descent = 0, gap = 0;
-        stbtt_GetFontVMetrics(&uiFont, &ascent, &descent, &gap);
-        const int baseline = start_y + static_cast<int>(std::ceil(ascent * scale));
+    int rw = opennow::PS4VideoOutRenderer::g_net_res_w.load(std::memory_order_relaxed);
+    int rh = opennow::PS4VideoOutRenderer::g_net_res_h.load(std::memory_order_relaxed);
+    if (rw <= 0 || rh <= 0) {
+        rw = activeStream->stream_width();
+        rh = activeStream->stream_height();
+    }
+    g_p4nStatsHudData.language = language;
+    g_p4nStatsHudData.rttMs = (rtt >= 0) ? rtt : 0;
+    g_p4nStatsHudData.resW = rw;
+    g_p4nStatsHudData.resH = rh;
+    g_p4nStatsHudData.hardwareDecode = activeStream->uses_hardware_frames();
 
-        const unsigned char* p = reinterpret_cast<const unsigned char*>(str);
-        std::vector<Uint32> cps;
-        while (*p) cps.push_back(nextUtf8(p));
+    std::string srvHost;
+    if (launchMutex && SDL_TryLockMutex(launchMutex) == 0) {
+        srvHost = launchServerHost;
+        SDL_UnlockMutex(launchMutex);
+    }
+    const std::string regName = settingsRegionLabel();
+    if (!srvHost.empty() && !regName.empty() && regName.find(srvHost) == std::string::npos) {
+        g_p4nStatsHudData.serverRegion = regName + " · " + srvHost;
+    } else if (!srvHost.empty()) {
+        g_p4nStatsHudData.serverRegion = srvHost;
+    } else {
+        g_p4nStatsHudData.serverRegion = regName;
+    }
 
-        int pen_x = start_x;
-        for (Uint32 cp : cps) {
-            int gw = 0, gh = 0, xoff = 0, yoff = 0, advance = 0, bearing = 0;
-            unsigned char* bmp = stbtt_GetCodepointBitmap(&uiFont, scale, scale, static_cast<int>(cp), &gw, &gh, &xoff, &yoff);
-            stbtt_GetCodepointHMetrics(&uiFont, static_cast<int>(cp), &advance, &bearing);
+    opennow::PS4VideoOutRenderer::UpdateLiveStats(
+        g_p4nStatsHudData.streamFps,
+        g_p4nStatsHudData.nvidiaFps,
+        g_p4nStatsHudData.bitrateKbps,
+        g_p4nStatsHudData.rttMs,
+        rw, rh);
 
-            if (bmp) {
-                for (int yy = 0; yy < gh; ++yy) {
-                    const int dy = baseline + yoff + yy;
-                    if (dy < 0 || dy >= box_h) continue;
-                    uint8_t* row = buffer.data() + static_cast<size_t>(dy) * pitch;
+    if (!hudOn) return;
+    if (!g_p4nFont.HasTrueType() && !uiFontReady) return;
 
-                    for (int xx = 0; xx < gw; ++xx) {
-                        const int dx = pen_x + xoff + xx;
-                        if (dx < 0 || dx >= box_w) continue;
+    int fbW = 1920, fbH = 1080;
+    if (!opennow::PS4VideoOutRenderer::GetFramebufferSize(fbW, fbH)) {
+        fbW = (g_ownCanvas && g_ownCanvas->w > 0) ? g_ownCanvas->w : (W > 0 ? W : 1920);
+        fbH = (g_ownCanvas && g_ownCanvas->h > 0) ? g_ownCanvas->h : (H > 0 ? H : 1080);
+    }
+    int hw = 432, hh = 226, ox = 0, oy = 20;
+    p4n::ui::ComputeStatsHudDimensions(fbW, fbH, hw, hh, ox, oy);
+    if (g_p4nStatsHudCanvas.Width() != hw || g_p4nStatsHudCanvas.Height() != hh) {
+        g_p4nStatsHudCanvas.Resize(hw, hh);
+    }
+    g_p4nStatsHudOffsetX = ox;
+    g_p4nStatsHudOffsetY = oy;
 
-                        const uint8_t alpha = bmp[yy * gw + xx];
-                        if (alpha == 0) continue;
+    p4n::ui::DrawStatsHud(g_p4nStatsHudCanvas, g_p4nFont, g_p4nStatsHudData);
 
-                        uint8_t* px = row + static_cast<size_t>(dx) * 4;
-                        if (alpha == 255) {
-                            px[0] = b; px[1] = g; px[2] = r; px[3] = 255;
-                        } else {
-                            const uint32_t inv = 255 - alpha;
-                            px[0] = static_cast<uint8_t>((b * alpha + px[0] * inv) / 255);
-                            px[1] = static_cast<uint8_t>((g * alpha + px[1] * inv) / 255);
-                            px[2] = static_cast<uint8_t>((r * alpha + px[2] * inv) / 255);
-                            px[3] = 255;
-                        }
-                    }
-                }
-                stbtt_FreeBitmap(bmp, nullptr);
-            }
-            pen_x += static_cast<int>(std::round(advance * scale));
+    const int pitch = hw * 4;
+    const size_t needBytes = static_cast<size_t>(pitch) * static_cast<size_t>(hh);
+    if (g_p4nStatsHudBgra.size() != needBytes) {
+        g_p4nStatsHudBgra.assign(needBytes, 0);
+    }
+    g_p4nStatsHudCanvas.CopyToBgraPitch(g_p4nStatsHudBgra.data(), hw, hh, pitch);
+    opennow::PS4VideoOutRenderer::SetStatsHudPosition(ox, oy);
+    opennow::PS4VideoOutRenderer::SetStatsHudBuffer(g_p4nStatsHudBgra.data(), hw, hh, pitch);
+}
+
+static void toggleInGameSideMenu(const char* source) {
+    if (g_virtualKeyboardOpen) {
+        closeVirtualKeyboard("side_menu_toggle");
+    }
+    const bool opening = !g_streamExitPromptActive;
+    g_p4nStreamMenuState.confirmEndSession = false;
+    g_p4nStreamMenuState.pickerOpen = false;
+    g_streamExitPromptActive = opening;
+    streamMenuVisible = opening;
+    s_menuChordReleasedSinceOpen = false;
+    std::fill(std::begin(g_streamMenuStickLatch), std::end(g_streamMenuStickLatch), false);
+    if (opening) {
+        p4n::ui::ClampStreamMenuState(g_p4nStreamMenuState);
+        updateVideoOutMenuOverlay();
+        suppressStreamInputBriefly();
+    } else {
+        s_menuActionsPrevButtons = 0;
+    }
+    opennow::PS4VideoOutRenderer::SetInGameMenuActive(opening);
+    opennow::LogAppLifecycleEvent(opening ? "STREAM_MENU_OPEN" : "STREAM_MENU_CLOSE",
+                                  source ? source : "side_menu");
+}
+
+static void executeStreamMenuCommand(const p4n::ui::StreamMenuCommand& cmd, const char* source) {
+    switch (cmd.kind) {
+    case p4n::ui::StreamMenuCommandKind::None:
+        break;
+    case p4n::ui::StreamMenuCommandKind::ResumeGame:
+        g_streamExitPromptActive = false;
+        streamMenuVisible = false;
+        s_menuActionsPrevButtons = 0;
+        opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
+        opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_RESUME", source ? source : "side_menu");
+        suppressStreamInputBriefly();
+        break;
+    case p4n::ui::StreamMenuCommandKind::OpenKeyboard:
+        openStreamKeyboardAsync();
+        break;
+    case p4n::ui::StreamMenuCommandKind::ToggleMic:
+        micEnabled = !micEnabled;
+        g_p4nStreamMenuState.micEnabled = micEnabled;
+        if (hasPublishedStream()) {
+            activeStream->set_microphone_enabled(micEnabled);
         }
-    };
+        saveSettings();
+        opennow::LogAppLifecycleEvent("STREAM_MENU_MIC", micEnabled ? "enabled=1" : "enabled=0");
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::ToggleHud: {
+        const bool nextHud = !(opennow::PS4VideoOutRenderer::IsStatsHudActive() || streamStatsVisible);
+        streamStatsVisible = nextHud;
+        if (nextHud) {
+            refreshStreamStatsHud(true);
+        }
+        opennow::PS4VideoOutRenderer::SetStatsHudActive(nextHud);
+        opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_TOGGLE_HUD",
+                                      nextHud ? "enabled=1" : "enabled=0");
+        updateVideoOutMenuOverlay();
+        break;
+    }
+    case p4n::ui::StreamMenuCommandKind::AdjustSharpness:
+        sharpnessLevel = (sharpnessLevel + (cmd.direction >= 0 ? 1 : -1) + 4) % 4;
+        applySharpness();
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::BackToCatalog:
+        g_p4nStreamMenuState.confirmEndSession = false;
+        g_streamExitPromptActive = false;
+        streamMenuVisible = false;
+        opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
+        opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_EXIT_CATALOG", "source=side_menu keep_alive=1");
+        leaveStream(false);
+        break;
+    case p4n::ui::StreamMenuCommandKind::EndSession:
+        g_p4nStreamMenuState.confirmEndSession = false;
+        g_streamExitPromptActive = false;
+        streamMenuVisible = false;
+        s_menuActionsPrevButtons = 0;
+        opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
+        opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_END_SESSION", "source=side_menu keep_alive=0");
+        leaveStream(true);
+        break;
+    case p4n::ui::StreamMenuCommandKind::AdjustTouchpadMode:
+        g_p4nStreamMenuState.touchpadMode =
+            (g_p4nStreamMenuState.touchpadMode == p4n::ui::TouchpadMode::Gestures)
+                ? p4n::ui::TouchpadMode::Mouse
+                : p4n::ui::TouchpadMode::Gestures;
+        g_touchpadTracker.Reset();
+        opennow::LogAppLifecycleEvent("STREAM_MENU_TOUCHPAD_MODE",
+            g_p4nStreamMenuState.touchpadMode == p4n::ui::TouchpadMode::Mouse ? "mouse" : "gestures");
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::AdjustTouchpadGesture: {
+        constexpr int kModes = static_cast<int>(p4n::ui::TouchpadGestureMode::Count);
+        const int cur = static_cast<int>(g_p4nStreamMenuState.touchpadGestureMode);
+        g_p4nStreamMenuState.touchpadGestureMode =
+            static_cast<p4n::ui::TouchpadGestureMode>((cur + (cmd.direction >= 0 ? 1 : -1) + kModes) % kModes);
+        updateVideoOutMenuOverlay();
+        break;
+    }
+    case p4n::ui::StreamMenuCommandKind::ToggleRumble:
+        rumbleEnabled = !rumbleEnabled;
+        g_p4nStreamMenuState.rumbleEnabled = rumbleEnabled;
+        if (!rumbleEnabled) stopPs4PadVibration();
+        else triggerLocalPadVibrationPulse(180, 140, 200);
+        saveSettings();
+        opennow::LogAppLifecycleEvent("STREAM_MENU_RUMBLE", rumbleEnabled ? "enabled=1" : "enabled=0");
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::AdjustStickDeadzone:
+        stickDeadzonePct = cycleStickDeadzonePct(stickDeadzonePct, cmd.direction);
+        g_p4nStreamMenuState.stickDeadzonePct = stickDeadzonePct;
+        saveSettings();
+        opennow::LogAppLifecycleEvent("STREAM_MENU_DEADZONE",
+            ("pct=" + std::to_string(stickDeadzonePct)).c_str());
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::SetSharpness:
+        sharpnessLevel = std::clamp(cmd.value, 0, 3);
+        applySharpness();
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::SetTouchpadMode:
+        g_p4nStreamMenuState.touchpadMode =
+            (cmd.value == static_cast<int>(p4n::ui::TouchpadMode::Mouse))
+                ? p4n::ui::TouchpadMode::Mouse
+                : p4n::ui::TouchpadMode::Gestures;
+        g_touchpadTracker.Reset();
+        opennow::LogAppLifecycleEvent("STREAM_MENU_TOUCHPAD_MODE",
+            g_p4nStreamMenuState.touchpadMode == p4n::ui::TouchpadMode::Mouse ? "mouse" : "gestures");
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::SetTouchpadGesture: {
+        const int clamped = std::clamp(cmd.value, 0, static_cast<int>(p4n::ui::TouchpadGestureMode::Count) - 1);
+        g_p4nStreamMenuState.touchpadGestureMode = static_cast<p4n::ui::TouchpadGestureMode>(clamped);
+        updateVideoOutMenuOverlay();
+        break;
+    }
+    case p4n::ui::StreamMenuCommandKind::SetStickDeadzone:
+        stickDeadzonePct = std::clamp(cmd.value, 0, 25);
+        g_p4nStreamMenuState.stickDeadzonePct = stickDeadzonePct;
+        saveSettings();
+        opennow::LogAppLifecycleEvent("STREAM_MENU_DEADZONE",
+            ("pct=" + std::to_string(stickDeadzonePct)).c_str());
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::ToggleGyro:
+        g_gyroConfig.enabled = !g_gyroConfig.enabled;
+        g_gyroFilter.Reset();
+        if (g_gyroConfig.enabled) {
+            const int32_t h = resolvePs4PadVibrationHandle();
+            if (h >= 0) ensurePs4MotionSensorEnabled(h);
+        }
+        saveSettings();
+        opennow::LogAppLifecycleEvent("STREAM_MENU_GYRO", g_gyroConfig.enabled ? "enabled=1" : "enabled=0");
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::AdjustGyroSensitivity:
+        g_gyroConfig.sensitivityPct = std::clamp(g_gyroConfig.sensitivityPct + (cmd.direction >= 0 ? 10 : -10), 20, 300);
+        saveSettings();
+        opennow::LogAppLifecycleEvent("STREAM_MENU_GYRO_SENS", ("pct=" + std::to_string(g_gyroConfig.sensitivityPct)).c_str());
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::SetGyroSensitivity:
+        g_gyroConfig.sensitivityPct = std::clamp(cmd.value, 20, 300);
+        saveSettings();
+        opennow::LogAppLifecycleEvent("STREAM_MENU_GYRO_SENS", ("pct=" + std::to_string(g_gyroConfig.sensitivityPct)).c_str());
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::AdjustGyroOutputMode:
+        g_gyroConfig.outputMode = (g_gyroConfig.outputMode == p4n::gyro::GyroOutputMode::Mouse)
+                                      ? p4n::gyro::GyroOutputMode::RightStick
+                                      : p4n::gyro::GyroOutputMode::Mouse;
+        g_gyroFilter.Reset();
+        saveSettings();
+        opennow::LogAppLifecycleEvent("STREAM_MENU_GYRO_OUT",
+            g_gyroConfig.outputMode == p4n::gyro::GyroOutputMode::Mouse ? "mouse" : "right_stick");
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::SetGyroOutputMode:
+        g_gyroConfig.outputMode = (cmd.value == static_cast<int>(p4n::gyro::GyroOutputMode::Mouse))
+                                      ? p4n::gyro::GyroOutputMode::Mouse
+                                      : p4n::gyro::GyroOutputMode::RightStick;
+        g_gyroFilter.Reset();
+        saveSettings();
+        opennow::LogAppLifecycleEvent("STREAM_MENU_GYRO_OUT",
+            g_gyroConfig.outputMode == p4n::gyro::GyroOutputMode::Mouse ? "mouse" : "right_stick");
+        updateVideoOutMenuOverlay();
+        break;
+    case p4n::ui::StreamMenuCommandKind::TriggerSteamKeyboard:
+    case p4n::ui::StreamMenuCommandKind::TriggerSteamGuide:
+    case p4n::ui::StreamMenuCommandKind::TriggerSteamOverlay:
+    case p4n::ui::StreamMenuCommandKind::TriggerUbisoftAltF2:
+    case p4n::ui::StreamMenuCommandKind::TriggerUbisoftShiftF2: {
+        // Cerrar el menú lateral primero para que el juego/launcher reciba el atajo limpiamente.
+        g_streamExitPromptActive = false;
+        streamMenuVisible = false;
+        s_menuActionsPrevButtons = 0;
+        opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
+        suppressStreamInputBriefly();
+        if (cmd.kind == p4n::ui::StreamMenuCommandKind::TriggerSteamKeyboard) {
+            enqueueStreamPadMacro(true, "steam_big_picture_keyboard_guide_x");
+        } else if (cmd.kind == p4n::ui::StreamMenuCommandKind::TriggerSteamGuide) {
+            enqueueStreamPadMacro(false, "steam_guide_button");
+        } else if (cmd.kind == p4n::ui::StreamMenuCommandKind::TriggerSteamOverlay) {
+            // Left Shift (0x10/0x2a/0x0001) + Tab (0x09/0x0f)
+            enqueueStreamKeyChord(0x10u, 0x2au, 0x0001u, 0x09u, 0x0fu, "steam_overlay_shift_tab");
+        } else if (cmd.kind == p4n::ui::StreamMenuCommandKind::TriggerUbisoftAltF2) {
+            // Left Alt (0x12/0x38/0x0004) + F2 (0x71/0x3c)
+            enqueueStreamKeyChord(0x12u, 0x38u, 0x0004u, 0x71u, 0x3cu, "ubisoft_connect_alt_f2");
+        } else if (cmd.kind == p4n::ui::StreamMenuCommandKind::TriggerUbisoftShiftF2) {
+            // Left Shift (0x10/0x2a/0x0001) + F2 (0x71/0x3c)
+            enqueueStreamKeyChord(0x10u, 0x2au, 0x0001u, 0x71u, 0x3cu, "ubisoft_overlay_shift_f2");
+        }
+        break;
+    }
+    }
+}
 
-    const int pad_x = 44;
-    int cur_y = 28;
+// Procesa gestos del panel táctil, combinaciones de apertura (L3+△, OPTIONS+TOUCHPAD,
+// OPTIONS+deslizar arriba para teclado PS4) y navegación del menú lateral en partida.
+// Devuelve true si la sesión se cerró/salió del stream durante esta llamada.
+static bool processInGamePadMenuAndGestures(uint16_t& b, float lx, float ly,
+                                            const OrbisPadData* touchPad,
+                                            const char* source) {
+    if (page != 5) return false;
 
-    // Header
-    const char* header = language == 1 ? "GEFORCE NOW MENU" : "MENU GEFORCE NOW";
-    renderTextToOverlay(pad_x, cur_y, header, 32, 255, 255, 255);
-    cur_y += 56;
+    const bool chord = (b & 0x8040) == 0x8040;            // L3 + △
+    const bool forcedChord = chord && (b & 0x0010) == 0x0010;  // L3 + △ + OPTIONS
+    if (forcedChord) {
+        if (s_forcedExitChordSince == std::chrono::steady_clock::time_point{}) {
+            s_forcedExitChordSince = std::chrono::steady_clock::now();
+        } else if (std::chrono::steady_clock::now() - s_forcedExitChordSince >= std::chrono::milliseconds(2000)) {
+            s_forcedExitChordSince = std::chrono::steady_clock::time_point{};
+            g_streamExitPromptActive = false;
+            streamMenuVisible = false;
+            opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
+            opennow::LogAppLifecycleEvent("STREAM_EXIT_FORCED_HOTKEY", "source=l3_triangle_options");
+            leaveStream(true);
+            return true;
+        }
+    } else {
+        s_forcedExitChordSince = std::chrono::steady_clock::time_point{};
+    }
 
-    // Line 1: [X] Reanudar juego (Green)
-    const char* l1 = language == 1 ? "[X]           RESUME GAME" : "[X]           REANUDAR JUEGO";
-    renderTextToOverlay(pad_x, cur_y, l1, 24, 66, 255, 118);
-    cur_y += 50;
+    const bool optionsHeld = (b & 0x0010) != 0;
+    const bool touchClick = (b & 0x0020) != 0 ||
+                            (touchPad && (touchPad->buttons & ORBIS_PAD_BUTTON_TOUCH_PAD) != 0);
+    const bool optTouchCombo = optionsHeld && touchClick;
 
-    // Line 2: [O] Salir al catalogo (Amber/Orange)
-    const char* l2 = language == 1 ? "[O]           BACK TO CATALOG (KEEP ALIVE)" : "[O]           SALIR AL CATALOGO (MANTENER SESION)";
-    renderTextToOverlay(pad_x, cur_y, l2, 24, 255, 190, 60);
-    cur_y += 50;
+    // 1. Atajos de botones para abrir/cerrar el menú lateral: L3+△ o OPTIONS+TOUCHPAD
+    if (!g_streamImeOpen) {
+        if ((chord && !streamMenuChordWasDown) || (optTouchCombo && !g_streamMenuOptTouchWasDown)) {
+            toggleInGameSideMenu(optTouchCombo ? "options_touchpad" : source);
+            s_menuActionsPrevButtons = b;
+        }
+    }
+    if (!chord && !optTouchCombo) {
+        s_menuChordReleasedSinceOpen = true;
+    }
+    streamMenuChordWasDown = chord;
+    g_streamMenuOptTouchWasDown = optTouchCombo;
 
-    // Line 3: [Triangulo] Cerrar sesion GFN (Coral Red)
-    const char* l4 = language == 1 ? "[TRIANGLE]    STOP GFN SESSION" : "[TRIANGULO]   CERRAR SESION GFN";
-    renderTextToOverlay(pad_x, cur_y, l4, 24, 255, 80, 80);
+    // 2. Gestos del panel táctil DualShock 4 (coordenadas 0..1919 x 0..941)
+    if (touchPad && !g_streamImeOpen) {
+        const bool touching = touchPad->touch.fingers > 0;
+        const int tx = touching ? static_cast<int>(touchPad->touch.touch[0].x) : 0;
+        const int ty = touching ? static_cast<int>(touchPad->touch.touch[0].y) : 0;
+        const auto ev = g_touchpadTracker.Update(
+            touching, touchClick, optionsHeld, tx, ty,
+            g_p4nStreamMenuState.touchpadMode,
+            g_p4nStreamMenuState.touchpadGestureMode);
+        if (ev == p4n::ui::TouchpadGestureEvent::OpenKeyboard) {
+            opennow::LogAppLifecycleEvent("STREAM_GESTURE_KEYBOARD",
+                optionsHeld ? "trigger=options_swipe_up" : "trigger=touchpad_swipe_up");
+            openStreamKeyboardAsync();
+        } else if (ev == p4n::ui::TouchpadGestureEvent::ToggleMenu) {
+            toggleInGameSideMenu("touchpad_swipe");
+            s_menuActionsPrevButtons = b;
+        }
+        // Evitar que pulsar OPTIONS mientras se desliza el dedo pause el juego antes de abrir el teclado.
+        if ((optionsHeld && touching) || g_touchpadTracker.suppressOptionsUntilRelease) {
+            b = static_cast<uint16_t>(b & ~0x0010);
+        }
+    } else if (!optionsHeld) {
+        g_touchpadTracker.suppressOptionsUntilRelease = false;
+    }
 
-    opennow::PS4VideoOutRenderer::SetMenuOverlayBuffer(buffer.data(), box_w, box_h, pitch);
+    if (optTouchCombo) {
+        b = static_cast<uint16_t>(b & ~(0x0010 | 0x0020));
+    }
+
+    // 3a. Navegación del teclado virtual propio en partida (v1.26.8)
+    if (g_virtualKeyboardOpen && !g_streamImeOpen) {
+        const uint16_t rawButtons = b;
+        const bool l2Held = touchPad ? (touchPad->analogButtons.l2 > 96) : false;
+        const bool r2Held = touchPad ? (touchPad->analogButtons.r2 > 96) : false;
+        const uint16_t extBits = static_cast<uint16_t>((l2Held ? 0x0400u : 0u) | (r2Held ? 0x0800u : 0u));
+        const uint16_t curMask = static_cast<uint16_t>((rawButtons & ~0x0C00u) | extBits);
+        const uint16_t edges = static_cast<uint16_t>(curMask & ~g_vkPrevButtons);
+        g_vkPrevButtons = curMask;
+
+        const bool stUp = (ly < -0.55f);
+        const bool stDown = (ly > 0.55f);
+        const bool stLeft = (lx < -0.55f);
+        const bool stRight = (lx > 0.55f);
+
+        const bool holdUp = ((curMask & 0x0001u) != 0) || stUp;
+        const bool holdDown = ((curMask & 0x0002u) != 0) || stDown;
+        const bool holdLeft = ((curMask & 0x0004u) != 0) || stLeft;
+        const bool holdRight = ((curMask & 0x0008u) != 0) || stRight;
+
+        bool upEdge = ((edges & 0x0001u) != 0) || (stUp && !g_vkStickLatch[0]);
+        bool downEdge = ((edges & 0x0002u) != 0) || (stDown && !g_vkStickLatch[1]);
+        bool leftEdge = ((edges & 0x0004u) != 0) || (stLeft && !g_vkStickLatch[2]);
+        bool rightEdge = ((edges & 0x0008u) != 0) || (stRight && !g_vkStickLatch[3]);
+        g_vkStickLatch[0] = stUp;
+        g_vkStickLatch[1] = stDown;
+        g_vkStickLatch[2] = stLeft;
+        g_vkStickLatch[3] = stRight;
+
+        // Auto-repetición suave al mantener cruceta o stick en el teclado virtual
+        const Uint32 nowMs = SDL_GetTicks();
+        const int curDir = holdUp ? 1 : (holdDown ? 2 : (holdLeft ? 3 : (holdRight ? 4 : 0)));
+        if (upEdge || downEdge || leftEdge || rightEdge) {
+            g_vkNavRepeatDir = curDir;
+            g_vkNavRepeatNextMs = nowMs + 310u;
+        } else if (curDir != 0 && curDir == g_vkNavRepeatDir &&
+                   g_vkNavRepeatNextMs != 0 && static_cast<Sint32>(nowMs - g_vkNavRepeatNextMs) >= 0) {
+            upEdge = (curDir == 1);
+            downEdge = (curDir == 2);
+            leftEdge = (curDir == 3);
+            rightEdge = (curDir == 4);
+            g_vkNavRepeatNextMs = nowMs + 95u;
+        } else if (curDir == 0) {
+            g_vkNavRepeatDir = 0;
+            g_vkNavRepeatNextMs = 0;
+        }
+
+        bool dirty = false;
+        auto dispatchVkEvent = [&](const p4n::ui::VirtualKeyEvent& ev) {
+            if (ev.action == p4n::ui::VirtualKeyAction::SendKey) {
+                enqueueVirtualKeyStroke({ev.keycode, ev.scancode, ev.modifiers});
+                dirty = true;
+            } else if (ev.action == p4n::ui::VirtualKeyAction::Close) {
+                closeVirtualKeyboard("key_close");
+            } else if (ev.action != p4n::ui::VirtualKeyAction::None) {
+                dirty = true;
+            }
+        };
+
+        if (upEdge) { p4n::ui::VirtualKeyboardMove(g_p4nVirtualKeyboardState, -1, 0); dirty = true; }
+        else if (downEdge) { p4n::ui::VirtualKeyboardMove(g_p4nVirtualKeyboardState, 1, 0); dirty = true; }
+        else if (leftEdge) { p4n::ui::VirtualKeyboardMove(g_p4nVirtualKeyboardState, 0, -1); dirty = true; }
+        else if (rightEdge) { p4n::ui::VirtualKeyboardMove(g_p4nVirtualKeyboardState, 0, 1); dirty = true; }
+
+        if ((edges & 0x2000u) != 0) {  // O -> Cerrar teclado virtual
+            closeVirtualKeyboard("circle_button");
+        } else if ((edges & 0x1000u) != 0) {  // X -> Pulsar tecla enfocada
+            dispatchVkEvent(p4n::ui::VirtualKeyboardActivateFocused(g_p4nVirtualKeyboardState));
+        } else if ((edges & 0x4000u) != 0) {  // Cuadrado -> Borrar rápido (Backspace)
+            dispatchVkEvent(p4n::ui::VirtualKeyboardQuickBackspace(g_p4nVirtualKeyboardState));
+        } else if ((edges & 0x8000u) != 0) {  // Triángulo -> Espacio rápido
+            dispatchVkEvent(p4n::ui::VirtualKeyboardQuickSpace(g_p4nVirtualKeyboardState));
+        } else if ((edges & 0x0400u) != 0) {  // L2 -> Alternar Mayús (Shift)
+            p4n::ui::VirtualKeyboardToggleShift(g_p4nVirtualKeyboardState);
+            dirty = true;
+        } else if ((edges & 0x0800u) != 0) {  // R2 -> Intro rápido (Enter)
+            dispatchVkEvent(p4n::ui::VirtualKeyboardQuickEnter(g_p4nVirtualKeyboardState));
+        } else if ((edges & 0x0100u) != 0 || (edges & 0x0200u) != 0) {  // L1 / R1 -> Capa Símbolos/F1-F12
+            p4n::ui::VirtualKeyboardToggleSymbols(g_p4nVirtualKeyboardState);
+            dirty = true;
+        }
+
+        if (dirty && g_virtualKeyboardOpen) {
+            updateVideoOutVirtualKeyboardOverlay();
+        }
+        s_menuActionsPrevButtons = b;
+        return false;
+    }
+
+    // 3b. Navegación del menú lateral cuando está abierto
+    if (g_streamExitPromptActive && !g_streamImeOpen && s_menuChordReleasedSinceOpen) {
+        const uint16_t edges = static_cast<uint16_t>(b & ~s_menuActionsPrevButtons);
+        s_menuActionsPrevButtons = b;
+
+        const bool stUp = (ly < -0.55f);
+        const bool stDown = (ly > 0.55f);
+        const bool stLeft = (lx < -0.55f);
+        const bool stRight = (lx > 0.55f);
+
+        const bool upEdge = ((edges & 0x0001) != 0) || (stUp && !g_streamMenuStickLatch[0]);
+        const bool downEdge = ((edges & 0x0002) != 0) || (stDown && !g_streamMenuStickLatch[1]);
+        const bool leftEdge = ((edges & 0x0004) != 0) || (stLeft && !g_streamMenuStickLatch[2]);
+        const bool rightEdge = ((edges & 0x0008) != 0) || (stRight && !g_streamMenuStickLatch[3]);
+        g_streamMenuStickLatch[0] = stUp;
+        g_streamMenuStickLatch[1] = stDown;
+        g_streamMenuStickLatch[2] = stLeft;
+        g_streamMenuStickLatch[3] = stRight;
+
+        if (upEdge) {
+            p4n::ui::StreamMenuMoveVertical(g_p4nStreamMenuState, -1);
+            updateVideoOutMenuOverlay();
+        } else if (downEdge) {
+            p4n::ui::StreamMenuMoveVertical(g_p4nStreamMenuState, 1);
+            updateVideoOutMenuOverlay();
+        } else if (leftEdge) {
+            const auto cmd = p4n::ui::StreamMenuMoveHorizontal(g_p4nStreamMenuState, -1);
+            if (cmd.kind != p4n::ui::StreamMenuCommandKind::None) executeStreamMenuCommand(cmd, source);
+            else updateVideoOutMenuOverlay();
+        } else if (rightEdge) {
+            const auto cmd = p4n::ui::StreamMenuMoveHorizontal(g_p4nStreamMenuState, 1);
+            if (cmd.kind != p4n::ui::StreamMenuCommandKind::None) executeStreamMenuCommand(cmd, source);
+            else updateVideoOutMenuOverlay();
+        } else if ((edges & 0x0100) != 0) {  // L1
+            p4n::ui::StreamMenuSwitchTab(g_p4nStreamMenuState, -1);
+            updateVideoOutMenuOverlay();
+        } else if ((edges & 0x0200) != 0) {  // R1
+            p4n::ui::StreamMenuSwitchTab(g_p4nStreamMenuState, 1);
+            updateVideoOutMenuOverlay();
+        } else if ((edges & 0x1000) != 0) {  // X
+            const auto cmd = p4n::ui::StreamMenuActivate(g_p4nStreamMenuState);
+            if (cmd.kind != p4n::ui::StreamMenuCommandKind::None) executeStreamMenuCommand(cmd, source);
+            else updateVideoOutMenuOverlay();
+            if (cmd.kind == p4n::ui::StreamMenuCommandKind::BackToCatalog ||
+                cmd.kind == p4n::ui::StreamMenuCommandKind::EndSession) return true;
+        } else if ((edges & 0x2000) != 0) {  // O -> Cancelar menú de selección o Reanudar
+            if (p4n::ui::StreamMenuCancel(g_p4nStreamMenuState)) {
+                updateVideoOutMenuOverlay();
+            } else {
+                executeStreamMenuCommand({p4n::ui::StreamMenuCommandKind::ResumeGame, 0, 0}, source);
+            }
+        }
+    } else {
+        s_menuActionsPrevButtons = b;
+    }
+    return false;
 }
 
 // Pre-render the full-screen (1920x1080) exit card transition screen using Gontserrat font
@@ -3156,7 +5157,7 @@ static void updateVideoOutExitCard(bool keep_alive) {
     };
 
     // Render Header Text
-    const char* appTitle = "AJ | GEFORCE NOW PLAYSTATION 4";
+    const char* appTitle = "PLAY 4 NOW | GEFORCE NOW PLAYSTATION 4";
     renderTextToScreen(60, 26, appTitle, 28, 255, 255, 255);
 
     // Render Centered Card Text
@@ -3178,7 +5179,7 @@ static void updateVideoOutExitCard(bool keep_alive) {
     opennow::PS4VideoOutRenderer::SetExitCardBuffer(buffer.data(), screen_w, screen_h, pitch);
 }
 static void drawAccountBadge() {
-    std::string account="AJ";
+    std::string account="PLAY 4 NOW";
     if(authState.load()==3) {
         SDL_LockMutex(authMutex);
         if(!authSession.user.display_name.empty()) account=authSession.user.display_name;
@@ -3194,65 +5195,39 @@ static void nav(int direction) {
     if(lastNavAt.time_since_epoch().count()!=0 && now-lastNavAt<std::chrono::milliseconds(75)) return;
     lastNavAt=now;
     opennow::TraceAppAction("UI_NAV","vertical");
-    if(page==1 && settingsRegionPickerVisible) {
-        std::lock_guard<std::mutex> lock(settingsRegionsMutex);
-        const int count=1+static_cast<int>(settingsRegions.size());
-        if(count>1) settingsRegionSelection=(settingsRegionSelection+direction+count)%count;
-        opennow::LogAppLifecycleEvent("REGION_PICKER_NAV",("selection="+std::to_string(settingsRegionSelection)).c_str());
-        return;
-    }
     if (page==0) {
-        // =========================================================================================
-        // NAVEGACION VERTICAL DEL CENTRO DE JUEGO
-        // =========================================================================================
-        // La rejilla es de 2 COLUMNAS x 3 FILAS, y las tres filas estan COMPLETAS (seis tarjetas).
-        // Eso hace que el calculo sea exacto y sin casos especiales:
-        //
-        //     fila  = selection / 2        (0, 1 o 2)
-        //     col   = selection % 2        (0 o 1)
-        //     nueva = ((fila + direccion + 3) % 3) * 2 + col
-        //
-        // Y como TODAS las filas tienen las dos columnas ocupadas, `nueva` siempre cae dentro del
-        // rango [0..5]: no hace falta ninguna correccion.
-        //
-        // HISTORIA, para no repetir el fallo: esta funcion usaba `rows=4` con un array de tres filas,
-        // y ademas tenia una rama especial (`else if(nextRow==2) selection=4`) que existia porque la
-        // tercera fila solo tenia una tarjeta. Cuando el menu paso a tener tres filas COMPLETAS, esa
-        // rama mandaba la seleccion a la tarjeta 4 SIEMPRE que se bajaba a la ultima fila: el usuario
-        // pulsaba abajo y el foco saltaba a una tarjeta que no era la de su columna. Ese era parte del
-        // desfase reportado.
-        const int row=selection/2, col=selection%2;
-        const int nextRow=(row+direction+kHomeRows)%kHomeRows;
-        selection=nextRow*2+col;
-
-        // LOG DE VERIFICACION AL MOVER LA CRUCETA.
-        // Pide el encargo un log al mover el foco. Se registra el indice Y el TITULO de la tarjeta
-        // sobre la que queda el foco: si alguna vez vuelve a haber un desfase entre el mando y la
-        // pantalla, en el log estara exactamente que tarjeta cree la app que esta seleccionada.
-        //
-        // Se llama MENU_FOCUS y no MENU_NAV para no confundirlo con el log del dispatch de la X, que
-        // registra la tarjeta que se HA PULSADO. Son dos momentos distintos y conviene distinguirlos.
-        {
-            HomeCard cards[kHomeCardCount];
-            buildHomeCards(cards, authState.load()==3, hasPublishedStream());
-            const int index=(selection>=0 && selection<kHomeCardCount)?selection:0;
-            char detail[192];
-            snprintf(detail,sizeof(detail),"MENU_FOCUS index=%d title=\"%s\" dir=%d",
-                     index,cards[index].title,direction);
-            opennow::LogAppLifecycleEvent("MENU_FOCUS",detail);
-        }
+        const auto cmd=p4n::ui::LibraryMoveVertical(g_p4nLibraryState,static_cast<int>(g_p4nLibraryRecentGames.size()),static_cast<int>(g_p4nLibraryGames.size()),direction);
+        executeLibraryCommand(cmd);
+        char detail[192];
+        snprintf(detail,sizeof(detail),"MENU_FOCUS zone=%d recent=%d grid=%d dir=%d",static_cast<int>(g_p4nLibraryState.focusZone),g_p4nLibraryState.recentSelected,g_p4nLibraryState.gridSelected,direction);
+        opennow::LogAppLifecycleEvent("MENU_FOCUS",detail);
     }
-    else if (page==1) selection=(selection+direction+15)%15;
-    else if (page==4) selection=(selection+direction+3)%3;
-    else if (page==3 && catalogState.load()==2) {
-        const int count=catalogVisibleCount;
-        if(count>0) {
-            catalogSelection=(catalogSelection+direction+count)%count;
-            if(catalogSelection<catalogOffset) catalogOffset=catalogSelection;
-            if(catalogSelection>=catalogOffset+9) catalogOffset=catalogSelection-8;
-        }
+    else if (page==1) {
+        int regCount=0;
+        { std::lock_guard<std::mutex> lock(settingsRegionsMutex); regCount=static_cast<int>(settingsRegions.size()); }
+        const auto cmd=p4n::ui::SettingsMoveVertical(g_p4nSettingsState,regCount,direction);
+        executeSettingsCommand(cmd);
+        settingsRegionPickerVisible=g_p4nSettingsState.regionPickerOpen;
+        settingsRegionSelection=g_p4nSettingsState.regionSelection;
+        markP4nUiDirty();
     }
-    else if(page==5 && streamMenuVisible) streamMenuSelection=(streamMenuSelection+direction+4)%4;
+    else if (page==4) {
+        const auto cmd=p4n::ui::AccountMoveVertical(g_p4nAccountState,direction);
+        executeAccountCommand(cmd);
+        markP4nUiDirty();
+    }
+    else if (page==8) {
+        const auto cmd=p4n::ui::AboutMoveVertical(g_p4nAboutState,direction);
+        executeAboutCommand(cmd);
+        markP4nUiDirty();
+    }
+    else if (page==3) {
+        const auto cmd=p4n::ui::StoreMoveVertical(g_p4nStoreState,static_cast<int>(g_p4nStoreGames.size()),direction);
+        executeStoreCommand(cmd);
+        markP4nUiDirty();
+    }
+    // v1.23: Buscar fusionado en Tienda (page==3).
+    // v1.22.3: la navegacion del menu lateral en partida la gestiona exclusivamente processInGamePadMenuAndGestures().
     opennow::LogAppLifecycleEvent("UI_NAV",("page="+std::to_string(page)+" direction="+std::to_string(direction)+" selection="+std::to_string(page==3?catalogSelection:selection)).c_str());
 }
 static void adjust(int direction) {
@@ -3302,9 +5277,13 @@ static void adjust(int direction) {
     }
     case 7: gameLanguage=(gameLanguage+direction+8)%8; break;          // 8 idiomas de juego
     // Fila 8: modo de decodificador. 0=AUTO, 1=HARDWARE, 2=SOFTWARE.
-    // Fila 8: decodificador. SIN AJUSTE (punto D del plan): el hardware no es funcional, asi que
-    // el case se deja sin accion. No se elimina para no alterar la numeracion del resto de filas.
-    case 8: break;
+    // Fila 8: modo de decodificador (0=AUTO, 1=HARDWARE VDEC2, 2=SOFTWARE FFMPEG).
+    case 8: {
+        decoderMode=(decoderMode+direction+3)%3;
+        opennow::LogAppLifecycleEvent("SETTINGS_DECODER_CHANGED",
+            (std::string("mode=")+std::to_string(decoderMode)).c_str());
+        break;
+    }
     // Fila 9: resolucion FIJA del framebuffer. 0=720P FIJO, 1=1080P FIJO. Sin modos automaticos.
     // Fila 9: informativa (punto B). Sin ajuste: la resolucion la controla la fila 2.
     case 9: break;
@@ -3323,26 +5302,38 @@ static void moveHorizontal(int direction) {
     lastHorizontalAt=now;
     opennow::TraceAppAction("UI_NAV","horizontal");
     if(page==0) {
-        const int row=selection/2, col=selection%2;
-        const int nextCol=(col+direction+2)%2;
-        const int candidate=row*2+nextCol;
-        // Las dos columnas de cada fila estan ocupadas, asi que el candidato siempre es valido; la
-        // comprobacion se mantiene como red de seguridad y usa la constante compartida.
-        if(candidate<kHomeCardCount) selection=candidate;
-
-        // Mismo log que en la navegacion vertical: deja constancia de donde queda el foco.
-        {
-            HomeCard cards[kHomeCardCount];
-            buildHomeCards(cards, authState.load()==3, hasPublishedStream());
-            const int index=(selection>=0 && selection<kHomeCardCount)?selection:0;
-            char detail[192];
-            snprintf(detail,sizeof(detail),"MENU_FOCUS index=%d title=\"%s\" dir=%d (horizontal)",
-                     index,cards[index].title,direction);
-            opennow::LogAppLifecycleEvent("MENU_FOCUS",detail);
-        }
+        const auto cmd=p4n::ui::LibraryMoveHorizontal(g_p4nLibraryState,static_cast<int>(g_p4nLibraryRecentGames.size()),static_cast<int>(g_p4nLibraryGames.size()),direction);
+        executeLibraryCommand(cmd);
+        char detail[192];
+        snprintf(detail,sizeof(detail),"MENU_FOCUS zone=%d recent=%d grid=%d dir=%d (horizontal)",static_cast<int>(g_p4nLibraryState.focusZone),g_p4nLibraryState.recentSelected,g_p4nLibraryState.gridSelected,direction);
+        opennow::LogAppLifecycleEvent("MENU_FOCUS",detail);
     }
-    else if(page==1) adjust(direction);
-    else if(page==4 && selection<2) selection=(selection+direction+2)%2;
+    else if(page==3) {
+        const auto cmd=p4n::ui::StoreMoveHorizontal(g_p4nStoreState,static_cast<int>(g_p4nStoreGames.size()),direction);
+        executeStoreCommand(cmd);
+        markP4nUiDirty();
+    }
+    // v1.23: Buscar fusionado en Tienda (page==3).
+    else if(page==1) {
+        const auto cmd=p4n::ui::SettingsMoveHorizontal(g_p4nSettingsState,direction);
+        executeSettingsCommand(cmd);
+        markP4nUiDirty();
+    }
+    else if(page==4) {
+        const auto cmd=p4n::ui::AccountMoveHorizontal(g_p4nAccountState,direction);
+        executeAccountCommand(cmd);
+        markP4nUiDirty();
+    }
+    else if(page==8) {
+        const auto cmd=p4n::ui::AboutMoveHorizontal(g_p4nAboutState,direction);
+        executeAboutCommand(cmd);
+        markP4nUiDirty();
+    }
+    else if(page==10) {
+        const auto cmd=p4n::ui::GameDetailMoveHorizontal(g_p4nGameDetailState,direction);
+        executeGameDetailCommand(cmd);
+        markP4nUiDirty();
+    }
     opennow::LogAppLifecycleEvent("UI_HORIZONTAL",("page="+std::to_string(page)+" direction="+std::to_string(direction)+" selection="+std::to_string(page==3?catalogSelection:selection)+" resolution="+std::to_string(resolution)+" bitrate="+std::to_string(bitrate)+" fps="+std::to_string(fps)).c_str());
 }
 static int loginWithGfn(void*) {
@@ -3506,6 +5497,59 @@ static void pollPs4Mouse() {
     if(wasLeft!=nowLeft) activeStream->send_mouse_left_button(!blocked&&nowLeft);
     ps4MouseButtons=latestButtons;
 }
+static void probeRemoteActiveCloudSession(opennow::GfnClient& client, opennow::AuthSession& session) {
+    if(hasPublishedStream() || launchState.load()==1 || g_activeRecoverableSession) return;
+    try {
+        const auto activeList = client.FetchActiveSessions(session);
+        for(const auto& s : activeList) {
+            const bool ready = (s.status == 2 || s.status == 3);
+            const bool endpointsOk = !s.signaling_url.empty() && !s.session_id.empty() &&
+                                     !s.media_ip.empty() && s.media_port > 0;
+            if(ready && endpointsOk) {
+                std::string matchedTitle;
+                if(!s.app_id.empty()) {
+                    const int n = catalogCount.load();
+                    for(int i = 0; i < n; ++i) {
+                        if(s.app_id == catalogGames[i].launchAppId) {
+                            matchedTitle = catalogGames[i].title;
+                            break;
+                        }
+                    }
+                    if(matchedTitle.empty()) {
+                        const int pn = pendingCatalogCount.load();
+                        for(int i = 0; i < pn; ++i) {
+                            if(s.app_id == pendingCatalogGames[i].launchAppId) {
+                                matchedTitle = pendingCatalogGames[i].title;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if(matchedTitle.empty()) {
+                    matchedTitle = s.app_id.empty() ? "SESION ACTIVA EN OTRO DISPOSITIVO"
+                                                    : ("SESION ACTIVA (APP " + s.app_id + ")");
+                }
+                SDL_LockMutex(launchMutex);
+                pendingGameSession = s;
+                launchTitle = matchedTitle;
+                launchAppId = s.app_id;
+                launchError[0] = '\0';
+                SDL_UnlockMutex(launchMutex);
+                activeSessionId = s.session_id;
+                activeGameTitle = matchedTitle;
+                g_activeRecoverableSession = true;
+                char det[256];
+                std::snprintf(det, sizeof(det),
+                              "session_id=%.64s app_id=%.32s status=%d media=%.64s:%d title=%.64s",
+                              s.session_id.c_str(), s.app_id.c_str(), s.status,
+                              s.media_ip.c_str(), s.media_port, matchedTitle.c_str());
+                opennow::LogAppLifecycleEvent("REMOTE_ACTIVE_SESSION_FOUND", det);
+                return;
+            }
+        }
+    } catch(...) {}
+}
+
 static int fetchCatalogImpl(void*) {
     opennow::LogAppLifecycleEvent("CATALOG_STAGE","worker_entered");
     int rc=0;
@@ -3530,11 +5574,25 @@ static int fetchCatalogImpl(void*) {
             try {
                 opennow::AuthSession session;
                 SDL_LockMutex(authMutex); session=authSession; SDL_UnlockMutex(authMutex);
+                syncCatalogLocaleFromUiLanguage();
                 opennow::GfnClient client;
                 const std::string vpcId=client.ResolveCatalogVpcId(session);
                 std::string cursor;
                 int count=0,pages=0;
                 do {
+                    bool pausedForStream = false;
+                    while (page == 5 || streamStartState.load(std::memory_order_acquire) != 0) {
+                        if (!pausedForStream) {
+                            pausedForStream = true;
+                            opennow::LogAppLifecycleEvent("CATALOG_FULL_PAUSED_FOR_STREAM",
+                                ("pages_done=" + std::to_string(pages)).c_str());
+                        }
+                        sceKernelUsleep(250 * 1000);
+                    }
+                    if (pausedForStream) {
+                        opennow::LogAppLifecycleEvent("CATALOG_FULL_RESUMED",
+                            ("page_next=" + std::to_string(pages + 1)).c_str());
+                    }
                     opennow::CatalogPage result=client.FetchCatalogPage(session,"",cursor,vpcId);
                     ++pages;
                     for(const auto& game:result.games) {
@@ -3544,10 +5602,21 @@ static int fetchCatalogImpl(void*) {
                         strncpy(target.title,game.title.c_str(),sizeof(target.title)-1); target.title[sizeof(target.title)-1]='\0';
                         const std::string store=game.store.empty()?"GFN":game.store;
                         strncpy(target.store,store.c_str(),sizeof(target.store)-1); target.store[sizeof(target.store)-1]='\0';
+                        const std::string allSt=joinStoresFromVariants(game.variants,{},store);
+                        strncpy(target.allStores,allSt.c_str(),sizeof(target.allStores)-1); target.allStores[sizeof(target.allStores)-1]='\0';
                         const std::string appId=game.launch_app_id.empty()?game.id:game.launch_app_id;
                         strncpy(target.launchAppId,appId.c_str(),sizeof(target.launchAppId)-1); target.launchAppId[sizeof(target.launchAppId)-1]='\0';
                         strncpy(target.imageUrl,game.image_url.c_str(),sizeof(target.imageUrl)-1); target.imageUrl[sizeof(target.imageUrl)-1]='\0';
+                        strncpy(target.heroImageUrl,game.hero_image_url.c_str(),sizeof(target.heroImageUrl)-1); target.heroImageUrl[sizeof(target.heroImageUrl)-1]='\0';
+                        strncpy(target.description,game.description.c_str(),sizeof(target.description)-1); target.description[sizeof(target.description)-1]='\0';
+                        target.lastPlayed[0]='\0';
+                        strncpy(target.storeUrl,game.store_url.c_str(),sizeof(target.storeUrl)-1); target.storeUrl[sizeof(target.storeUrl)-1]='\0';
+                        strncpy(target.publisher,game.publisher.c_str(),sizeof(target.publisher)-1); target.publisher[sizeof(target.publisher)-1]='\0';
+                        std::string gjoin;
+                        for(size_t gi=0;gi<game.genres.size();++gi) { if(gi>0) gjoin+=", "; gjoin+=game.genres[gi]; }
+                        strncpy(target.genres,gjoin.c_str(),sizeof(target.genres)-1); target.genres[sizeof(target.genres)-1]='\0';
                         target.linked=game.is_in_library?1:0;
+                        target.supportedControls=game.supported_controls;
                         ++count;
                     }
                     if(pages==1 || pages%10==0)
@@ -3558,12 +5627,12 @@ static int fetchCatalogImpl(void*) {
                 if(count==0) throw std::runtime_error("El catÃƒÆ’Ã‚Â¡logo completo no devolviÃƒÆ’Ã‚Â³ juegos.");
                 SDL_LockMutex(authMutex); authSession=session; SDL_UnlockMutex(authMutex);
                 saveCatalogSnapshot(pendingCatalogGames,count,true);
+                const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-fetch_started).count();
+                opennow::LogAppLifecycleEvent("CATALOG_READY",("source=full_catalog games="+std::to_string(count)+" pages="+std::to_string(pages)+" ms="+std::to_string(elapsed)).c_str());
+                catalogHttpStatus.store(200); catalogError.store(0);
                 pendingCatalogCount.store(count,std::memory_order_relaxed);
                 pendingCatalogIsFull.store(true,std::memory_order_release);
                 pendingCatalogReady.store(true,std::memory_order_release);
-                catalogHttpStatus.store(200); catalogError.store(0);
-                const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-fetch_started).count();
-                opennow::LogAppLifecycleEvent("CATALOG_READY",("source=full_catalog games="+std::to_string(count)+" pages="+std::to_string(pages)+" ms="+std::to_string(elapsed)).c_str());
                 free(body);
                 return 0;
             } catch(const std::exception& error) {
@@ -3575,7 +5644,17 @@ static int fetchCatalogImpl(void*) {
             }
         }
         opennow::LogAppLifecycleEvent("CATALOG_STAGE","account_cache_check_begin");
-        if(loadCatalogSnapshot(false)) { opennow::LogAppLifecycleEvent("CATALOG_STAGE","account_cache_hit"); free(body); return 0; }
+        if(loadCatalogSnapshot(false)) {
+            opennow::LogAppLifecycleEvent("CATALOG_STAGE","account_cache_hit");
+            try {
+                opennow::AuthSession sCopy;
+                SDL_LockMutex(authMutex); sCopy=authSession; SDL_UnlockMutex(authMutex);
+                opennow::GfnClient cProbe;
+                probeRemoteActiveCloudSession(cProbe, sCopy);
+                SDL_LockMutex(authMutex); authSession=sCopy; SDL_UnlockMutex(authMutex);
+            } catch(...) {}
+            free(body); return 0;
+        }
         opennow::LogAppLifecycleEvent("CATALOG_STAGE","account_cache_miss");
         try {
             opennow::AuthSession session;
@@ -3583,6 +5662,7 @@ static int fetchCatalogImpl(void*) {
             opennow::LogAppLifecycleEvent("CATALOG_STAGE",(std::string("account_session_copied access=")+
                 (session.tokens.access_token.empty()?"missing":"present")+" refresh="+
                 (session.tokens.refresh_token.empty()?"missing":"present")).c_str());
+            syncCatalogLocaleFromUiLanguage();
             opennow::GfnClient client;
             opennow::LogAppLifecycleEvent("CATALOG_STAGE","gfn_client_constructed");
             int count=0;
@@ -3602,13 +5682,32 @@ static int fetchCatalogImpl(void*) {
                     store=game.available_stores.front();
                 strncpy(pendingCatalogGames[count].store,store.c_str(),sizeof(pendingCatalogGames[count].store)-1);
                 pendingCatalogGames[count].store[sizeof(pendingCatalogGames[count].store)-1]='\0';
+                const std::string allSt=joinStoresFromVariants(game.variants,game.available_stores,store);
+                strncpy(pendingCatalogGames[count].allStores,allSt.c_str(),sizeof(pendingCatalogGames[count].allStores)-1);
+                pendingCatalogGames[count].allStores[sizeof(pendingCatalogGames[count].allStores)-1]='\0';
                 strncpy(pendingCatalogGames[count].launchAppId,game.launch_app_id.c_str(),sizeof(pendingCatalogGames[count].launchAppId)-1);
                 pendingCatalogGames[count].launchAppId[sizeof(pendingCatalogGames[count].launchAppId)-1]='\0';
                 strncpy(pendingCatalogGames[count].imageUrl,game.image_url.c_str(),sizeof(pendingCatalogGames[count].imageUrl)-1);
                 pendingCatalogGames[count].imageUrl[sizeof(pendingCatalogGames[count].imageUrl)-1]='\0';
+                strncpy(pendingCatalogGames[count].heroImageUrl,game.hero_image_url.c_str(),sizeof(pendingCatalogGames[count].heroImageUrl)-1);
+                pendingCatalogGames[count].heroImageUrl[sizeof(pendingCatalogGames[count].heroImageUrl)-1]='\0';
+                strncpy(pendingCatalogGames[count].description,game.description.c_str(),sizeof(pendingCatalogGames[count].description)-1);
+                pendingCatalogGames[count].description[sizeof(pendingCatalogGames[count].description)-1]='\0';
+                strncpy(pendingCatalogGames[count].lastPlayed,game.last_played.c_str(),sizeof(pendingCatalogGames[count].lastPlayed)-1);
+                pendingCatalogGames[count].lastPlayed[sizeof(pendingCatalogGames[count].lastPlayed)-1]='\0';
+                strncpy(pendingCatalogGames[count].storeUrl,game.store_url.c_str(),sizeof(pendingCatalogGames[count].storeUrl)-1);
+                pendingCatalogGames[count].storeUrl[sizeof(pendingCatalogGames[count].storeUrl)-1]='\0';
+                strncpy(pendingCatalogGames[count].publisher,game.publisher.c_str(),sizeof(pendingCatalogGames[count].publisher)-1);
+                pendingCatalogGames[count].publisher[sizeof(pendingCatalogGames[count].publisher)-1]='\0';
+                std::string gjoin;
+                for(size_t gi=0;gi<game.genres.size();++gi) { if(gi>0) gjoin+=", "; gjoin+=game.genres[gi]; }
+                strncpy(pendingCatalogGames[count].genres,gjoin.c_str(),sizeof(pendingCatalogGames[count].genres)-1);
+                pendingCatalogGames[count].genres[sizeof(pendingCatalogGames[count].genres)-1]='\0';
                 pendingCatalogGames[count].linked=1;
+                pendingCatalogGames[count].supportedControls=game.supported_controls;
                 ++count;
             }
+            probeRemoteActiveCloudSession(client, session);
             SDL_LockMutex(authMutex); authSession=session; SDL_UnlockMutex(authMutex);
             catalogHttpStatus.store(200);
             catalogError.store(count==0?-22:0);
@@ -3698,7 +5797,48 @@ static int fetchCatalogImpl(void*) {
                 strncpy(pendingCatalogGames[count].store,storeName,sizeof(pendingCatalogGames[count].store)-1);
                 pendingCatalogGames[count].store[sizeof(pendingCatalogGames[count].store)-1]='\0';
                 pendingCatalogGames[count].launchAppId[0]='\0';
-                pendingCatalogGames[count].imageUrl[0]='\0';
+                cJSON* steamUrl=cJSON_GetObjectItemCaseSensitive(item,"steamUrl");
+                cJSON* pub=cJSON_GetObjectItemCaseSensitive(item,"publisher");
+                const char* sUrlStr=(cJSON_IsString(steamUrl) && steamUrl->valuestring)?steamUrl->valuestring:"";
+                const char* pubStr=(cJSON_IsString(pub) && pub->valuestring)?pub->valuestring:"";
+                strncpy(pendingCatalogGames[count].storeUrl,sUrlStr,sizeof(pendingCatalogGames[count].storeUrl)-1);
+                pendingCatalogGames[count].storeUrl[sizeof(pendingCatalogGames[count].storeUrl)-1]='\0';
+                strncpy(pendingCatalogGames[count].publisher,pubStr,sizeof(pendingCatalogGames[count].publisher)-1);
+                pendingCatalogGames[count].publisher[sizeof(pendingCatalogGames[count].publisher)-1]='\0';
+                pendingCatalogGames[count].genres[0]='\0';
+                std::string pubImg, pubHero;
+                if(sUrlStr[0]) {
+                    const std::string su(sUrlStr);
+                    const size_t mp=su.find("/app/");
+                    if(mp!=std::string::npos) {
+                        const size_t ib=mp+5, ie=su.find('/',ib);
+                        const std::string sid=su.substr(ib, ie==std::string::npos?std::string::npos:ie-ib);
+                        if(!sid.empty()) {
+                            pubImg="https://cdn.cloudflare.steamstatic.com/steam/apps/"+sid+"/library_600x900.jpg";
+                            pubHero="https://cdn.cloudflare.steamstatic.com/steam/apps/"+sid+"/header.jpg";
+                        }
+                    }
+                }
+                strncpy(pendingCatalogGames[count].imageUrl,pubImg.c_str(),sizeof(pendingCatalogGames[count].imageUrl)-1);
+                pendingCatalogGames[count].imageUrl[sizeof(pendingCatalogGames[count].imageUrl)-1]='\0';
+                strncpy(pendingCatalogGames[count].heroImageUrl,pubHero.c_str(),sizeof(pendingCatalogGames[count].heroImageUrl)-1);
+                pendingCatalogGames[count].heroImageUrl[sizeof(pendingCatalogGames[count].heroImageUrl)-1]='\0';
+                pendingCatalogGames[count].description[0]='\0';
+                pendingCatalogGames[count].lastPlayed[0]='\0';
+                pendingCatalogGames[count].linked=0;
+                {
+                    uint8_t pubCtrl=0;
+                    cJSON* sc=cJSON_GetObjectItemCaseSensitive(item,"supportedControls");
+                    if(cJSON_IsArray(sc)) {
+                        for(cJSON* ce=sc->child; ce; ce=ce->next) {
+                            if(!cJSON_IsString(ce) || !ce->valuestring) continue;
+                            const std::string cu=upperAscii(ce->valuestring);
+                            if(cu.find("GAMEPAD")!=std::string::npos || cu.find("CONTROLLER")!=std::string::npos) pubCtrl|=opennow::kControlFlagGamepad;
+                            if(cu.find("KEYBOARD")!=std::string::npos || cu.find("MOUSE")!=std::string::npos) pubCtrl|=opennow::kControlFlagKeyboardMouse;
+                        }
+                    }
+                    pendingCatalogGames[count].supportedControls=pubCtrl;
+                }
                 ++count;
             }
             if(count>0) {
@@ -3758,6 +5898,266 @@ static void startCatalogFetch() {
     catalogThread=SDL_CreateThreadWithStackSize(
         fetchCatalog,"gfn-catalog",kNetworkWorkerStackSize,NULL);
     if(!catalogThread) { catalogError.store(-1); catalogState.store(3); opennow::LogAppLifecycleEvent("CATALOG_FAILED","error=thread_create"); }
+}
+
+static int fetchStoreCatalogImpl(void*) {
+    opennow::LogAppLifecycleEvent("STORE_CATALOG_STAGE", "worker_entered");
+    const auto fetch_started = std::chrono::steady_clock::now();
+    if (loadCatalogSnapshot(true)) {
+        opennow::LogAppLifecycleEvent("STORE_CATALOG_STAGE", "full_catalog_cache_hit");
+        return 0;
+    }
+    opennow::LogAppLifecycleEvent("STORE_CATALOG_STAGE", "full_catalog_cache_miss");
+    const bool authenticated = (authState.load() == 3);
+    if (authenticated) {
+        try {
+            opennow::AuthSession session;
+            SDL_LockMutex(authMutex); session = authSession; SDL_UnlockMutex(authMutex);
+            syncCatalogLocaleFromUiLanguage();
+            opennow::GfnClient client;
+            const std::string vpcId = client.ResolveCatalogVpcId(session);
+            std::string cursor;
+            int count = 0, pages = 0;
+            do {
+                bool pausedForStream = false;
+                if (storeCatalogStopRequested.load(std::memory_order_acquire)) return 0;
+                while (!storeCatalogStopRequested.load(std::memory_order_acquire) &&
+                       (page == 5 || page == 6 || launchState.load(std::memory_order_acquire) == 1 ||
+                        streamStartState.load(std::memory_order_acquire) != 0)) {
+                    if (!pausedForStream) {
+                        pausedForStream = true;
+                        opennow::LogAppLifecycleEvent("STORE_CATALOG_PAUSED_FOR_STREAM",
+                            ("pages_done=" + std::to_string(pages)).c_str());
+                    }
+                    sceKernelUsleep(250 * 1000);
+                }
+                if (storeCatalogStopRequested.load(std::memory_order_acquire)) return 0;
+                if (pausedForStream) {
+                    opennow::LogAppLifecycleEvent("STORE_CATALOG_RESUMED",
+                        ("page_next=" + std::to_string(pages + 1)).c_str());
+                }
+                opennow::CatalogPage result = client.FetchCatalogPage(session, "", cursor, vpcId);
+                ++pages;
+                for (const auto& game : result.games) {
+                    if (count >= 2400) break;
+                    if (game.title.empty()) continue;
+                    CatalogGame& target = pendingStoreCatalogGames[count];
+                    strncpy(target.title, game.title.c_str(), sizeof(target.title) - 1); target.title[sizeof(target.title) - 1] = '\0';
+                    const std::string store = game.store.empty() ? "GFN" : game.store;
+                    strncpy(target.store, store.c_str(), sizeof(target.store) - 1); target.store[sizeof(target.store) - 1] = '\0';
+                    const std::string allSt = joinStoresFromVariants(game.variants, {}, store);
+                    strncpy(target.allStores, allSt.c_str(), sizeof(target.allStores) - 1); target.allStores[sizeof(target.allStores) - 1] = '\0';
+                    const std::string appId = game.launch_app_id.empty() ? game.id : game.launch_app_id;
+                    strncpy(target.launchAppId, appId.c_str(), sizeof(target.launchAppId) - 1); target.launchAppId[sizeof(target.launchAppId) - 1] = '\0';
+                    strncpy(target.imageUrl, game.image_url.c_str(), sizeof(target.imageUrl) - 1); target.imageUrl[sizeof(target.imageUrl) - 1] = '\0';
+                    strncpy(target.heroImageUrl, game.hero_image_url.c_str(), sizeof(target.heroImageUrl) - 1); target.heroImageUrl[sizeof(target.heroImageUrl) - 1] = '\0';
+                    strncpy(target.description, game.description.c_str(), sizeof(target.description) - 1); target.description[sizeof(target.description) - 1] = '\0';
+                    target.lastPlayed[0] = '\0';
+                    strncpy(target.storeUrl, game.store_url.c_str(), sizeof(target.storeUrl) - 1); target.storeUrl[sizeof(target.storeUrl) - 1] = '\0';
+                    strncpy(target.publisher, game.publisher.c_str(), sizeof(target.publisher) - 1); target.publisher[sizeof(target.publisher) - 1] = '\0';
+                    std::string gjoin;
+                    for (size_t gi = 0; gi < game.genres.size(); ++gi) { if (gi > 0) gjoin += ", "; gjoin += game.genres[gi]; }
+                    strncpy(target.genres, gjoin.c_str(), sizeof(target.genres) - 1); target.genres[sizeof(target.genres) - 1] = '\0';
+                    target.linked = game.is_in_library ? 1 : 0;
+                    target.supportedControls = game.supported_controls;
+                    ++count;
+                }
+                if (pages == 1 || pages % 10 == 0) {
+                    opennow::LogAppLifecycleEvent("STORE_CATALOG_STAGE", ("page=" + std::to_string(pages) + " games=" + std::to_string(count)).c_str());
+                }
+                const bool isLastPage = (count >= 2400 || !result.next_cursor || (pages + 1) >= 50);
+                if (!isLastPage && count > 0 && (pages == 1 || pages == 3 || pages == 10 || pages == 20 || pages == 30)) {
+                    pendingStoreCatalogCount.store(count, std::memory_order_relaxed);
+                    pendingStoreCatalogIsAuth.store(true, std::memory_order_release);
+                    pendingStoreCatalogFinal.store(false, std::memory_order_release);
+                    pendingStoreCatalogReady.store(true, std::memory_order_release);
+                }
+                if (count >= 2400 || !result.next_cursor) break;
+                cursor = *result.next_cursor;
+            } while (pages < 50);
+            if (count == 0) throw std::runtime_error("El catalogo de Tienda no devolvio juegos.");
+            SDL_LockMutex(authMutex); authSession = session; SDL_UnlockMutex(authMutex);
+            saveCatalogSnapshot(pendingStoreCatalogGames, count, true);
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - fetch_started).count();
+            opennow::LogAppLifecycleEvent("STORE_CATALOG_FETCH_OK", ("games=" + std::to_string(count) + " pages=" + std::to_string(pages) + " ms=" + std::to_string(elapsed)).c_str());
+            pendingStoreCatalogCount.store(count, std::memory_order_relaxed);
+            pendingStoreCatalogIsAuth.store(true, std::memory_order_release);
+            pendingStoreCatalogFinal.store(true, std::memory_order_release);
+            pendingStoreCatalogReady.store(true, std::memory_order_release);
+            return 0;
+        } catch (const std::exception& error) {
+            storeCatalogState.store(3, std::memory_order_release);
+            opennow::LogAppLifecycleEvent("STORE_CATALOG_FAILED", ("error=" + std::string(error.what())).c_str());
+            return 0;
+        }
+    }
+    int templateId = -1, connectionId = -1, requestId = -1;
+    size_t used = 0, capacity = 512 * 1024;
+    char* body = static_cast<char*>(malloc(capacity + 1));
+    if (!body) { storeCatalogState.store(3, std::memory_order_release); return 0; }
+    SDL_LockMutex(networkMutex);
+    int statusCode = 0, errorCode = 0;
+    if (g_probeHttpId < 0) {
+        int rcInit = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
+        if (rcInit < 0 && rcInit != static_cast<int>(0x80960003)) errorCode = rcInit;
+        if (errorCode == 0) {
+            rcInit = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SSL);
+            if (rcInit < 0 && rcInit != static_cast<int>(0x80960003)) errorCode = rcInit;
+        }
+        if (errorCode == 0) {
+            rcInit = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_HTTP);
+            if (rcInit < 0 && rcInit != static_cast<int>(0x80960003)) errorCode = rcInit;
+        }
+        if (errorCode == 0) {
+            g_probeNetPool = sceNetPoolCreate("gfn-ps4-probe", 64 * 1024, 0);
+            if (g_probeNetPool < 0) errorCode = g_probeNetPool;
+        }
+        if (errorCode == 0) {
+            g_probeSslId = sceSslInit(SSL_POOLSIZE);
+            if (g_probeSslId < 0) errorCode = g_probeSslId;
+        }
+        if (errorCode == 0) {
+            g_probeHttpId = sceHttpInit(g_probeNetPool, g_probeSslId, LIBHTTP_POOLSIZE);
+            if (g_probeHttpId < 0) errorCode = g_probeHttpId;
+        }
+    }
+    if (errorCode == 0 && g_probeHttpId >= 0) {
+        templateId = sceHttpCreateTemplate(g_probeHttpId, "Play4NowStore/1.25", ORBIS_HTTP_VERSION_1_1, 0);
+        if (templateId >= 0) {
+            sceHttpSetConnectTimeOut(templateId, 15 * 1000 * 1000);
+            sceHttpSetResolveTimeOut(templateId, 15 * 1000 * 1000);
+            connectionId = sceHttpCreateConnectionWithURL(templateId, kPublicCatalogUrl, 0);
+        }
+        if (connectionId >= 0) requestId = sceHttpCreateRequestWithURL(connectionId, ORBIS_METHOD_GET, kPublicCatalogUrl, 0);
+        if (requestId >= 0) {
+            int rc = sceHttpSendRequest(requestId, NULL, 0);
+            if (rc >= 0) rc = sceHttpGetStatusCode(requestId, &statusCode);
+            if (rc >= 0 && statusCode == 200) {
+                for (;;) {
+                    if (used + 16384 >= capacity) {
+                        size_t next = capacity * 2;
+                        if (next > 8 * 1024 * 1024) { errorCode = -15; break; }
+                        char* grown = static_cast<char*>(realloc(body, next + 1));
+                        if (!grown) { errorCode = -16; break; }
+                        body = grown; capacity = next;
+                    }
+                    int got = sceHttpReadData(requestId, body + used, 16384);
+                    if (got < 0) { errorCode = got; break; }
+                    if (got == 0) break;
+                    used += static_cast<size_t>(got);
+                }
+                body[used] = '\0';
+            } else { errorCode = (rc < 0) ? rc : -statusCode; }
+        } else { errorCode = -11; }
+    } else { errorCode = -10; }
+    if (requestId >= 0) sceHttpDeleteRequest(requestId);
+    if (connectionId >= 0) sceHttpDeleteConnection(connectionId);
+    if (templateId >= 0) sceHttpDeleteTemplate(templateId);
+    SDL_UnlockMutex(networkMutex);
+    int count = 0;
+    if (errorCode == 0 && used > 0) {
+        cJSON* root = cJSON_ParseWithLength(body, used);
+        if (cJSON_IsArray(root)) {
+            for (cJSON* item = root->child; item && count < 2400; item = item->next) {
+                cJSON* title = cJSON_GetObjectItemCaseSensitive(item, "title");
+                cJSON* state = cJSON_GetObjectItemCaseSensitive(item, "status");
+                if (!cJSON_IsString(title) || !title->valuestring || !title->valuestring[0]) continue;
+                if (cJSON_IsString(state) && state->valuestring && strcmp(state->valuestring, "AVAILABLE") != 0) continue;
+                CatalogGame& target = pendingStoreCatalogGames[count];
+                memset(&target, 0, sizeof(target));
+                strncpy(target.title, title->valuestring, sizeof(target.title) - 1);
+                cJSON* store = cJSON_GetObjectItemCaseSensitive(item, "store");
+                const char* stName = (cJSON_IsString(store) && store->valuestring && store->valuestring[0]) ? store->valuestring : "GFN";
+                strncpy(target.store, stName, sizeof(target.store) - 1);
+                strncpy(target.allStores, stName, sizeof(target.allStores) - 1);
+                cJSON* pub = cJSON_GetObjectItemCaseSensitive(item, "publisher");
+                if (cJSON_IsString(pub) && pub->valuestring) strncpy(target.publisher, pub->valuestring, sizeof(target.publisher) - 1);
+                cJSON* surl = cJSON_GetObjectItemCaseSensitive(item, "steamUrl");
+                const char* sUrlStr = (cJSON_IsString(surl) && surl->valuestring) ? surl->valuestring : "";
+                if (sUrlStr[0]) {
+                    strncpy(target.storeUrl, sUrlStr, sizeof(target.storeUrl) - 1);
+                    const std::string su(sUrlStr);
+                    const size_t mp = su.find("/app/");
+                    if (mp != std::string::npos) {
+                        const size_t ib = mp + 5, ie = su.find('/', ib);
+                        const std::string sid = su.substr(ib, ie == std::string::npos ? std::string::npos : ie - ib);
+                        if (!sid.empty()) {
+                            const std::string pubImg = "https://cdn.cloudflare.steamstatic.com/steam/apps/" + sid + "/library_600x900.jpg";
+                            const std::string pubHero = "https://cdn.cloudflare.steamstatic.com/steam/apps/" + sid + "/header.jpg";
+                            strncpy(target.imageUrl, pubImg.c_str(), sizeof(target.imageUrl) - 1);
+                            strncpy(target.heroImageUrl, pubHero.c_str(), sizeof(target.heroImageUrl) - 1);
+                        }
+                    }
+                }
+                cJSON* idObj = cJSON_GetObjectItemCaseSensitive(item, "id");
+                if (cJSON_IsNumber(idObj)) snprintf(target.launchAppId, sizeof(target.launchAppId), "%lld", static_cast<long long>(idObj->valuedouble));
+                else if (cJSON_IsString(idObj) && idObj->valuestring) strncpy(target.launchAppId, idObj->valuestring, sizeof(target.launchAppId) - 1);
+                uint8_t pubCtrl = 0;
+                cJSON* sc = cJSON_GetObjectItemCaseSensitive(item, "supportedControls");
+                if (cJSON_IsArray(sc)) {
+                    for (cJSON* ce = sc->child; ce; ce = ce->next) {
+                        if (!cJSON_IsString(ce) || !ce->valuestring) continue;
+                        const std::string cu = upperAscii(ce->valuestring);
+                        if (cu.find("GAMEPAD") != std::string::npos || cu.find("CONTROLLER") != std::string::npos) pubCtrl |= opennow::kControlFlagGamepad;
+                        if (cu.find("KEYBOARD") != std::string::npos || cu.find("MOUSE") != std::string::npos) pubCtrl |= opennow::kControlFlagKeyboardMouse;
+                    }
+                }
+                target.supportedControls = pubCtrl;
+                ++count;
+            }
+        }
+        if (root) cJSON_Delete(root);
+    }
+    free(body);
+    if (count > 0) {
+        pendingStoreCatalogCount.store(count, std::memory_order_relaxed);
+        pendingStoreCatalogIsAuth.store(false, std::memory_order_release);
+        pendingStoreCatalogFinal.store(true, std::memory_order_release);
+        pendingStoreCatalogReady.store(true, std::memory_order_release);
+    } else {
+        storeCatalogState.store(3, std::memory_order_release);
+    }
+    return 0;
+}
+static int fetchStoreCatalog(void* opaque) {
+    struct StoreWorkerGuard {
+        ~StoreWorkerGuard() { storeCatalogWorkerRunning.store(false, std::memory_order_release); }
+    } workerGuard;
+    try {
+        return fetchStoreCatalogImpl(opaque);
+    } catch (const std::exception& e) {
+        pendingStoreCatalogReady.store(false, std::memory_order_release);
+        storeCatalogState.store(3, std::memory_order_release);
+        opennow::LogAppLifecycleEvent("STORE_CATALOG_FAILED", ("exception=" + std::string(e.what())).c_str());
+    } catch (...) {
+        pendingStoreCatalogReady.store(false, std::memory_order_release);
+        storeCatalogState.store(3, std::memory_order_release);
+        opennow::LogAppLifecycleEvent("STORE_CATALOG_FAILED", "exception=unknown");
+    }
+    return 0;
+}
+static void startStoreCatalogFetch() {
+    if (storeCatalogThread && !storeCatalogWorkerRunning.load(std::memory_order_acquire)) {
+        SDL_WaitThread(storeCatalogThread, NULL);
+        storeCatalogThread = NULL;
+    }
+    if (storeCatalogThread) return;
+    const bool signedInNow = (authState.load() == 3);
+    const bool haveAuthStore = storeCatalogIsAuthenticated.load(std::memory_order_acquire);
+    if (storeCatalogState.load() == 2 && storeCatalogCount.load() > 0 && catalogFullLoaded.load(std::memory_order_acquire) && (haveAuthStore || !signedInNow)) return;
+    pendingStoreCatalogCount.store(0);
+    pendingStoreCatalogFinal.store(false, std::memory_order_release);
+    pendingStoreCatalogReady.store(false, std::memory_order_release);
+    storeCatalogStopRequested.store(false, std::memory_order_release);
+    storeCatalogState.store(1, std::memory_order_release);
+    storeCatalogWorkerRunning.store(true, std::memory_order_release);
+    opennow::LogAppLifecycleEvent("STORE_CATALOG_START", authState.load() == 3 ? "source=authenticated" : "source=public");
+    storeCatalogThread = SDL_CreateThreadWithStackSize(fetchStoreCatalog, "gfn-store-cat", kNetworkWorkerStackSize, NULL);
+    if (!storeCatalogThread) {
+        storeCatalogWorkerRunning.store(false, std::memory_order_release);
+        storeCatalogState.store(3, std::memory_order_release);
+        opennow::LogAppLifecycleEvent("STORE_CATALOG_FAILED", "error=thread_create");
+    }
 }
 static void startServiceProbe() {
     if(probeThread && probeState.load()!=1) { SDL_WaitThread(probeThread,NULL); probeThread=NULL; }
@@ -3825,7 +6225,7 @@ static std::string settingsRegionLabel() {
     if(streamRegion=="Auto") return language==0?"AUTOMATICA":"AUTOMATIC";
     std::lock_guard<std::mutex> lock(settingsRegionsMutex);
     for(const auto& item:settingsRegions) if(item.url==streamRegion)
-        return item.name+(item.ping_ms>=0?" | "+std::to_string(item.ping_ms)+" ms":" | SIN MEDICION");
+        return item.name+((item.ping_ms>0 && item.ping_ms<=9999)?" | "+std::to_string(item.ping_ms)+" ms":" | -- ms");
     return language==0?"MANUAL (URL GUARDADA)":"MANUAL (SAVED URL)";
 }
 static void commitSettingsRegionSelection() {
@@ -3856,21 +6256,20 @@ static void loadSettings() {
     // El valor de partida es 25 Mbps, que es el ajuste guardado por defecto.
     fps=savedFps=60;              // 60 FPS
     networkMode=savedNetworkMode=1; // Clarity / Default
+    if(stream.audio_buffer_ms>=20 && stream.audio_buffer_ms<=120) audioBufferMs=savedAudioBufferMs=stream.audio_buffer_ms;
 
-    FILE* file=fopen("/data/gfnps4/settings.cfg","r");
+    FILE* file=fopen("/data/p4ncloud/settings.cfg","r");
     if(file) {
         int r=0,b=0,f=0,l=0,m=0,d=2,n=1,beta=0;
         // Campos 9-11 anadidos en la 2.89: modo de calidad, buffer de audio y idioma del juego.
-        int q=0,ab=40,gl=0,sh=2,dm=0,sm=0;
-        // 14 CAMPOS: deben coincidir EXACTAMENTE con los que escribe saveSettings().
-        //
-        // BUG QUE ESTO CORRIGE: la cadena de formato tenia 13 `%d` mientras el fichero guarda 14
-        // campos (el ultimo es scaleMode, la resolucion de video). Con 13 especificadores, el ultimo
-        // valor no se leia y `sm` quedaba con el valor de la inicializacion, asi que la comprobacion
-        // `fields>=14` NUNCA se cumplia: **la resolucion de video configurada no se cargaba nunca** y
-        // siempre arrancaba con la de por defecto.
-        const int fields=fscanf(file,"%d %d %d %d %d %d %d %d %d %d %d %d %d %d",
-                                &r,&b,&f,&l,&m,&d,&n,&beta,&q,&ab,&gl,&sh,&dm,&sm);
+        int q=0,ab=40,gl=0,sh=2,dm=0,sm=0,rb=1,dz=12,mcFlag=0;
+        int gEn=0,gBtn=0,gOut=0,gSens=100,gAcc=1,gAxis=0,gBx=0,gBy=0,gBz=0;
+        // 26 CAMPOS (v1.26.9): retrocompatible con ficheros previos de 14/16/17 campos.
+        const int fields=fscanf(file,
+                                "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d "
+                                "%d %d %d %d %d %d %d %d %d",
+                                &r,&b,&f,&l,&m,&d,&n,&beta,&q,&ab,&gl,&sh,&dm,&sm,&rb,&dz,&mcFlag,
+                                &gEn,&gBtn,&gOut,&gSens,&gAcc,&gAxis,&gBx,&gBy,&gBz);
         if(fields>=1 && r>=0 && r<=2) resolution=savedResolution=r;
         if(fields>=2 && b>=0 && b<=100) bitrate=savedBitrate=b;
         if(fields>=3 && f>=30 && f<=120) fps=savedFps=f;
@@ -3933,22 +6332,72 @@ static void loadSettings() {
         }
         if(fields>=13 && dm>=0 && dm<=2) decoderMode=savedDecoderMode=dm;
         if(fields>=14 && sm>=0 && sm<=1) scaleMode=savedScaleMode=sm;
+        if(fields>=15 && rb>=0 && rb<=1) rumbleEnabled=savedRumbleEnabled=(rb==1);
+        if(fields>=16 && dz>=0 && dz<=25) stickDeadzonePct=savedStickDeadzonePct=dz;
+        if(fields>=17 && mcFlag>=0 && mcFlag<=1) micEnabled=savedMicEnabled=(mcFlag==1);
+        if(fields>=18 && gEn>=0 && gEn<=1) g_gyroConfig.enabled=(gEn==1);
+        if(fields>=19 && gBtn>=0 && gBtn<static_cast<int>(p4n::gyro::GyroButtonId::Count))
+            g_gyroConfig.button=static_cast<p4n::gyro::GyroButtonId>(gBtn);
+        if(fields>=20 && gOut>=0 && gOut<static_cast<int>(p4n::gyro::GyroOutputMode::Count))
+            g_gyroConfig.outputMode=static_cast<p4n::gyro::GyroOutputMode>(gOut);
+        if(fields>=21 && gSens>=20 && gSens<=300) g_gyroConfig.sensitivityPct=gSens;
+        if(fields>=22 && gAcc>=0 && gAcc<static_cast<int>(p4n::gyro::GyroAccelMode::Count))
+            g_gyroConfig.accelMode=static_cast<p4n::gyro::GyroAccelMode>(gAcc);
+        if(fields>=23 && gAxis>=0 && gAxis<static_cast<int>(p4n::gyro::GyroAxisMode::Count))
+            g_gyroConfig.axisMode=static_cast<p4n::gyro::GyroAxisMode>(gAxis);
+        if(fields>=26) {
+            g_gyroConfig.biasX=p4n::gyro::DecodeGyroBiasMrad10(gBx);
+            g_gyroConfig.biasY=p4n::gyro::DecodeGyroBiasMrad10(gBy);
+            g_gyroConfig.biasZ=p4n::gyro::DecodeGyroBiasMrad10(gBz);
+        }
+        g_savedGyroConfig = g_gyroConfig;
         fclose(file);
     }
     savedBetaDisclaimerDontShowAgain=betaDisclaimerDontShowAgain;
 
-    // Always overwrite legacy file with cleaned configuration
-    mkdir("/data/gfnps4",0777);
-    FILE* outFile=fopen("/data/gfnps4/settings.tmp","w");
+    // Sincronizar stream_settings.json y settings.cfg al arrancar para que WebRtcSession
+    // y AudioPipeline usen siempre los valores guardados reales (incl. audioBufferMs).
+    {
+        opennow::StreamSettings synced = stream;
+        int sw = 1280, sh = 720;
+        resolution_to_wh(resolution, sw, sh);
+        synced.width = sw;
+        synced.height = sh;
+        synced.fps = (fps == 30) ? 30 : 60;
+        const int effBr = (networkMode==0 ? std::min(bitrate, 15) : bitrate) * 1000;
+        synced.bitrate_kbps = effBr > 0 ? effBr : 25000;
+        static const char* const kQ[] = {"Original","Clarity","Adaptive"};
+        synced.image_quality_mode = kQ[(imageQualityMode>=0 && imageQualityMode<3)?imageQualityMode:0];
+        synced.audio_buffer_ms = (audioBufferMs>=20 && audioBufferMs<=120) ? audioBufferMs : 40;
+        static const char* const kGL[] = {"en_US","es_ES","es_MX","fr_FR","de_DE","it_IT","pt_BR","ja_JP"};
+        synced.game_language = kGL[(gameLanguage>=0 && gameLanguage<8)?gameLanguage:0];
+        synced.video_backend = (decoderMode==2) ? "Software" : ((decoderMode==1) ? "Hardware" : "Auto");
+        synced.region = streamRegion;
+        synced.preset_id = "custom";
+        synced.label = "Play 4 Now";
+        (void)opennow::SaveStreamSettings(synced);
+    }
+
+    mkdir("/data/p4ncloud",0777);
+    FILE* outFile=fopen("/data/p4ncloud/settings.tmp","w");
     if(outFile) {
-        int ok=fprintf(outFile,"%d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",resolution,bitrate,fps,language,rememberLogin?1:0,inputDevice,networkMode,betaDisclaimerDontShowAgain?1:0,imageQualityMode,audioBufferMs,gameLanguage,sharpnessLevel,decoderMode,scaleMode)>0;
+        int ok=fprintf(outFile,"%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+                       resolution,bitrate,fps,language,rememberLogin?1:0,inputDevice,networkMode,betaDisclaimerDontShowAgain?1:0,
+                       imageQualityMode,audioBufferMs,gameLanguage,sharpnessLevel,decoderMode,scaleMode,rumbleEnabled?1:0,stickDeadzonePct,micEnabled?1:0,
+                       g_gyroConfig.enabled?1:0,static_cast<int>(g_gyroConfig.button),static_cast<int>(g_gyroConfig.outputMode),
+                       g_gyroConfig.sensitivityPct,static_cast<int>(g_gyroConfig.accelMode),static_cast<int>(g_gyroConfig.axisMode),
+                       p4n::gyro::EncodeGyroBiasMrad10(g_gyroConfig.biasX),p4n::gyro::EncodeGyroBiasMrad10(g_gyroConfig.biasY),p4n::gyro::EncodeGyroBiasMrad10(g_gyroConfig.biasZ))>0;
         if(fflush(outFile)!=0) ok=0;
+        if(fsync(fileno(outFile))!=0) ok=0;
         if(fclose(outFile)!=0) ok=0;
-        if(ok) rename("/data/gfnps4/settings.tmp","/data/gfnps4/settings.cfg");
+        if(ok) rename("/data/p4ncloud/settings.tmp","/data/p4ncloud/settings.cfg");
     }
 
     opennow::LogAppLifecycleEvent("SETTINGS_DEFAULTS_ENFORCED",
-        ("resolution=" + std::string(resolution==0?"auto":(resolution==1?"720p":"1080p")) + " bitrate=auto fps=60 network_mode=clarity").c_str());
+        ("resolution=" + std::string(resolution==0?"auto":(resolution==1?"720p":"1080p")) +
+         " bitrate_mbps=" + std::to_string(bitrate) +
+         " fps=" + std::to_string(fps) +
+         " audio_buffer_ms=" + std::to_string(audioBufferMs)).c_str());
 }
 // Aplica el nivel de realce de nitidez al escalador.
 //
@@ -4040,57 +6489,162 @@ static bool saveSettings() {
                   stream.image_quality_mode.c_str(), stream.audio_buffer_ms,
                   stream.game_language.c_str());
     opennow::LogAppLifecycleEvent("STREAM_QUALITY_APPLIED",qualityDetail);
+    stream.video_backend = (decoderMode==2) ? "Software" : ((decoderMode==1) ? "Hardware" : "Auto");
     stream.region=streamRegion;
-    stream.preset_id="custom"; stream.label="AJ Personalizado";
+    stream.preset_id="custom"; stream.label="Play 4 Now";
     if(!opennow::SaveStreamSettings(stream)) { saveResult=-1; return false; }
-    mkdir("/data/gfnps4",0777);
-    FILE* file=fopen("/data/gfnps4/settings.tmp","w");
+    mkdir("/data/p4ncloud",0777);
+    FILE* file=fopen("/data/p4ncloud/settings.tmp","w");
     if(!file) { saveResult=-1; return false; }
-    int ok=fprintf(file,"%d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",resolution,bitrate,fps,language,rememberLogin?1:0,inputDevice,networkMode,betaDisclaimerDontShowAgain?1:0,imageQualityMode,audioBufferMs,gameLanguage,sharpnessLevel,decoderMode,scaleMode)>0;
+    int ok=fprintf(file,"%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+                   resolution,bitrate,fps,language,rememberLogin?1:0,inputDevice,networkMode,betaDisclaimerDontShowAgain?1:0,
+                   imageQualityMode,audioBufferMs,gameLanguage,sharpnessLevel,decoderMode,scaleMode,rumbleEnabled?1:0,stickDeadzonePct,micEnabled?1:0,
+                   g_gyroConfig.enabled?1:0,static_cast<int>(g_gyroConfig.button),static_cast<int>(g_gyroConfig.outputMode),
+                   g_gyroConfig.sensitivityPct,static_cast<int>(g_gyroConfig.accelMode),static_cast<int>(g_gyroConfig.axisMode),
+                   p4n::gyro::EncodeGyroBiasMrad10(g_gyroConfig.biasX),p4n::gyro::EncodeGyroBiasMrad10(g_gyroConfig.biasY),p4n::gyro::EncodeGyroBiasMrad10(g_gyroConfig.biasZ))>0;
     if(fflush(file)!=0) ok=0;
+    if(fsync(fileno(file))!=0) ok=0;
     if(fclose(file)!=0) ok=0;
-    if(!ok || rename("/data/gfnps4/settings.tmp","/data/gfnps4/settings.cfg")!=0) { saveResult=-1; return false; }
-    savedResolution=resolution; savedBitrate=bitrate; savedFps=fps; savedSharpnessLevel=sharpnessLevel; savedDecoderMode=decoderMode; savedScaleMode=scaleMode;
+    if(!ok || rename("/data/p4ncloud/settings.tmp","/data/p4ncloud/settings.cfg")!=0) { saveResult=-1; return false; }
+    savedResolution=resolution; savedBitrate=bitrate; savedFps=fps; savedSharpnessLevel=sharpnessLevel; savedDecoderMode=decoderMode; savedScaleMode=scaleMode; savedRumbleEnabled=rumbleEnabled; savedStickDeadzonePct=stickDeadzonePct; savedMicEnabled=micEnabled;
+    savedImageQualityMode=imageQualityMode; savedAudioBufferMs=audioBufferMs; savedGameLanguage=gameLanguage;
     savedLanguage=language;
     savedRememberLogin=rememberLogin;
     savedInputDevice=inputDevice;
     savedNetworkMode=networkMode;
     savedBetaDisclaimerDontShowAgain=betaDisclaimerDontShowAgain;
     savedStreamRegion=streamRegion;
+    g_savedGyroConfig=g_gyroConfig;
     saveResult=1;
     opennow::LogAppLifecycleEvent("STREAM_SETTINGS_SAVED",
         ("resolution=" + std::string(resolution==0?"auto":(resolution==1?"720p":"1080p")) +
          " width_height=" + std::to_string(stream.width) + "x" + std::to_string(stream.height) +
-         " fps=" + std::to_string(stream.fps) + " bitrate_kbps=auto network_mode=clarity").c_str());
+         " fps=" + std::to_string(stream.fps) +
+         " bitrate_kbps=" + std::to_string(stream.bitrate_kbps) +
+         " audio_buffer_ms=" + std::to_string(stream.audio_buffer_ms) +
+         " region=" + stream.region).c_str());
     return true;
 }
 static void discardSettings() {
-    resolution=savedResolution; bitrate=savedBitrate; fps=savedFps; networkMode=savedNetworkMode; language=savedLanguage; rememberLogin=savedRememberLogin; inputDevice=savedInputDevice; streamRegion=savedStreamRegion;
+    resolution=savedResolution; bitrate=savedBitrate; fps=savedFps; networkMode=savedNetworkMode; language=savedLanguage; rememberLogin=savedRememberLogin; inputDevice=savedInputDevice; streamRegion=savedStreamRegion; decoderMode=savedDecoderMode; sharpnessLevel=savedSharpnessLevel; imageQualityMode=savedImageQualityMode; audioBufferMs=savedAudioBufferMs; gameLanguage=savedGameLanguage; rumbleEnabled=savedRumbleEnabled; stickDeadzonePct=savedStickDeadzonePct; micEnabled=savedMicEnabled; g_gyroConfig=g_savedGyroConfig;
+    saveResult=0;
 }
 static int launchSelectedGame(void*) {
+    struct LaunchWorkerGuard {
+        ~LaunchWorkerGuard() { launchWorkerRunning.store(false, std::memory_order_release); }
+    } launchGuard;
     opennow::AuthSession session;
     std::string createdSessionId;
     std::unique_ptr<opennow::GfnClient> client;
     try {
         client.reset(new opennow::GfnClient());
         SDL_LockMutex(authMutex); session=authSession; SDL_UnlockMutex(authMutex);
-        if(!hasPublishedStream()) {
-            opennow::LogAppLifecycleEvent("STALE_SESSION_CLEANUP_BEGIN");
-            client->CleanupStaleCloudSession(session);
-            SDL_LockMutex(authMutex); authSession=session; SDL_UnlockMutex(authMutex);
-            opennow::LogAppLifecycleEvent("STALE_SESSION_CLEANUP_COMPLETE");
+        launchPollCount=0; launchCloudStatus=0; launchQueuePosition=0; launchRawQueuePosition=0; launchServerSwitchCount=0; launchSeatEtaMs=0;
+        p4n::ui::QueuePositionSmoother queueSmoother{};
+        opennow::SessionInfo info;
+        bool resumedRemoteSession = false;
+        try {
+            const auto activeList = client->FetchActiveSessions(session);
+            for(const auto& s : activeList) {
+                const bool sameApp = (!launchAppId.empty() && s.app_id == launchAppId);
+                const bool isReady = (s.status == 2 || s.status == 3);
+                const bool isWsSig = (s.signaling_url.rfind("wss://", 0) == 0 ||
+                                      s.signaling_url.rfind("ws://", 0) == 0);
+                const bool hasEp = isWsSig && !s.media_ip.empty() && s.media_port > 0;
+                if(sameApp && isReady && !hasEp) {
+                    // v1.16: sesion remota ya activa sin endpoints WebRTC (ej. RTSPS de Android/PC).
+                    // Cerrarla al instante en vez de esperar 30 s por endpoints que nunca llegaran.
+                    char sdet[192];
+                    std::snprintf(sdet, sizeof(sdet),
+                                  "session_id=%.64s app_id=%.32s status=%d reason=non_webrtc_rtsps",
+                                  s.session_id.c_str(), s.app_id.c_str(), s.status);
+                    opennow::LogAppLifecycleEvent("CLOUD_SESSION_SKIP_NON_WEBRTC", sdet);
+                    try { client->StopSession(session, s.session_id); } catch(...) {}
+                    continue;
+                }
+                if(sameApp && ((isReady && hasEp) || s.status == 1)) {
+                    info = s;
+                    resumedRemoteSession = true;
+                    char rdet[192];
+                    std::snprintf(rdet, sizeof(rdet),
+                                  "session_id=%.64s app_id=%.32s status=%d endpoints=%d",
+                                  s.session_id.c_str(), s.app_id.c_str(), s.status, hasEp ? 1 : 0);
+                    opennow::LogAppLifecycleEvent("CLOUD_SESSION_RESUMED_REMOTE", rdet);
+                    break;
+                }
+            }
+        } catch(...) {}
+        auto publishLaunchServer = [&](const opennow::SessionInfo& sInfo) -> std::string {
+            std::string raw = !sInfo.streaming_base_url.empty() ? sInfo.streaming_base_url : sInfo.server_ip;
+            const size_t scheme = raw.find("://");
+            if (scheme != std::string::npos) raw = raw.substr(scheme + 3);
+            const size_t slash = raw.find('/');
+            if (slash != std::string::npos) raw = raw.substr(0, slash);
+            const size_t colon = raw.find(':');
+            if (colon != std::string::npos) raw = raw.substr(0, colon);
+            const size_t cm = raw.find(".cloudmatchbeta.");
+            if (cm != std::string::npos) raw = raw.substr(0, cm);
+            for (char& ch : raw) {
+                if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - ('a' - 'A'));
+            }
+            SDL_LockMutex(launchMutex);
+            snprintf(launchServerHost, sizeof(launchServerHost), "%.95s", raw.c_str());
+            SDL_UnlockMutex(launchMutex);
+            return raw;
+        };
+        SDL_LockMutex(launchMutex); launchServerHost[0] = '\0'; SDL_UnlockMutex(launchMutex);
+        if(!resumedRemoteSession) {
+            if(!hasPublishedStream()) {
+                if(launchCancelled.load()) throw std::runtime_error("Inicio de juego cancelado.");
+                opennow::LogAppLifecycleEvent("STALE_SESSION_CLEANUP_BEGIN");
+                client->CleanupStaleCloudSession(session);
+                SDL_LockMutex(authMutex); authSession=session; SDL_UnlockMutex(authMutex);
+                opennow::LogAppLifecycleEvent("STALE_SESSION_CLEANUP_COMPLETE");
+            }
+            if(launchCancelled.load()) throw std::runtime_error("Inicio de juego cancelado.");
+            info=client->StartSession(session,launchAppId,launchStore,launchTitle);
         }
-        launchPollCount=0; launchCloudStatus=0; launchQueuePosition=0; launchSeatEtaMs=0;
-        opennow::SessionInfo info=client->StartSession(session,launchAppId,launchStore,launchTitle);
-        createdSessionId=info.session_id;
+        if(!resumedRemoteSession) createdSessionId=info.session_id;
         opennow::LogAppLifecycleEvent("CLOUD_SESSION_CREATED",("status="+std::to_string(info.status)).c_str());
-        launchCloudStatus=info.status; launchQueuePosition=info.queue_position; launchSeatEtaMs=info.seat_setup_eta_ms;
+        if (!info.session_id.empty() && info.session_id != g_cloudSessionIdTracked) {
+            g_cloudSessionIdTracked = info.session_id;
+            g_cloudSessionStartedAt = std::chrono::steady_clock::now();
+            g_cloudSessionHadAds = info.ads_pending;
+        }
+        const std::string initialNode = publishLaunchServer(info);
+        (void)queueSmoother.Update(info.queue_position, initialNode);
+        launchCloudStatus=info.status;
+        launchRawQueuePosition=queueSmoother.rawQueue;
+        launchQueuePosition=queueSmoother.displayedQueue;
+        launchServerSwitchCount=queueSmoother.serverSwitchCount;
+        launchSeatEtaMs=info.seat_setup_eta_ms;
         opennow::LogAppLifecycleEvent("CLOUD_SESSION_STATE_PUBLISHED",("status="+std::to_string(info.status)+
             " queue="+std::to_string(info.queue_position)).c_str());
-        opennow::LogAppLifecycleEvent("CLOUD_SESSION_WAIT_BEGIN","target_ms=2500 method=sceKernelUsleep");
-        while(!launchCancelled.load() && std::chrono::steady_clock::now() - launchStartedAt < std::chrono::seconds(150)) {
-            if(info.status>=2 && !info.signaling_url.empty() && !info.session_id.empty() &&
-               !info.media_ip.empty() && info.media_port>0) break;
+        opennow::LogAppLifecycleEvent("CLOUD_SESSION_WAIT_BEGIN","target_ms=2500 timeout=queue_unbounded ready_endpoint_polls=12");
+        int incompleteReadyPolls=0;
+        int transientPollErrors=0;
+        int unknownStatusPolls=0;
+        while(!launchCancelled.load()) {
+            const bool statusReady=(info.status==2 || info.status==3);
+            const bool endpointsReady=!info.signaling_url.empty() && !info.session_id.empty() &&
+                !info.media_ip.empty() && info.media_port>0;
+            if(statusReady && endpointsReady && !info.ads_pending) break;
+
+            if(info.status>3 && info.status!=6)
+                throw std::runtime_error("NVIDIA cerro o aborto la sesion antes de iniciar el stream (estado "+std::to_string(info.status)+").");
+            if(statusReady) {
+                if(++incompleteReadyPolls>=12)
+                    throw std::runtime_error("NVIDIA asigno la sesion, pero no devolvio endpoints WebRTC validos.");
+            } else {
+                incompleteReadyPolls=0;
+            }
+            if(info.status<0) {
+                if(++unknownStatusPolls>=6)
+                    throw std::runtime_error("NVIDIA devolvio un estado de sesion desconocido durante demasiado tiempo.");
+            } else {
+                unknownStatusPolls=0;
+            }
+
             const auto pollWaitStarted=std::chrono::steady_clock::now();
             while(!launchCancelled.load() &&
                   std::chrono::steady_clock::now() - pollWaitStarted < std::chrono::milliseconds(2500))
@@ -4101,28 +6655,47 @@ static int launchSelectedGame(void*) {
             if(launchPollCount.load()==0)
                 opennow::LogAppLifecycleEvent("CLOUD_SESSION_WAIT_COMPLETE",("wait_ms="+std::to_string(waitMs)).c_str());
             const int priorStatus=launchCloudStatus.load();
-            info=client->PollSession(session,info.session_id);
+            try {
+                info=client->PollSession(session,info.session_id);
+                transientPollErrors=0;
+            } catch(const std::exception& ex) {
+                const std::string pollError=ex.what();
+                const bool transientTransport=pollError.find("sceHttpSendRequest failed")!=std::string::npos ||
+                    pollError.find("sceHttpRecvResponse failed")!=std::string::npos;
+                if(!transientTransport || ++transientPollErrors>3) throw;
+                opennow::LogAppLifecycleEvent("CLOUD_SESSION_POLL_RETRY",
+                    ("attempt="+std::to_string(transientPollErrors)+" error="+pollError).c_str());
+                continue;
+            }
             ++launchPollCount;
-            launchCloudStatus=info.status; launchQueuePosition=info.queue_position; launchSeatEtaMs=info.seat_setup_eta_ms;
+            const std::string activeNode = publishLaunchServer(info);
+            const bool nodeSwitched = queueSmoother.Update(info.queue_position, activeNode);
+            launchCloudStatus=info.status;
+            launchRawQueuePosition=queueSmoother.rawQueue;
+            launchQueuePosition=queueSmoother.displayedQueue;
+            launchServerSwitchCount=queueSmoother.serverSwitchCount;
+            launchSeatEtaMs=info.seat_setup_eta_ms;
+            if(nodeSwitched) {
+                const std::string swDet="server="+activeNode+" queue="+std::to_string(info.queue_position)+
+                    " switches="+std::to_string(queueSmoother.serverSwitchCount);
+                opennow::LogAppLifecycleEvent("CLOUD_SESSION_NODE_REASSIGNED",swDet.c_str());
+            }
             const int pollNumber=launchPollCount.load();
-            if(pollNumber==1 || pollNumber%10==0 || info.status!=priorStatus) {
+            if(pollNumber==1 || pollNumber%10==0 || info.status!=priorStatus || nodeSwitched) {
                 const std::string pollDetail="status="+std::to_string(info.status)+" poll="+std::to_string(pollNumber)+
-                    " queue="+std::to_string(info.queue_position)+" wait_ms="+std::to_string(waitMs);
+                    " queue="+std::to_string(queueSmoother.displayedQueue)+" raw_queue="+std::to_string(info.queue_position)+
+                    " server="+activeNode+" ads_pending="+std::to_string(info.ads_pending?1:0)+
+                    " wait_ms="+std::to_string(waitMs);
                 opennow::LogAppLifecycleEvent("CLOUD_SESSION_POLL",pollDetail.c_str());
             }
-            if(info.status==4) throw std::runtime_error("NVIDIA cerro la sesion antes de iniciar el stream.");
         }
         if(launchCancelled.load()) throw std::runtime_error("Inicio de juego cancelado.");
-        if(info.status<2) {
-            throw std::runtime_error("NVIDIA todavia no asigna el equipo (estado "+std::to_string(info.status)+
-                ", cola "+std::to_string(info.queue_position)+"). Cancela o espera y vuelve a intentar.");
+        if((info.status!=2 && info.status!=3) || info.ads_pending) {
+            throw std::runtime_error("NVIDIA no completo la preparacion de la sesion (estado "+std::to_string(info.status)+
+                ", cola "+std::to_string(info.queue_position)+").");
         }
         if(info.signaling_url.empty() || info.session_id.empty() || info.media_ip.empty() || info.media_port<=0) {
-            if(std::chrono::steady_clock::now()-launchStartedAt>=std::chrono::seconds(150)) {
-                throw std::runtime_error("NVIDIA no asigno equipo tras 150 s. Estado " + std::to_string(info.status) +
-                    ", cola " + std::to_string(info.queue_position) + ". Cancela y prueba mas tarde.");
-            }
-            throw std::runtime_error("NVIDIA no devolvio los datos de streaming. Revisa la conexion y disponibilidad del juego.");
+            throw std::runtime_error("NVIDIA no devolvio endpoints WebRTC validos. No se intentara conectar a una direccion RTSP/control.");
         }
         SDL_LockMutex(authMutex); authSession=session; SDL_UnlockMutex(authMutex);
         // Build the potentially allocating copy before taking the UI mutex.
@@ -4131,7 +6704,8 @@ static int launchSelectedGame(void*) {
         opennow::SessionInfo readyInfo=info;
         SDL_LockMutex(launchMutex); pendingGameSession=std::move(readyInfo); launchError[0]='\0'; SDL_UnlockMutex(launchMutex);
         launchState.store(2);
-        launchReadyAt=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        // v1.23: conectar directo al stream al terminar la cola sin pantalla intermedia.
+        launchReadyAt=std::chrono::steady_clock::now();
         opennow::LogAppLifecycleEvent("CLOUD_SESSION_READY");
     } catch(const std::exception& ex) {
         if(client && !createdSessionId.empty()) { try { client->StopSession(session,createdSessionId); } catch(...) {} }
@@ -4146,30 +6720,80 @@ static int launchSelectedGame(void*) {
     }
     return 0;
 }
-static void startSelectedGame() {
-    if(authState.load()!=3 || catalogSelection<0 || catalogSelection>=catalogVisibleCount) return;
-    const int selectedIndex=catalogVisible[catalogSelection];
-    if(selectedIndex<0 || selectedIndex>=catalogCount.load() || !catalogGames[selectedIndex].launchAppId[0]) return;
-    if(launchThread && launchState.load()!=1) { SDL_WaitThread(launchThread,NULL); launchThread=NULL; }
+static void startGameByCatalogIndex(int selectedIndex, int returnPage, bool fromStore) {
+    if(authState.load()!=3) return;
+    const CatalogGame* selGame = lookupCatalogGame(selectedIndex, fromStore);
+    if(!selGame || !selGame->launchAppId[0]) return;
+    if(selGame->linked == 0) {
+        opennow::LogAppLifecycleEvent("GAME_LAUNCH_BLOCKED_NOT_OWNED", selGame->title);
+        return;
+    }
+    if(launchThread && !launchWorkerRunning.load(std::memory_order_acquire)) { SDL_WaitThread(launchThread,NULL); launchThread=NULL; }
     if(launchThread) return;
-    launchAppId=catalogGames[selectedIndex].launchAppId;
-    launchStore=catalogGames[selectedIndex].store;
-    launchTitle=catalogGames[selectedIndex].title;
-    launchCoverUrl=catalogGames[selectedIndex].imageUrl;
+    if(g_activeRecoverableSession && !activeSessionId.empty()) {
+        // v1.19.1: si el usuario pulsa JUGAR en el MISMO juego cuya sesion sigue viva,
+        // reconectar directamente en lugar de enviar DELETE y perder la partida.
+        std::string activeApp;
+        std::string pendingSid;
+        SDL_LockMutex(launchMutex);
+        activeApp = pendingGameSession.app_id.empty() ? launchAppId : pendingGameSession.app_id;
+        pendingSid = pendingGameSession.session_id;
+        SDL_UnlockMutex(launchMutex);
+        if(!activeApp.empty() && activeApp == selGame->launchAppId && !pendingSid.empty()) {
+            opennow::LogAppLifecycleEvent("ACTIVE_SESSION_SAME_GAME_RECONNECT",
+                ("session_id=" + activeSessionId + " app_id=" + activeApp).c_str());
+            g_activeRecoverableSession = false;
+            launchState.store(2);
+            startPreparedStream();
+            return;
+        }
+        leaveStream(true);
+        g_activeRecoverableSession=false;
+    }
+    g_startupAutoRetryCount=0;
+    g_lastLaunchedCatalogIndex=selectedIndex;
+    g_lastLaunchedFromStore=fromStore;
+    g_launchReturnPage=returnPage;
+    launchAppId=selGame->launchAppId;
+    launchStore=selGame->store;
+    launchTitle=selGame->title;
+    launchCoverUrl=selGame->imageUrl;
+    (void)opennow::RecordGamePlayed(launchAppId,launchTitle);
+    const std::string nowIso=opennow::CurrentUtcIsoTimestamp();
+    if(!fromStore && selectedIndex>=0 && selectedIndex<catalogCount.load()) {
+        strncpy(catalogGames[selectedIndex].lastPlayed,nowIso.c_str(),sizeof(catalogGames[selectedIndex].lastPlayed)-1);
+        catalogGames[selectedIndex].lastPlayed[sizeof(catalogGames[selectedIndex].lastPlayed)-1]='\0';
+    } else {
+        const int lc = std::min(catalogCount.load(), 2400);
+        for(int i=0;i<lc;++i) {
+            if(launchAppId == catalogGames[i].launchAppId) {
+                strncpy(catalogGames[i].lastPlayed,nowIso.c_str(),sizeof(catalogGames[i].lastPlayed)-1);
+                catalogGames[i].lastPlayed[sizeof(catalogGames[i].lastPlayed)-1]='\0';
+                break;
+            }
+        }
+    }
+    rebuildLibraryViewGames();
     launchStartedAt=std::chrono::steady_clock::now();
     launchUiLoopEnteredLogged=false; launchUiPadPollLogged=false;
     launchUiDrawBeginLogged=false; launchUiDrawDoneLogged=false;
     launchUiDrawStage=0;
     page=6;
+    markP4nUiDirty();
     opennow::LogAppLifecycleEvent("GAME_LAUNCH_REQUESTED",("store="+launchStore).c_str());
     opennow::trace::StreamEvent("LANZAMIENTO_PEDIDO", ("store="+launchStore).c_str());
     SDL_LockMutex(launchMutex); launchError[0]='\0'; SDL_UnlockMutex(launchMutex);
     launchCancelled.store(false); launchState.store(1);
+    launchWorkerRunning.store(true, std::memory_order_release);
     opennow::LogAppLifecycleEvent("GAME_LAUNCH_WORKER_START","stack=4MiB");
     launchThread=SDL_CreateThreadWithStackSize(
         launchSelectedGame,"gfn-launch",kNetworkWorkerStackSize,NULL);
-    if(!launchThread) { launchState.store(3); SDL_LockMutex(launchMutex); snprintf(launchError,sizeof(launchError),"No se pudo iniciar la tarea de NVIDIA."); SDL_UnlockMutex(launchMutex); }
+    if(!launchThread) { launchWorkerRunning.store(false, std::memory_order_release); launchState.store(3); SDL_LockMutex(launchMutex); snprintf(launchError,sizeof(launchError),"No se pudo iniciar la tarea de NVIDIA."); SDL_UnlockMutex(launchMutex); }
     else opennow::LogAppLifecycleEvent("GAME_LAUNCH_THREAD_CREATED","worker=gfn-launch");
+}
+static void startSelectedGame() {
+    if(authState.load()!=3 || catalogSelection<0 || catalogSelection>=catalogVisibleCount) return;
+    startGameByCatalogIndex(catalogVisible[catalogSelection], page==0 ? 0 : 3);
 }
 struct StreamStartArgs {
     opennow::SessionInfo info;
@@ -4224,6 +6848,7 @@ static void joinAndAdoptStreamWorker(bool waitWhileConnecting=false) {
         if(pendingStream) {
             opennow::WriteStreamStartupStage("stream_ui_adopt_begin");
             activeStream=std::move(pendingStream);
+            activeStream->set_microphone_enabled(micEnabled);
             opennow::TraceAppAction("STREAM_HANDOFF","session_moved_to_ui_owner");
             opennow::WriteStreamStartupStage("stream_ui_adopt_complete");
             opennow::WriteStreamStartupStage("stream_ui_adopted_after_join");
@@ -4246,8 +6871,22 @@ static void startPreparedStream() {
     SDL_LockMutex(authMutex); auth=authSession; SDL_UnlockMutex(authMutex);
     const std::string jwt=auth.tokens.id_token.empty()?auth.tokens.access_token:auth.tokens.id_token;
     if(jwt.empty()) { launchState.store(3); SDL_LockMutex(launchMutex); snprintf(launchError,sizeof(launchError),"La sesion de NVIDIA expiro; inicia sesion otra vez."); SDL_UnlockMutex(launchMutex); return; }
+    g_sessionVerifyGen.fetch_add(1, std::memory_order_acq_rel);
     activeSessionId=info.session_id; activeGameTitle=launchTitle;
+    if (!activeSessionId.empty() && activeSessionId != g_cloudSessionIdTracked) {
+        g_cloudSessionIdTracked = activeSessionId;
+        g_cloudSessionStartedAt = std::chrono::steady_clock::now();
+        g_cloudSessionHadAds = info.ads_pending;
+    }
+    g_streamFrametimeCount = 0;
+    g_streamLastFrameUs = 0;
+    g_touchpadTracker.Reset();
+    g_streamKeyQueue.clear();
+    g_streamKeyStepDown = false;
+    clearStreamShortcutMacros();
+    g_p4nStreamMenuState.confirmEndSession = false;
     streamMenuVisible=false; streamStatsVisible=false; streamMenuChordWasDown=false; streamSuppressInputUntilNeutral=false;
+    resetStreamStatsHudCounters();
     statsLastSampleMs=0; statsVideoKbps=0; statsVideoFps=0; statsDecodeFps=0; statsSwapFps=0;
     streamHealthLogAt=0;
     statsLastDecoded=0; statsLastPresented=0;
@@ -4259,6 +6898,9 @@ static void startPreparedStream() {
 
     // Reset VideoOut handoff state for this streaming session
     g_videoOutHandoffDone = false;
+    ++g_videoOutWatchdogSessionGen;
+    g_lastRumbleSeq = 0;
+    stopPs4PadVibration();
     g_streamColorRangeLogged = false;
     s_lastPresentedGeneration = 0;
     g_streamExitPromptActive = false;
@@ -4276,6 +6918,10 @@ static void startPreparedStream() {
             "motivo=fallo_persistente_previo ruta=SDL reintento=al_reiniciar_la_app");
     }
 
+    // Conservar el fondo de pantalla del juego en g_p4nLaunchBaseCanvas antes de limpiar la cache RAM
+    // para mostrarlo de forma continua sin pantalla intermedia 'Preparando el equipo'.
+    prepareStreamLaunchWallpaper();
+    g_p4nImageCache.ClearRamCache();
     activeStreamStartedAt=std::chrono::steady_clock::now();
     opennow::LogAppLifecycleEvent("STREAM_CONNECT_PRESSED");
 
@@ -4377,7 +7023,12 @@ static void sendGamepadState() {
         }
     }
 
+    uint16_t padMacroMask = 0;
+    const bool padMacroActive = sampleStreamPadMacro(padMacroMask);
     if(inputDevice==1) {
+        if(padMacroActive) {
+            activeStream->send_gamepad_input(0, 1, padMacroMask, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
         if(ps4PadReady) {
             const uint32_t p=ps4PadState.buttons;
             const float lx=calibratedStickValue(ps4PadState.leftStick.x,0,true),ly=calibratedStickValue(ps4PadState.leftStick.y,1,true);
@@ -4426,91 +7077,32 @@ static void sendGamepadState() {
         if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_B)) b|=0x2000;
         if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_X)) b|=0x4000;
         if(SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_Y)) b|=0x8000;
-        if(i==0) {
-            const bool chord=(b&0x8040)==0x8040;
-            const bool forcedChord = chord && (b&0x0010)==0x0010;
-            if(forcedChord) {
-                if(s_forcedExitChordSince == std::chrono::steady_clock::time_point{}) {
-                    s_forcedExitChordSince = std::chrono::steady_clock::now();
-                } else if(std::chrono::steady_clock::now() - s_forcedExitChordSince >= std::chrono::milliseconds(2000)) {
-                    s_forcedExitChordSince = std::chrono::steady_clock::time_point{};
-                    g_streamExitPromptActive = false;
-                    opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                    opennow::LogAppLifecycleEvent("STREAM_EXIT_FORCED_HOTKEY", "source=l3_triangle_options");
-                    leaveStream();
-                    return;
-                }
-            } else if(!ps4PadReady) {
-                s_forcedExitChordSince = std::chrono::steady_clock::time_point{};
-            }
-
-            if(chord && !streamMenuChordWasDown) {
-                if(page==5) {
-                    g_streamExitPromptActive = !g_streamExitPromptActive;
-                    s_menuChordReleasedSinceOpen = false;
-                    if(g_streamExitPromptActive) {
-                        updateVideoOutMenuOverlay();
-                        s_menuActionsPrevButtons = b;
-                    }
-                    opennow::PS4VideoOutRenderer::SetInGameMenuActive(g_streamExitPromptActive);
-                    opennow::LogAppLifecycleEvent(g_streamExitPromptActive ? "STREAM_MENU_OPEN" : "STREAM_MENU_CLOSE",
-                                                  "source=dualshock_l3_triangle");
-                    suppressStreamInputBriefly();
-                } else {
-                    streamMenuVisible=!streamMenuVisible; streamMenuSelection=0;
-                    opennow::LogAppLifecycleEvent("STREAM_MENU_TOGGLE","source=dualshock_l3_triangle");
-                }
-            }
-            if(!chord) {
-                s_menuChordReleasedSinceOpen = true;
-            }
-            streamMenuChordWasDown=chord;
-
-            if(page==5 && g_streamExitPromptActive && s_menuChordReleasedSinceOpen) {
-                const uint16_t menu_edges = b & ~s_menuActionsPrevButtons;
-
-                if(menu_edges & 0x1000) { // [X] Reanudar juego
-                    g_streamExitPromptActive = false;
-                    opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                    opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_RESUME", "source=sdl_cross");
-                    suppressStreamInputBriefly();
-                } else if(menu_edges & 0x2000) { // [O] Salir al catalogo (dejar viva)
-                    g_streamExitPromptActive = false;
-                    opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                    opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_EXIT_CATALOG", "source=sdl_circle keep_alive=1");
-                    leaveStream(false);
-                    return;
-                } else if(menu_edges & 0x8000) { // [Triangulo] Cerrar sesion GFN
-                    g_streamExitPromptActive = false;
-                    opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                    opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_STOP_SESSION", "source=sdl_triangle");
-                    leaveStream(true);
-                    return;
-                }
-            }
-            s_menuActionsPrevButtons = b;
-        }
         const int rawLx=SDL_GameControllerGetAxis(pad,SDL_CONTROLLER_AXIS_LEFTX),rawLy=SDL_GameControllerGetAxis(pad,SDL_CONTROLLER_AXIS_LEFTY);
         const int rawRx=SDL_GameControllerGetAxis(pad,SDL_CONTROLLER_AXIS_RIGHTX),rawRy=SDL_GameControllerGetAxis(pad,SDL_CONTROLLER_AXIS_RIGHTY);
         const float lx=i==0?calibratedStickValue(rawLx,0,false):rawLx/32767.0f;
         const float ly=i==0?calibratedStickValue(rawLy,1,false):rawLy/32767.0f;
         const float rx=i==0?calibratedStickValue(rawRx,2,false):rawRx/32767.0f;
         const float ry=i==0?calibratedStickValue(rawRy,3,false):rawRy/32767.0f;
+        if(i==0) {
+            if(processInGamePadMenuAndGestures(b, lx, ly, nullptr, "dualshock_l3_triangle")) return;
+        }
         const int rawLt=SDL_GameControllerGetAxis(pad,SDL_CONTROLLER_AXIS_TRIGGERLEFT),rawRt=SDL_GameControllerGetAxis(pad,SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
         const uint8_t lt=i==0?calibratedTriggerValue(rawLt,0,false):static_cast<uint8_t>(std::clamp((rawLt+32768)*255/65535,0,255));
         const uint8_t rt=i==0?calibratedTriggerValue(rawRt,1,false):static_cast<uint8_t>(std::clamp((rawRt+32768)*255/65535,0,255));
-        // Consume only the actual local shortcut chord; send either button normally otherwise.
         if(streamMenuChordWasDown) b=static_cast<uint16_t>(b&~0x8040);
         if(i==0 && streamSuppressInputUntilNeutral && b==0 && lt==0 && rt==0 &&
            fabsf(lx)<0.08f && fabsf(ly)<0.08f && fabsf(rx)<0.08f && fabsf(ry)<0.08f)
             streamSuppressInputUntilNeutral=false;
-        const bool blockInput=streamMenuVisible || streamSuppressInputUntilNeutral;
-        if(blockInput) b=0;
-        else if(g_streamExitPromptActive) b=static_cast<uint16_t>(b&~(0x1000|0x2000|0x4000|0x8000));
-        activeStream->send_gamepad_input(static_cast<uint8_t>(i),1,b,
-            blockInput?0:lt,blockInput?0:rt,
-            blockInput?0.0f:lx,blockInput?0.0f:ly,
-            blockInput?0.0f:rx,blockInput?0.0f:ry);
+        const bool blockInput=g_streamExitPromptActive || streamMenuVisible || g_streamImeOpen || g_virtualKeyboardOpen || streamSuppressInputUntilNeutral;
+        if(i==0 && padMacroActive) {
+            activeStream->send_gamepad_input(0,1,padMacroMask,0,0,0.0f,0.0f,0.0f,0.0f);
+        } else {
+            if(blockInput) b=0;
+            activeStream->send_gamepad_input(static_cast<uint8_t>(i),1,b,
+                blockInput?0:lt,blockInput?0:rt,
+                blockInput?0.0f:lx,blockInput?0.0f:ly,
+                blockInput?0.0f:rx,blockInput?0.0f:ry);
+        }
     }
     for(int i=0;i<8;++i) {
         SDL_Joystick* pad=genericJoysticks[i];
@@ -4518,95 +7110,40 @@ static void sendGamepadState() {
         OrbisPadData freshPs4{};
         const bool useFreshPs4=i==0 && readFreshSdlPs4State(pad,freshPs4);
         uint16_t b=0;
-        const Uint8 hat=SDL_JoystickNumHats(pad)>0?SDL_JoystickGetHat(pad,0):0;
-        if((hat&SDL_HAT_UP) || (SDL_JoystickNumButtons(pad)>13 && SDL_JoystickGetButton(pad,13))) b|=0x0001;
-        if((hat&SDL_HAT_DOWN) || (SDL_JoystickNumButtons(pad)>14 && SDL_JoystickGetButton(pad,14))) b|=0x0002;
-        if((hat&SDL_HAT_LEFT) || (SDL_JoystickNumButtons(pad)>15 && SDL_JoystickGetButton(pad,15))) b|=0x0004;
-        if((hat&SDL_HAT_RIGHT) || (SDL_JoystickNumButtons(pad)>16 && SDL_JoystickGetButton(pad,16))) b|=0x0008;
-        if(SDL_JoystickNumButtons(pad)>11 && SDL_JoystickGetButton(pad,11)) b|=0x0040;
-        if(SDL_JoystickNumButtons(pad)>12 && SDL_JoystickGetButton(pad,12)) b|=0x0080;
-        if(SDL_JoystickNumButtons(pad)>4 && SDL_JoystickGetButton(pad,4)) b|=0x0100;
-        if(SDL_JoystickNumButtons(pad)>5 && SDL_JoystickGetButton(pad,5)) b|=0x0200;
-        if(SDL_JoystickNumButtons(pad)>9 && SDL_JoystickGetButton(pad,9)) b|=0x0010;
-        if(SDL_JoystickNumButtons(pad)>17 && SDL_JoystickGetButton(pad,17)) b|=0x0020;
-        if(SDL_JoystickNumButtons(pad)>0 && SDL_JoystickGetButton(pad,0)) b|=0x1000;
-        if(SDL_JoystickNumButtons(pad)>1 && SDL_JoystickGetButton(pad,1)) b|=0x2000;
-        if(SDL_JoystickNumButtons(pad)>2 && SDL_JoystickGetButton(pad,2)) b|=0x4000;
-        if(SDL_JoystickNumButtons(pad)>3 && SDL_JoystickGetButton(pad,3)) b|=0x8000;
-        if(i==0) {
-            const bool chord=(b&0x8040)==0x8040;
-            const bool forcedChord = chord && (b&0x0010)==0x0010;
-            if(forcedChord) {
-                if(s_forcedExitChordSince == std::chrono::steady_clock::time_point{}) {
-                    s_forcedExitChordSince = std::chrono::steady_clock::now();
-                } else if(std::chrono::steady_clock::now() - s_forcedExitChordSince >= std::chrono::milliseconds(2000)) {
-                    s_forcedExitChordSince = std::chrono::steady_clock::time_point{};
-                    g_streamExitPromptActive = false;
-                    opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                    opennow::LogAppLifecycleEvent("STREAM_EXIT_FORCED_HOTKEY", "source=l3_triangle_options");
-                    leaveStream();
-                    return;
-                }
-            } else if(!ps4PadReady) {
-                s_forcedExitChordSince = std::chrono::steady_clock::time_point{};
-            }
-
-            if(chord && !streamMenuChordWasDown) {
-                if(page==5) {
-                    const bool opening = !g_streamExitPromptActive;
-                    g_streamExitPromptActive = !g_streamExitPromptActive;
-                    s_menuChordReleasedSinceOpen = false;
-                    if(g_streamExitPromptActive) {
-                        updateVideoOutMenuOverlay();
-                        s_menuActionsPrevButtons = b;
-                    } else {
-                        // Closing with the same chord must re-arm the action edge
-                        // detector, otherwise the next menu open sees stale edges
-                        // and the following button press is swallowed.
-                        s_menuActionsPrevButtons = 0;
-                    }
-                    opennow::PS4VideoOutRenderer::SetInGameMenuActive(g_streamExitPromptActive);
-                    opennow::LogAppLifecycleEvent(g_streamExitPromptActive ? "STREAM_MENU_OPEN" : "STREAM_MENU_CLOSE",
-                                                  "source=joystick_l3_triangle");
-                    // Suppress input only while OPENING. Suppressing on close left
-                    // the game unresponsive right when the player wanted to resume,
-                    // which the user described as the game "pausing".
-                    if(opening) suppressStreamInputBriefly();
-                } else {
-                    streamMenuVisible=!streamMenuVisible; streamMenuSelection=0;
-                    opennow::LogAppLifecycleEvent("STREAM_MENU_TOGGLE","source=joystick_l3_triangle");
-                }
-            }
-            if(!chord) {
-                s_menuChordReleasedSinceOpen = true;
-            }
-            streamMenuChordWasDown=chord;
-
-            if(page==5 && g_streamExitPromptActive && s_menuChordReleasedSinceOpen) {
-                const uint16_t menu_edges = b & ~s_menuActionsPrevButtons;
-                s_menuActionsPrevButtons = b;
-
-                if(menu_edges & 0x1000) { // [X] Reanudar
-                    g_streamExitPromptActive = false;
-                    opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                    opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_RESUME", "source=joystick_cross");
-                    suppressStreamInputBriefly();
-                } else if(menu_edges & 0x2000) { // [O] Salir al catalogo
-                    g_streamExitPromptActive = false;
-                    opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                    opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_EXIT_CATALOG", "source=joystick_circle keep_alive=1");
-                    leaveStream(false);
-                    return;
-                } else if(menu_edges & 0x8000) { // [Triangulo] Cerrar sesion GFN
-                    g_streamExitPromptActive = false;
-                    opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                    opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_STOP_SESSION", "source=joystick_triangle");
-                    leaveStream(true);
-                    return;
-                }
-            } else {
-                s_menuActionsPrevButtons = b;
-            }
+        if(useFreshPs4) {
+            // v1.26.3: lectura atomica completa (botones + cruceta + sticks + gatillos) desde scePadReadState
+            // para evitar desincronizaciones al pulsar botones mientras se mueve la camara.
+            const uint32_t p=freshPs4.buttons;
+            if(p&ORBIS_PAD_BUTTON_UP) b|=0x0001;
+            if(p&ORBIS_PAD_BUTTON_DOWN) b|=0x0002;
+            if(p&ORBIS_PAD_BUTTON_LEFT) b|=0x0004;
+            if(p&ORBIS_PAD_BUTTON_RIGHT) b|=0x0008;
+            if(p&ORBIS_PAD_BUTTON_L3) b|=0x0040;
+            if(p&ORBIS_PAD_BUTTON_R3) b|=0x0080;
+            if(p&ORBIS_PAD_BUTTON_L1) b|=0x0100;
+            if(p&ORBIS_PAD_BUTTON_R1) b|=0x0200;
+            if(p&ORBIS_PAD_BUTTON_OPTIONS) b|=0x0010;
+            if(p&ORBIS_PAD_BUTTON_TOUCH_PAD) b|=0x0020;
+            if(p&ORBIS_PAD_BUTTON_CROSS) b|=0x1000;
+            if(p&ORBIS_PAD_BUTTON_CIRCLE) b|=0x2000;
+            if(p&ORBIS_PAD_BUTTON_SQUARE) b|=0x4000;
+            if(p&ORBIS_PAD_BUTTON_TRIANGLE) b|=0x8000;
+        } else {
+            const Uint8 hat=SDL_JoystickNumHats(pad)>0?SDL_JoystickGetHat(pad,0):0;
+            if((hat&SDL_HAT_UP) || (SDL_JoystickNumButtons(pad)>13 && SDL_JoystickGetButton(pad,13))) b|=0x0001;
+            if((hat&SDL_HAT_DOWN) || (SDL_JoystickNumButtons(pad)>14 && SDL_JoystickGetButton(pad,14))) b|=0x0002;
+            if((hat&SDL_HAT_LEFT) || (SDL_JoystickNumButtons(pad)>15 && SDL_JoystickGetButton(pad,15))) b|=0x0004;
+            if((hat&SDL_HAT_RIGHT) || (SDL_JoystickNumButtons(pad)>16 && SDL_JoystickGetButton(pad,16))) b|=0x0008;
+            if(SDL_JoystickNumButtons(pad)>11 && SDL_JoystickGetButton(pad,11)) b|=0x0040;
+            if(SDL_JoystickNumButtons(pad)>12 && SDL_JoystickGetButton(pad,12)) b|=0x0080;
+            if(SDL_JoystickNumButtons(pad)>4 && SDL_JoystickGetButton(pad,4)) b|=0x0100;
+            if(SDL_JoystickNumButtons(pad)>5 && SDL_JoystickGetButton(pad,5)) b|=0x0200;
+            if(SDL_JoystickNumButtons(pad)>9 && SDL_JoystickGetButton(pad,9)) b|=0x0010;
+            if(SDL_JoystickNumButtons(pad)>17 && SDL_JoystickGetButton(pad,17)) b|=0x0020;
+            if(SDL_JoystickNumButtons(pad)>0 && SDL_JoystickGetButton(pad,0)) b|=0x1000;
+            if(SDL_JoystickNumButtons(pad)>1 && SDL_JoystickGetButton(pad,1)) b|=0x2000;
+            if(SDL_JoystickNumButtons(pad)>2 && SDL_JoystickGetButton(pad,2)) b|=0x4000;
+            if(SDL_JoystickNumButtons(pad)>3 && SDL_JoystickGetButton(pad,3)) b|=0x8000;
         }
         auto axis=[&](int n)->float {
             if(useFreshPs4) {
@@ -4618,6 +7155,9 @@ static void sendGamepadState() {
             const int raw=SDL_JoystickGetAxis(pad,mapped);
             return i==0?calibratedStickValue(raw,n,false):std::clamp(raw/32767.0f,-1.0f,1.0f);
         };
+        if(i==0) {
+            if(processInGamePadMenuAndGestures(b, axis(0), axis(1), useFreshPs4 ? &freshPs4 : nullptr, "joystick_l3_triangle")) return;
+        }
         const int triggerAxisL=genericTriggerAxis(0),triggerAxisR=genericTriggerAxis(1);
         const int16_t ta=useFreshPs4?freshPs4.analogButtons.l2:(SDL_JoystickNumAxes(pad)>triggerAxisL?SDL_JoystickGetAxis(pad,triggerAxisL):0);
         const int16_t tb=useFreshPs4?freshPs4.analogButtons.r2:(SDL_JoystickNumAxes(pad)>triggerAxisR?SDL_JoystickGetAxis(pad,triggerAxisR):0);
@@ -4631,13 +7171,74 @@ static void sendGamepadState() {
         if(i==0 && streamSuppressInputUntilNeutral && b==0 && lt==0 && rt==0 &&
            fabsf(axis(0))<0.08f && fabsf(axis(1))<0.08f && fabsf(axis(2))<0.08f && fabsf(axis(3))<0.08f)
             streamSuppressInputUntilNeutral=false;
-        const bool blockInput=streamMenuVisible || streamSuppressInputUntilNeutral;
-        if(blockInput) b=0;
-        else if(g_streamExitPromptActive) b=static_cast<uint16_t>(b&~(0x1000|0x2000|0x4000|0x8000));
-        activeStream->send_gamepad_input(static_cast<uint8_t>(i),1,b,
-            blockInput?0:lt,blockInput?0:rt,
-            blockInput?0.0f:axis(0),blockInput?0.0f:axis(1),
-            blockInput?0.0f:axis(2),blockInput?0.0f:axis(3));
+        const bool blockInput=g_streamExitPromptActive || streamMenuVisible || g_streamImeOpen || g_virtualKeyboardOpen || streamSuppressInputUntilNeutral;
+        if(i==0 && useFreshPs4 && g_p4nStreamMenuState.touchpadMode==p4n::ui::TouchpadMode::Mouse) {
+            const bool touchDown=(freshPs4.buttons & ORBIS_PAD_BUTTON_TOUCH_PAD)!=0;
+            const bool touchActive=freshPs4.touch.fingers>0;
+            if(touchActive) {
+                if(touchpadMouseActive && !blockInput && (b & 0x0010)==0) {
+                    const int dx=std::clamp((static_cast<int>(freshPs4.touch.touch[0].x)-touchpadLastX)/4,-320,320);
+                    const int dy=std::clamp((static_cast<int>(freshPs4.touch.touch[0].y)-touchpadLastY)/4,-240,240);
+                    if(dx||dy) activeStream->send_mouse_move(static_cast<int16_t>(dx),static_cast<int16_t>(dy));
+                }
+                touchpadLastX=freshPs4.touch.touch[0].x; touchpadLastY=freshPs4.touch.touch[0].y;
+            }
+            if(touchDown!=touchpadMousePressed) {
+                if(!blockInput || !touchDown) activeStream->send_mouse_left_button(touchDown);
+                touchpadMousePressed=touchDown;
+            }
+            touchpadMouseActive=touchActive;
+        } else if(i==0 && useFreshPs4) {
+            touchpadMouseActive=false;
+            if(touchpadMousePressed) { activeStream->send_mouse_left_button(false); touchpadMousePressed=false; }
+        }
+        float outRx = blockInput ? 0.0f : axis(2);
+        float outRy = blockInput ? 0.0f : axis(3);
+        if (i == 0 && useFreshPs4) {
+            const int32_t h = resolvePs4PadVibrationHandle();
+            if (g_gyroConfig.enabled && h >= 0) ensurePs4MotionSensorEnabled(h);
+            const uint64_t nowUs = now_input_us;
+            const float dtSec = (g_gyroLastSampleUs > 0 && nowUs > g_gyroLastSampleUs)
+                                    ? static_cast<float>(nowUs - g_gyroLastSampleUs) / 1000000.0f
+                                    : 0.008f;
+            g_gyroLastSampleUs = nowUs;
+            const bool gyroHeld = !blockInput && !padMacroActive &&
+                                  p4n::gyro::IsGyroButtonHeld(g_gyroConfig.button, freshPs4.buttons,
+                                                              freshPs4.analogButtons.l2, freshPs4.analogButtons.r2);
+            // v1.26.11: En OpenOrbis pad.h, pad.acell (0x28) = angularVelocity (rad/s) y pad.vel (0x1C) = acceleration (G).
+            const float accelVec[3] = {freshPs4.vel.x, freshPs4.vel.y, freshPs4.vel.z};
+            const auto gOut = p4n::gyro::ProcessGyroSample(
+                g_gyroConfig, g_gyroFilter, freshPs4.acell.x, freshPs4.acell.y, freshPs4.acell.z,
+                dtSec, gyroHeld, outRx, outRy, accelVec);
+            if (gOut.active) {
+                static bool s_gyroFirstActiveLogged = false;
+                if (!s_gyroFirstActiveLogged) {
+                    s_gyroFirstActiveLogged = true;
+                    char gdet[200];
+                    std::snprintf(gdet, sizeof(gdet),
+                                  "src=sdl_fresh dt=%.4f gyro=%.3f,%.3f,%.3f accel=%.2f,%.2f,%.2f out_r=%.3f,%.3f mouse=%d,%d",
+                                  dtSec, freshPs4.acell.x, freshPs4.acell.y, freshPs4.acell.z,
+                                  accelVec[0], accelVec[1], accelVec[2],
+                                  gOut.outRx, gOut.outRy, static_cast<int>(gOut.mouseDx), static_cast<int>(gOut.mouseDy));
+                    opennow::LogAppLifecycleEvent("GYRO_FIRST_ACTIVE_SAMPLE", gdet);
+                }
+            }
+            outRx = gOut.outRx;
+            outRy = gOut.outRy;
+            if (gOut.active && g_gyroConfig.outputMode == p4n::gyro::GyroOutputMode::Mouse &&
+                (gOut.mouseDx != 0 || gOut.mouseDy != 0)) {
+                activeStream->send_mouse_move(gOut.mouseDx, gOut.mouseDy);
+            }
+        }
+        if(i==0 && padMacroActive) {
+            activeStream->send_gamepad_input(0,1,padMacroMask,0,0,0.0f,0.0f,0.0f,0.0f);
+        } else {
+            if(blockInput) b=0;
+            activeStream->send_gamepad_input(static_cast<uint8_t>(i),1,b,
+                blockInput?0:lt,blockInput?0:rt,
+                blockInput?0.0f:axis(0),blockInput?0.0f:axis(1),
+                outRx,outRy);
+        }
     }
     if(ps4PadReady) {
         const uint32_t p=ps4PadState.buttons;
@@ -4663,26 +7264,59 @@ static void sendGamepadState() {
         const uint8_t lt=calibratedTriggerValue(ps4PadState.analogButtons.l2,0,true),rt=calibratedTriggerValue(ps4PadState.analogButtons.r2,1,true);
         if(streamSuppressInputUntilNeutral && b==0 && lt==0 && rt==0 && fabsf(lx)<0.08f && fabsf(ly)<0.08f && fabsf(rx)<0.08f && fabsf(ry)<0.08f)
             streamSuppressInputUntilNeutral=false;
-        const bool blockInput=streamMenuVisible||streamSuppressInputUntilNeutral;
-        const bool touchDown=(p&ORBIS_PAD_BUTTON_TOUCH_PAD)!=0;
-        const bool touchActive=ps4PadState.touch.fingers>0;
-        if(touchActive) {
-            if(touchpadMouseActive && !blockInput) {
-                const int dx=std::clamp((static_cast<int>(ps4PadState.touch.touch[0].x)-touchpadLastX)/4,-320,320);
-                const int dy=std::clamp((static_cast<int>(ps4PadState.touch.touch[0].y)-touchpadLastY)/4,-240,240);
-                if(dx||dy) activeStream->send_mouse_move(static_cast<int16_t>(dx),static_cast<int16_t>(dy));
+        if(processInGamePadMenuAndGestures(b, lx, ly, &ps4PadState, "scePad_l3_triangle")) return;
+        const bool blockInput=g_streamExitPromptActive||streamMenuVisible||g_streamImeOpen||g_virtualKeyboardOpen||streamSuppressInputUntilNeutral;
+        if(g_p4nStreamMenuState.touchpadMode==p4n::ui::TouchpadMode::Mouse) {
+            const bool touchDown=(p&ORBIS_PAD_BUTTON_TOUCH_PAD)!=0;
+            const bool touchActive=ps4PadState.touch.fingers>0;
+            if(touchActive) {
+                if(touchpadMouseActive && !blockInput && (p & ORBIS_PAD_BUTTON_OPTIONS)==0) {
+                    const int dx=std::clamp((static_cast<int>(ps4PadState.touch.touch[0].x)-touchpadLastX)/4,-320,320);
+                    const int dy=std::clamp((static_cast<int>(ps4PadState.touch.touch[0].y)-touchpadLastY)/4,-240,240);
+                    if(dx||dy) activeStream->send_mouse_move(static_cast<int16_t>(dx),static_cast<int16_t>(dy));
+                }
+                touchpadLastX=ps4PadState.touch.touch[0].x; touchpadLastY=ps4PadState.touch.touch[0].y;
             }
-            touchpadLastX=ps4PadState.touch.touch[0].x; touchpadLastY=ps4PadState.touch.touch[0].y;
+            if(touchDown!=touchpadMousePressed) {
+                if(!blockInput || !touchDown) activeStream->send_mouse_left_button(touchDown);
+                touchpadMousePressed=touchDown;
+            }
+            touchpadMouseActive=touchActive;
+        } else {
+            touchpadMouseActive=false;
+            if(touchpadMousePressed) { activeStream->send_mouse_left_button(false); touchpadMousePressed=false; }
         }
-        if(touchDown!=touchpadMousePressed) {
-            if(!blockInput || !touchDown) activeStream->send_mouse_left_button(touchDown);
-            touchpadMousePressed=touchDown;
+        float outRx = blockInput ? 0.0f : rx;
+        float outRy = blockInput ? 0.0f : ry;
+        {
+            if (g_gyroConfig.enabled && ps4PadHandle >= 0) ensurePs4MotionSensorEnabled(ps4PadHandle);
+            const uint64_t nowUs = now_input_us;
+            const float dtSec = (g_gyroLastSampleUs > 0 && nowUs > g_gyroLastSampleUs)
+                                    ? static_cast<float>(nowUs - g_gyroLastSampleUs) / 1000000.0f
+                                    : 0.008f;
+            g_gyroLastSampleUs = nowUs;
+            const bool gyroHeld = !blockInput && !padMacroActive &&
+                                  p4n::gyro::IsGyroButtonHeld(g_gyroConfig.button, ps4PadState.buttons,
+                                                              ps4PadState.analogButtons.l2, ps4PadState.analogButtons.r2);
+            // v1.26.11: En OpenOrbis pad.h, pad.acell (0x28) = angularVelocity (rad/s) y pad.vel (0x1C) = acceleration (G).
+            const float accelVec[3] = {ps4PadState.vel.x, ps4PadState.vel.y, ps4PadState.vel.z};
+            const auto gOut = p4n::gyro::ProcessGyroSample(
+                g_gyroConfig, g_gyroFilter, ps4PadState.acell.x, ps4PadState.acell.y, ps4PadState.acell.z,
+                dtSec, gyroHeld, outRx, outRy, accelVec);
+            outRx = gOut.outRx;
+            outRy = gOut.outRy;
+            if (gOut.active && g_gyroConfig.outputMode == p4n::gyro::GyroOutputMode::Mouse &&
+                (gOut.mouseDx != 0 || gOut.mouseDy != 0)) {
+                activeStream->send_mouse_move(gOut.mouseDx, gOut.mouseDy);
+            }
         }
-        touchpadMouseActive=touchActive;
-        if(blockInput) b=0;
-        else if(g_streamExitPromptActive) b=static_cast<uint16_t>(b&~(0x1000|0x2000|0x4000|0x8000));
-        activeStream->send_gamepad_input(0,1,b,blockInput?0:lt,blockInput?0:rt,
-            blockInput?0.0f:lx,blockInput?0.0f:ly,blockInput?0.0f:rx,blockInput?0.0f:ry);
+        if(padMacroActive) {
+            activeStream->send_gamepad_input(0,1,padMacroMask,0,0,0.0f,0.0f,0.0f,0.0f);
+        } else {
+            if(blockInput) b=0;
+            activeStream->send_gamepad_input(0,1,b,blockInput?0:lt,blockInput?0:rt,
+                blockInput?0.0f:lx,blockInput?0.0f:ly,outRx,outRy);
+        }
     }
 }
 struct StopSessionArgs { opennow::AuthSession auth; std::string session_id; };
@@ -4691,10 +7325,192 @@ static int stopCloudSession(void* opaque) {
     try { opennow::GfnClient client; client.StopSession(args->auth,args->session_id); } catch(...) {}
     return 0;
 }
+struct VerifySessionArgs {
+    opennow::AuthSession auth;
+    std::string session_id;
+    uint64_t generation = 0;
+};
+static int verifyRecoverableSessionWorker(void* opaque) {
+    std::unique_ptr<VerifySessionArgs> args(static_cast<VerifySessionArgs*>(opaque));
+    // Pausa breve (600 ms en tramos de 50 ms) para dar margen a CloudMatch a reflejar un
+    // cierre real y abortar al instante si el usuario pulsa Reconectar o cambia de juego.
+    for(int step = 0; step < 12; ++step) {
+        if(g_sessionVerifyGen.load(std::memory_order_acquire) != args->generation) {
+            g_sessionVerifyState.store(0, std::memory_order_release);
+            return 0;
+        }
+        sceKernelUsleep(50 * 1000);
+    }
+    if(g_sessionVerifyGen.load(std::memory_order_acquire) != args->generation) {
+        g_sessionVerifyState.store(0, std::memory_order_release);
+        return 0;
+    }
+    try {
+        opennow::GfnClient client;
+        opennow::AuthSession session = args->auth;
+        bool foundAlive = false;
+        bool directConfirmedEnded = false;
+        bool directTransportError = false;
+        opennow::SessionInfo updatedInfo{};
+
+        // v1.22.2: consultar primero directamente el nodo real (controlBase, p. ej. np-atl-04)
+        // donde NVIDIA alojo la sesion mediante PollSession antes de asumir que termino.
+        try {
+            const auto polled = client.PollSession(session, args->session_id);
+            if(g_sessionVerifyGen.load(std::memory_order_acquire) != args->generation) {
+                g_sessionVerifyState.store(0, std::memory_order_release);
+                return 0;
+            }
+            const bool statusAlive = (polled.status == 1 || polled.status == 2 || polled.status == 3);
+            const bool isWsSig = (polled.signaling_url.rfind("wss://", 0) == 0 ||
+                                  polled.signaling_url.rfind("ws://", 0) == 0);
+            const bool hasEp = isWsSig && !polled.media_ip.empty() && polled.media_port > 0;
+            if(statusAlive && (polled.status == 1 || hasEp)) {
+                foundAlive = true;
+                updatedInfo = polled;
+                opennow::LogAppLifecycleEvent("CLOUD_SESSION_VERIFY_DIRECT_ALIVE",
+                    ("session_id=" + args->session_id + " status=" + std::to_string(polled.status) +
+                     " base=" + polled.streaming_base_url).c_str());
+            } else {
+                directConfirmedEnded = true;
+                opennow::LogAppLifecycleEvent("CLOUD_SESSION_VERIFY_DIRECT_ENDED",
+                    ("session_id=" + args->session_id + " status=" + std::to_string(polled.status) +
+                     " base=" + polled.streaming_base_url).c_str());
+            }
+        } catch(const std::exception& pollEx) {
+            const std::string pmsg = pollEx.what();
+            opennow::LogAppLifecycleEvent("CLOUD_SESSION_VERIFY_DIRECT_ERR", pmsg.c_str());
+            if(pmsg.find("sceHttp") != std::string::npos || pmsg.find("timed out") != std::string::npos) {
+                directTransportError = true;
+            } else if(pmsg.find("404") != std::string::npos || pmsg.find("NOT_FOUND") != std::string::npos) {
+                directConfirmedEnded = true;
+            }
+        }
+
+        if(!foundAlive && !directConfirmedEnded) {
+            const auto activeList = client.FetchActiveSessions(session);
+            if(g_sessionVerifyGen.load(std::memory_order_acquire) != args->generation) {
+                g_sessionVerifyState.store(0, std::memory_order_release);
+                return 0;
+            }
+            for(const auto& s : activeList) {
+                if(s.session_id != args->session_id) continue;
+                const bool statusAlive = (s.status == 1 || s.status == 2 || s.status == 3);
+                const bool isWsSig = (s.signaling_url.rfind("wss://", 0) == 0 ||
+                                      s.signaling_url.rfind("ws://", 0) == 0);
+                const bool hasEp = isWsSig && !s.media_ip.empty() && s.media_port > 0;
+                if(statusAlive && (s.status == 1 || hasEp)) {
+                    foundAlive = true;
+                    updatedInfo = s;
+                    break;
+                }
+            }
+        }
+
+        if(foundAlive) {
+            SDL_LockMutex(launchMutex);
+            g_sessionVerifyInfo = std::move(updatedInfo);
+            g_sessionVerifyTargetId = args->session_id;
+            SDL_UnlockMutex(launchMutex);
+            g_sessionVerifyState.store(2, std::memory_order_release);
+        } else if(directTransportError) {
+            g_sessionVerifyState.store(4, std::memory_order_release);
+        } else {
+            SDL_LockMutex(launchMutex);
+            g_sessionVerifyTargetId = args->session_id;
+            SDL_UnlockMutex(launchMutex);
+            g_sessionVerifyState.store(3, std::memory_order_release);
+        }
+    } catch(const std::exception& ex) {
+        if(g_sessionVerifyGen.load(std::memory_order_acquire) == args->generation) {
+            opennow::LogAppLifecycleEvent("CLOUD_SESSION_VERIFY_ERROR", ex.what());
+            g_sessionVerifyState.store(4, std::memory_order_release);
+        }
+    } catch(...) {
+        if(g_sessionVerifyGen.load(std::memory_order_acquire) == args->generation) {
+            opennow::LogAppLifecycleEvent("CLOUD_SESSION_VERIFY_ERROR", "exception=unknown");
+            g_sessionVerifyState.store(4, std::memory_order_release);
+        }
+    }
+    return 0;
+}
+static void startRecoverableSessionVerify(const char* reason) {
+    if(g_sessionVerifyThread && g_sessionVerifyState.load(std::memory_order_acquire) != 1) {
+        SDL_WaitThread(g_sessionVerifyThread, NULL);
+        g_sessionVerifyThread = nullptr;
+    }
+    if(g_sessionVerifyThread) return;
+    if(!g_activeRecoverableSession || activeSessionId.empty() || authState.load() != 3) return;
+    const uint64_t gen = g_sessionVerifyGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    g_sessionVerifyState.store(1, std::memory_order_release);
+    auto* args = new VerifySessionArgs();
+    SDL_LockMutex(authMutex); args->auth = authSession; SDL_UnlockMutex(authMutex);
+    args->session_id = activeSessionId;
+    args->generation = gen;
+    char det[192];
+    std::snprintf(det, sizeof(det), "session_id=%.64s reason=%.64s",
+                  activeSessionId.c_str(), reason ? reason : "peer_drop");
+    opennow::LogAppLifecycleEvent("CLOUD_SESSION_VERIFY_BEGIN", det);
+    g_sessionVerifyThread = SDL_CreateThreadWithStackSize(
+        verifyRecoverableSessionWorker, "gfn-sess-verify", kNetworkWorkerStackSize, args);
+    if(!g_sessionVerifyThread) {
+        delete args;
+        g_sessionVerifyState.store(0, std::memory_order_release);
+        opennow::LogAppLifecycleEvent("CLOUD_SESSION_VERIFY_ERROR", "reason=thread_create");
+    }
+}
+static void pollRecoverableSessionVerify() {
+    const int st = g_sessionVerifyState.load(std::memory_order_acquire);
+    if(st == 1) return;
+    if(g_sessionVerifyThread) {
+        SDL_WaitThread(g_sessionVerifyThread, NULL);
+        g_sessionVerifyThread = nullptr;
+    }
+    if(st == 0) return;
+    g_sessionVerifyState.store(0, std::memory_order_release);
+    if(hasPublishedStream() || streamStartState.load(std::memory_order_acquire) != 0 ||
+       launchState.load() != 0 || !g_activeRecoverableSession || activeSessionId.empty()) {
+        return;
+    }
+    std::string targetId;
+    opennow::SessionInfo freshInfo{};
+    SDL_LockMutex(launchMutex);
+    targetId = g_sessionVerifyTargetId;
+    if(st == 2) freshInfo = g_sessionVerifyInfo;
+    SDL_UnlockMutex(launchMutex);
+    if(targetId != activeSessionId) return;
+    if(st == 2) {
+        if(!freshInfo.session_id.empty() && !freshInfo.signaling_url.empty() &&
+           !freshInfo.media_ip.empty() && freshInfo.media_port > 0) {
+            SDL_LockMutex(launchMutex);
+            pendingGameSession = std::move(freshInfo);
+            SDL_UnlockMutex(launchMutex);
+        }
+        opennow::LogAppLifecycleEvent("CLOUD_SESSION_VERIFY_ALIVE",
+            ("session_id=" + activeSessionId + " banner=kept").c_str());
+        markP4nUiDirty();
+    } else if(st == 3) {
+        opennow::LogAppLifecycleEvent("CLOUD_SESSION_VERIFY_ENDED",
+            ("session_id=" + activeSessionId + " banner=cleared").c_str());
+        g_activeRecoverableSession = false;
+        activeSessionId.clear();
+        SDL_LockMutex(launchMutex);
+        pendingGameSession.session_id.clear();
+        SDL_UnlockMutex(launchMutex);
+        markP4nUiDirty();
+    } else if(st == 4) {
+        // Fallo de red transitorio al consultar CloudMatch: conservar banner para no perder la sesion.
+        opennow::LogAppLifecycleEvent("CLOUD_SESSION_VERIFY_KEEP_ON_ERROR",
+            ("session_id=" + activeSessionId).c_str());
+    }
+}
 static void cancelPreparedLaunch() {
     if(launchState.load()==1) {
+        // v1.26.0: cancelacion instantanea en UI; el hilo gfn-launch aborta y envia STOP en segundo plano.
         launchCancelled.store(true);
-        opennow::LogAppLifecycleEvent("GAME_LAUNCH_CANCEL_REQUESTED","source=full_screen_load");
+        opennow::LogAppLifecycleEvent("GAME_LAUNCH_CANCEL_REQUESTED","source=full_screen_load instant_ui=1");
+        page=g_launchReturnPage;
+        markP4nUiDirty();
         return;
     }
     if(launchState.load()==2) {
@@ -4709,9 +7525,11 @@ static void cancelPreparedLaunch() {
         opennow::LogAppLifecycleEvent("CLOUD_SESSION_STOP_REQUESTED","source=full_screen_load");
     }
     launchState.store(0);
-    page=3;
+    page=g_launchReturnPage;
+    markP4nUiDirty();
 }
 static void leaveStream(bool close_cloud_session) {
+    stopPs4PadVibration();
     // Al salir de la partida se DEVUELVE el hilo principal a su prioridad original. Si no, los menus
     // seguirian con prioridad alta y le quitarian CPU a la red sin ninguna ganancia (el motivo de
     // subirla es la contencion con el decodificador, que deja de existir al cerrar la sesion).
@@ -4733,13 +7551,22 @@ static void leaveStream(bool close_cloud_session) {
     g_videoOutHandoffDone = false;
     videoOutDirectActive = false;
     s_lastPresentedGeneration = 0;
+    clearStreamShortcutMacros();
     g_streamExitPromptActive = false;
+    streamMenuVisible = false;
+    g_virtualKeyboardOpen = false;
+    g_p4nVirtualKeyboardState.open = false;
+    g_p4nStreamMenuState.pickerOpen = false;
+    g_gyroFilter.Reset();
+    g_gyroLastSampleUs = 0;
+    g_p4nStreamMenuState.keyboardOpen = false;
     streamMenuChordWasDown = false;
     s_menuChordReleasedSinceOpen = false;
     s_forcedExitChordSince = std::chrono::steady_clock::time_point{};
     opennow::LogAppLifecycleEvent("VIDEOOUT_HANDOFF_RESET", "videoOutHandoffDone=0 videoOutDirectActive=0");
     streamStartState.store(0);
-    page=3; launchState.store(0);
+    page=0; launchState.store(0);
+    markP4nUiDirty();
 
     if(!close_cloud_session) {
         // [O] Salir al catalogo: mantiene la sesion de GFN viva en la nube
@@ -4748,7 +7575,10 @@ static void leaveStream(bool close_cloud_session) {
         return;
     }
 
+    g_sessionVerifyGen.fetch_add(1, std::memory_order_acq_rel);
     g_activeRecoverableSession = false;
+    g_cloudSessionIdTracked.clear();
+    g_cloudSessionStartedAt = {};
     if(activeSessionId.empty()) return;
     if(stopThread) { SDL_WaitThread(stopThread,NULL); stopThread=NULL; }
     StopSessionArgs* args=new StopSessionArgs();
@@ -4762,17 +7592,37 @@ static void signOutGfnAccount() {
     cancelGfnLogin();
     if(authThread) { SDL_WaitThread(authThread,NULL); authThread=NULL; }
     if(settingsRegionThread) { SDL_WaitThread(settingsRegionThread,NULL); settingsRegionThread=nullptr; }
+    storeCatalogStopRequested.store(true, std::memory_order_release);
+    if(storeCatalogThread) { SDL_WaitThread(storeCatalogThread,NULL); storeCatalogThread=NULL; }
+    storeCatalogStopRequested.store(false, std::memory_order_release);
+    storeCatalogWorkerRunning.store(false, std::memory_order_release);
+    g_sessionVerifyGen.fetch_add(1, std::memory_order_acq_rel);
+    if(g_sessionVerifyThread) { SDL_WaitThread(g_sessionVerifyThread,NULL); g_sessionVerifyThread=nullptr; }
     if(hasPublishedStream()) leaveStream();
     if(stopThread) { SDL_WaitThread(stopThread,NULL); stopThread=NULL; }
     try { opennow::GfnClient client; client.ClearSavedSession(); }
     catch(...) { opennow::LogAppLifecycleEvent("AUTH_SIGNOUT_VAULT_CLEAR_FAILED"); }
     SDL_LockMutex(authMutex); authSession=opennow::AuthSession{}; authChallenge=opennow::QrLoginChallenge{}; authError.clear(); SDL_UnlockMutex(authMutex);
     authState.store(0); catalogState.store(0); catalogCount.store(0); catalogVisibleCount=0;
+    storeCatalogState.store(0); storeCatalogCount.store(0); storeCatalogIsAuthenticated.store(false,std::memory_order_release); pendingStoreCatalogIsAuth.store(false,std::memory_order_release); pendingStoreCatalogReady.store(false,std::memory_order_release); catalogFullLoaded.store(false,std::memory_order_release);
     std::remove(kAccountCatalogSnapshotPath); std::remove(kAccountCatalogSnapshotTempPath);
     std::remove(kFullCatalogSnapshotPath); std::remove(kFullCatalogSnapshotTempPath);
+    std::remove("/data/p4ncloud/account_library_cache_v3.json"); std::remove("/data/p4ncloud/full_catalog_cache_v1.json");
+    std::remove("/data/p4ncloud/account_library_cache_v4.json"); std::remove("/data/p4ncloud/full_catalog_cache_v2.json");
+    std::remove("/data/p4ncloud/account_library_cache_v5.json"); std::remove("/data/p4ncloud/full_catalog_cache_v3.json");
+    g_p4nImageCache.ClearRamCache();
+    g_p4nStoreMasterCatalog.clear();
+    g_p4nStoreMasterValid=false;
+    g_p4nLibraryRecentGames.clear();
+    g_p4nLibraryGames.clear();
+    g_p4nStoreGames.clear();
+    g_p4nSearchGames.clear();
+    g_p4nLaunchBaseValid=false;
+    g_autoCatalogFetchedAfterLogin=false;
+    markP4nUiDirty();
     { std::lock_guard<std::mutex> lock(settingsRegionsMutex); settingsRegions.clear(); }
     settingsRegionState.store(0);
-    page=4; selection=0;
+    openAccountPage();
     opennow::LogAppLifecycleEvent("AUTH_SIGNOUT_COMPLETE");
 }
 static void backFromCatalog() {
@@ -4788,167 +7638,624 @@ static void backFromCatalog() {
     }
     page=0; selection=0;
 }
-static void activate() {
-    opennow::LogAppLifecycleEvent("UI_ACTIVATE",("page="+std::to_string(page)+" selection="+std::to_string(selection)).c_str());
-    opennow::TraceAppAction("UI_ACTIVATE",("page="+std::to_string(page)+" selection="+std::to_string(selection)).c_str());
-    if(page==1 && settingsRegionPickerVisible) { commitSettingsRegionSelection(); return; }
-    if (page==0) {
-        // =========================================================================================
-        // DISPATCH DE LA X EN EL CENTRO DE JUEGO
-        // =========================================================================================
-        // ESTE BLOQUE ERA LA CAUSA DE LOS DOS FALLOS REPORTADOS. Tenia los indices escritos a mano:
-        //
-        //     if(selection==0) ... else if(selection==1) ... else if(selection==4) page=7;
-        //     ... else if(selection==5 && !hasPublishedStream()) page=8;   <-- ACERCA DE
-        //
-        // Cuando la tabla del dibujado paso a tener cinco tarjetas, la rama de "ACERCA DE" pedia
-        // `selection==5` o `selection==6`, numeros que ya no se producian: era CODIGO MUERTO y la
-        // opcion desaparecio del menu. Y las ramas que SI existian apuntaban a la tarjeta equivocada,
-        // que es el desfase que se veia en pantalla.
-        //
-        // AHORA se lee la MISMA tabla que dibuja las tarjetas. El indice que se ilumina y el que se
-        // ejecuta son, por construccion, el mismo: no hay ningun numero que pueda desincronizarse.
-        HomeCard cards[kHomeCardCount];
-        buildHomeCards(cards, authState.load()==3, hasPublishedStream());
-        const int index=(selection>=0 && selection<kHomeCardCount)?selection:0;
+static void openAccountPage() {
+    g_p4nLibraryState.profileMenuOpen=false;
+    g_p4nStoreState.profileMenuOpen=false;
+    g_p4nSettingsState.profileMenuOpen=false;
+    g_p4nAboutState.profileMenuOpen=false;
+    g_p4nAccountState.profileMenuOpen=false;
+    g_p4nAccountState.focusZone=p4n::ui::AccountFocusZone::Actions;
+    g_p4nAccountState.actionSelection=(authState.load()==3)?1:0;
+    g_p4nAccountState.topBarSelection=static_cast<int>(p4n::ui::UiTab::Profile);
+    page=4; selection=0;
+    markP4nUiDirty();
+}
+static void openAboutPage() {
+    g_p4nLibraryState.profileMenuOpen=false;
+    g_p4nStoreState.profileMenuOpen=false;
+    g_p4nSettingsState.profileMenuOpen=false;
+    g_p4nAccountState.profileMenuOpen=false;
+    g_p4nAboutState.profileMenuOpen=false;
+    g_p4nAboutState.focusZone=p4n::ui::AboutFocusZone::BackButton;
+    g_p4nAboutState.topBarSelection=static_cast<int>(p4n::ui::UiTab::Profile);
+    page=8; selection=0;
+    markP4nUiDirty();
+}
+static void openGameDetailPage(int catalogIdx, bool fromStore) {
+    const CatalogGame* g = lookupCatalogGame(catalogIdx, fromStore);
+    if (!g) return;
+    g_p4nLibraryState.profileMenuOpen = false;
+    g_p4nStoreState.profileMenuOpen = false;
+    g_p4nStoreState.qrModalOpen = false;
+    g_gameDetailReturnPage = fromStore ? 3 : 0;
 
-        // LOG DE VERIFICACION. Deja en el log QUE tarjeta cree la app que se ha pulsado. Si alguna vez
-        // vuelve a haber un desfase entre el mando y la pantalla, aqui estara la prueba exacta.
-        {
-            char detail[192];
-            snprintf(detail,sizeof(detail),"MENU_NAV index=%d title=\"%s\"",index,cards[index].title);
-            opennow::LogAppLifecycleEvent("MENU_NAV",detail);
-        }
-
-        switch(cards[index].action) {
-            case HomeAction::kServiceProbe:   page=2; startServiceProbe(); break;
-            case HomeAction::kSettings:       page=1; break;
-            case HomeAction::kLogin:
-                page=4;
-                if(authState.load()!=3) startGfnLogin();
-                break;
-            case HomeAction::kCatalog:        page=3; startCatalogFetch(); break;
-            case HomeAction::kControllerTest: page=7; break;
-            case HomeAction::kAbout:          page=8; break;
-        }
-        // La seleccion vuelve a la primera tarjeta al salir del menu. Se reinicia tambien la
-        // animacion (ver mas abajo): si no, el resalte se quedaba en la tarjeta anterior y parecia
-        // que el foco estaba "atrapado" en una opcion equivocada.
-        selection=0;
-        homeSelectionAnimReset();
+    p4n::ui::GameDetailState st{};
+    st.language = language;
+    st.signedIn = (authState.load() == 3);
+    if (st.signedIn) {
+        SDL_LockMutex(authMutex);
+        st.userName = !authSession.user.display_name.empty() ? authSession.user.display_name : authSession.user.email;
+        st.userTier = authSession.user.membership_tier;
+        SDL_UnlockMutex(authMutex);
     }
-    else if (page==2) { startServiceProbe(); }
-    else if (page==1 && selection==2) { resolution=(resolution+1)%3; }
-
-    else if (page==1 && selection==11) {
-        opennow::LogAppLifecycleEvent("REGION_PICKER_OPEN","source=settings; fetch=async");
-        opennow::TraceAppAction("REGION_PICKER_OPEN","source=settings");
-        startSettingsRegionFetch();
-        settingsRegionSelection=0;
-        if(streamRegion!="Auto") {
-            std::lock_guard<std::mutex> lock(settingsRegionsMutex);
-            for(size_t i=0;i<settingsRegions.size();++i) if(settingsRegions[i].url==streamRegion) { settingsRegionSelection=static_cast<int>(i)+1; break; }
-        }
-        settingsRegionPickerVisible=true;
+    st.regionLabel = settingsRegionLabel();
+    st.appVersion = GFN_APP_VERSION;
+    st.catalogIndex = catalogIdx;
+    st.fromStore = fromStore;
+    st.title = g->title;
+    st.publisher = g->publisher;
+    st.store = g->store;
+    st.availableStores = splitStoresField(g->allStores, g->store);
+    st.selectedStoreIndex = 0;
+    st.justClaimed = false;
+    st.genresText = g->genres;
+    st.description = g->description;
+    st.imageUrl = g->imageUrl;
+    st.heroImageUrl = g->heroImageUrl;
+    st.storeUrl = g->storeUrl;
+    st.launchAppId = g->launchAppId;
+    st.linked = (g->linked != 0);
+    st.hasLaunchId = (g->launchAppId[0] != '\0');
+    st.favorite = (catalogFavoriteIndex.find(catalogFavoriteKey(g->title, g->store)) != catalogFavoriteIndex.end());
+    st.supportedControls = g->supportedControls;
+    {
+        p4n::ui::StoreGameItem tmp{};
+        tmp.title = g->title;
+        tmp.description = g->description;
+        tmp.genresText = g->genres;
+        tmp.publisher = g->publisher;
+        p4n::ui::ClassifyStoreGame(tmp, catalogIdx, 100);
+        st.isFreeToPlay = tmp.isFreeToPlay;
     }
-    else if (page==1 && selection==12) startSpeedTest();
-    // Fila 7: modo de decodificador (AUTO / HARDWARE / SOFTWARE).
-    else if (page==1 && selection==7) {
-        decoderMode=(decoderMode+1)%3;
-        opennow::LogAppLifecycleEvent("SETTINGS_DECODER_CHANGED",
-            (std::string("mode=")+std::to_string(decoderMode)).c_str());
-        // Al elegir HARDWARE se intenta solicitar el recurso del decodificador por ARBITRACION.
-        //
-        // POR QUE AQUI Y NO EN EL ARRANQUE: en la 3.11 la llamada estaba en el arranque y la
-        // aplicacion dejaba de arrancar (el log se cortaba tras BOOT_WINDOW_SIZE, con "Se produjo un
-        // error en la aplicacion"), porque las firmas de arbitracion estan DEDUCIDAS y no
-        // verificadas. Detras de una accion explicita del usuario, el arranque es SIEMPRE seguro y,
-        // si la llamada terminase el proceso, se sabria que la causa exacta fue esta accion.
-        //
-        // El intento se registra ANTES de llamar para que quede constancia aunque no regrese.
-        if (decoderMode==1) {
-            // PROBE DEL DECODIFICADOR POR HARDWARE (API v2) con la secuencia completa.
-            //
-            // NO se llama a la arbitracion (libSceVideoDecoderArbitration): sus firmas NO estan
-            // verificadas y fueron justo lo que dejo la aplicacion sin arrancar en la 3.11. Las
-            // firmas de `sceVideodec2*` SI lo estan (coinciden con prosper), asi que se usan
-            // directamente y son las que de verdad seleccionan el decodificador por hardware: la v1
-            // solo probaba `codecType` contra OTRA API, y por eso devolvia 0x80C10001 siempre.
-            //
-            // Se ejecuta aqui y no en el arranque por la misma leccion: detras de una accion
-            // explicita, el arranque es seguro y el intento queda registrado paso a paso.
-            opennow::LogAppLifecycleEvent("HWVDEC_ATTEMPT",
-                                          "trigger=user_selected_hardware api=v1_then_v2");
-            // v1 primero (su modulo carga), v2 despues (con guardia).
-            const opennow::videodec1_probe::VideoDecodeV1ProbeResult pr1 =
-                opennow::videodec1_probe::RunVideoDecodeV1Probe();
-            (void)pr1;
-            const opennow::videodec2_probe::HardwareDecodeProbeResult pr =
-                opennow::videodec2_probe::RunHardwareDecodeProbe();
-            (void)pr;
+    if (g_activeRecoverableSession && !activeSessionId.empty()) {
+        std::string activeApp;
+        std::string pendingSid;
+        SDL_LockMutex(launchMutex);
+        activeApp = pendingGameSession.app_id.empty() ? launchAppId : pendingGameSession.app_id;
+        pendingSid = pendingGameSession.session_id;
+        SDL_UnlockMutex(launchMutex);
+        if (!activeApp.empty() && !pendingSid.empty() && activeApp == st.launchAppId) {
+            st.isActiveRecoverableGame = true;
         }
     }
-    // Fila 8: resolucion FIJA del framebuffer (720P / 1080P).
-    else if (page==1 && selection==8) {
-        scaleMode=(scaleMode+1)%2;
-        opennow::LogAppLifecycleEvent("SETTINGS_FRAMEBUFFER_RESOLUTION_CHANGED",
-            (std::string("mode=")+std::to_string(scaleMode)+
-             " name="+(scaleMode==1?"1080p_fixed":"720p_fixed")).c_str());
-    }
-    // Fila 9: realce de nitidez del escalador. Se cicla con izquierda/derecha; el valor se guarda
-    // con el resto de ajustes y se envia al renderizador al arrancar el stream.
-    else if (page==1 && selection==9) {
-        sharpnessLevel=(sharpnessLevel+1)%4;
-        opennow::LogAppLifecycleEvent("SETTINGS_SHARPNESS_CHANGED",
-            (std::string("level=")+std::to_string(sharpnessLevel)).c_str());
-    }
-    // Fila 13: volver a mostrar el aviso de version beta.
-    //
-    // Existe porque el aviso se puede silenciar para siempre ("NO VOLVER A MOSTRAR ESTE
-    // AVISO") y hasta ahora no habia ninguna forma de recuperarlo desde la app: una vez
-    // marcado, el texto de advertencia quedaba inaccesible. Aqui se vuelve a mostrar sin
-    // tocar la preferencia guardada, para que quien lo active siga sin verlo al arrancar.
-    else if (page==1 && selection==13) {
-        betaDisclaimerVisible = true;
-        opennow::LogAppLifecycleEvent("BETA_DISCLAIMER_REOPENED", "source=settings_important_read");
-    }
-    else if (page==1 && selection==14) { if(saveSettings()) { page=0; selection=0; } }
-    else if (page==3) {
-        if(launchState.load()==1) { launchCancelled.store(true); }
-        else if(launchState.load()==2) startPreparedStream();
-        else if(g_activeRecoverableSession && !activeSessionId.empty() && !pendingGameSession.session_id.empty()) {
-            opennow::LogAppLifecycleEvent("ACTIVE_SESSION_BANNER_RECONNECT", ("session_id=" + activeSessionId).c_str());
+    st.selectedAction = 0;
+    st.qrModalOpen = false;
+    g_p4nGameDetailState = std::move(st);
+    page = 10;
+    markP4nUiDirty();
+    opennow::LogAppLifecycleEvent("MENU_NAV", ("open_detail index=" + std::to_string(catalogIdx) + (fromStore ? " source=store" : " source=library")).c_str());
+}
+static void executeGameDetailCommand(const p4n::ui::GameDetailCommand& cmd) {
+    switch (cmd.kind) {
+    case p4n::ui::GameDetailCommandKind::None:
+        break;
+    case p4n::ui::GameDetailCommandKind::LaunchGame:
+        startGameByCatalogIndex(cmd.catalogIndex, 10, cmd.fromStore);
+        break;
+    case p4n::ui::GameDetailCommandKind::ResumeSession:
+        if (g_activeRecoverableSession && !activeSessionId.empty() && !pendingGameSession.session_id.empty()) {
+            opennow::LogAppLifecycleEvent("ACTIVE_SESSION_DETAIL_RECONNECT", ("session_id=" + activeSessionId).c_str());
             g_activeRecoverableSession = false;
             launchState.store(2);
             startPreparedStream();
         }
-        else if(catalogState.load()==2 && authState.load()==3 && catalogSelection<catalogVisibleCount) {
-            if(g_activeRecoverableSession && !activeSessionId.empty()) {
-                // If user selected a DIFFERENT game while an active recoverable session existed, clean up previous first
-                leaveStream(true);
-                g_activeRecoverableSession = false;
-            }
-            startSelectedGame();
-        }
-        else startCatalogFetch();
+        break;
+    case p4n::ui::GameDetailCommandKind::OpenLogin:
+        openAccountPage();
+        if (authState.load() != 3) startGfnLogin();
+        break;
+    case p4n::ui::GameDetailCommandKind::ClaimFreeGame:
+        claimFreeGame(cmd.catalogIndex, cmd.fromStore, cmd.selectedStore);
+        break;
+    case p4n::ui::GameDetailCommandKind::ToggleFavorite:
+        toggleCatalogIndexFavorite(cmd.catalogIndex, cmd.fromStore);
+        break;
+    case p4n::ui::GameDetailCommandKind::Back:
+        page = (g_gameDetailReturnPage == 3) ? 3 : 0;
+        markP4nUiDirty();
+        break;
     }
-    else if (page==4 && selection==0) {
+    markP4nUiDirty();
+}
+static void openUiTab(p4n::ui::UiTab tab) {
+    if(page==1 && hasUnsavedSettingsChanges()) (void)saveSettings();
+    if(page==4 && tab!=p4n::ui::UiTab::Profile) cancelGfnLogin();
+    g_p4nLibraryState.profileMenuOpen=false;
+    g_p4nStoreState.profileMenuOpen=false;
+    g_p4nStoreState.qrModalOpen=false;
+    g_p4nSettingsState.profileMenuOpen=false;
+    g_p4nSettingsState.regionPickerOpen=false;
+    g_p4nAboutState.profileMenuOpen=false;
+    g_p4nAccountState.profileMenuOpen=false;
+    settingsRegionPickerVisible=false;
+    g_p4nLibraryState.focusZone=p4n::ui::LibraryFocusZone::LibraryGrid;
+    g_p4nStoreState.focusZone=p4n::ui::StoreFocusZone::Grid;
+    g_p4nSettingsState.focusZone=p4n::ui::SettingsFocusZone::Items;
+    g_p4nLibraryState.topBarSelection=static_cast<int>(tab);
+    g_p4nStoreState.topBarSelection=static_cast<int>(tab);
+    g_p4nSettingsState.topBarSelection=static_cast<int>(tab);
+    switch(tab) {
+    case p4n::ui::UiTab::Library:
+        page=0;
+        catalogSearchActive=false;
+        SDL_StopTextInput();
+        if(authState.load()==3 && catalogState.load()==0) startCatalogFetch();
+        markP4nUiDirty();
+        break;
+    case p4n::ui::UiTab::Store:
+        page=3;
+        catalogStoreFilter=1;
+        catalogSearchActive=false;
+        SDL_StopTextInput();
+        if(!catalogFullLoaded.load(std::memory_order_acquire) ||
+           storeCatalogCount.load(std::memory_order_acquire)==0 ||
+           (authState.load()==3 && !storeCatalogIsAuthenticated.load(std::memory_order_acquire))) {
+            startStoreCatalogFetch();
+        }
+        rebuildStoreViewGames();
+        markP4nUiDirty();
+        break;
+    case p4n::ui::UiTab::Settings:
+        page=1; selection=0;
+        catalogSearchActive=false;
+        SDL_StopTextInput();
+        g_p4nSettingsState.focusZone=p4n::ui::SettingsFocusZone::Items;
+        g_p4nSettingsState.topBarSelection=static_cast<int>(p4n::ui::UiTab::Settings);
+        g_p4nSettingsState.profileMenuOpen=false;
+        g_p4nSettingsState.regionPickerOpen=false;
+        settingsRegionPickerVisible=false;
+        markP4nUiDirty();
+        break;
+    case p4n::ui::UiTab::Profile:
+        if(page==3) { p4n::ui::StoreToggleProfileMenu(g_p4nStoreState); }
+        else if(page==1) { p4n::ui::SettingsToggleProfileMenu(g_p4nSettingsState); }
+        else if(page==4) { p4n::ui::AccountToggleProfileMenu(g_p4nAccountState); }
+        else if(page==8) { p4n::ui::AboutToggleProfileMenu(g_p4nAboutState); }
+        else { page=0; p4n::ui::LibraryToggleProfileMenu(g_p4nLibraryState); }
+        markP4nUiDirty();
+        break;
+    }
+}
+static void switchTopBarTab(int direction) {
+    int cur=0;
+    if(page==0) cur=0;
+    else if(page==3) cur=1;
+    else if(page==1) cur=2;
+    const int next=(cur+direction+3)%3;
+    openUiTab(static_cast<p4n::ui::UiTab>(next));
+}
+static void executeProfileMenuAction(p4n::ui::ProfileAction action) {
+    opennow::LogAppLifecycleEvent("MENU_NAV",("profile_action="+std::to_string(static_cast<int>(action))).c_str());
+    switch(action) {
+    case p4n::ui::ProfileAction::AccountLogin:   openAccountPage(); if(authState.load()!=3) startGfnLogin(); break;
+    case p4n::ui::ProfileAction::RefreshLibrary:
+        removeAllCatalogSnapshots(false);
+        catalogFullLoaded.store(false,std::memory_order_release);
+        g_p4nStoreMasterValid=false;
+        catalogState.store(0);
+        storeCatalogState.store(0);
+        storeCatalogCount.store(0);
+        g_p4nStoreGames.clear();
+        startCatalogFetch();
+        if(page==3) startStoreCatalogFetch();
+        markP4nUiDirty();
+        break;
+    case p4n::ui::ProfileAction::Settings:       openUiTab(p4n::ui::UiTab::Settings); break;
+    case p4n::ui::ProfileAction::About:          openAboutPage(); break;
+    case p4n::ui::ProfileAction::SignOut:        signOutGfnAccount(); break;
+    }
+}
+static void executeAboutCommand(const p4n::ui::AboutCommand& cmd) {
+    switch(cmd.kind) {
+    case p4n::ui::AboutCommandKind::None: break;
+    case p4n::ui::AboutCommandKind::OpenTab: openUiTab(cmd.tab); break;
+    case p4n::ui::AboutCommandKind::BackToLibrary: openUiTab(p4n::ui::UiTab::Library); break;
+    case p4n::ui::AboutCommandKind::ProfileMenuAction: executeProfileMenuAction(cmd.profileAction); break;
+    }
+    markP4nUiDirty();
+}
+static void executeAccountCommand(const p4n::ui::AccountCommand& cmd) {
+    switch(cmd.kind) {
+    case p4n::ui::AccountCommandKind::None: break;
+    case p4n::ui::AccountCommandKind::OpenTab: cancelGfnLogin(); openUiTab(cmd.tab); break;
+    case p4n::ui::AccountCommandKind::PrimaryAction:
         if(authState.load()==3) signOutGfnAccount();
         else if(authState.load()==1 || authState.load()==2) cancelGfnLogin();
         else startGfnLogin();
-    }
-    else if (page==4 && selection==1) { cancelGfnLogin(); page=0; selection=2; }
-    else if(page==4 && selection==2) {
+        break;
+    case p4n::ui::AccountCommandKind::BackToLibrary:
+        cancelGfnLogin();
+        openUiTab(p4n::ui::UiTab::Library);
+        break;
+    case p4n::ui::AccountCommandKind::ToggleRemember: {
         const bool previous=rememberLogin; rememberLogin=!rememberLogin;
         if(!saveSettings()) { rememberLogin=previous; savedRememberLogin=previous; }
         else if(!rememberLogin) { try { opennow::GfnClient client; client.ClearSavedSession(); } catch(...) {} }
         opennow::LogAppLifecycleEvent("AUTH_REMEMBER_TOGGLE",rememberLogin?"enabled":"disabled");
+        break;
     }
-    else if(page==7) { /* The tester exits only after holding Circle. */ }
-    else if(page==8) { page=0; selection=0; }
+    case p4n::ui::AccountCommandKind::ProfileMenuAction:
+        executeProfileMenuAction(cmd.profileAction);
+        break;
+    }
+    markP4nUiDirty();
+}
+static void executeStoreCommand(const p4n::ui::StoreCommand& cmd) {
+    switch(cmd.kind) {
+    case p4n::ui::StoreCommandKind::None: break;
+    case p4n::ui::StoreCommandKind::OpenTab:
+        opennow::LogAppLifecycleEvent("MENU_NAV",("store_tab="+std::to_string(static_cast<int>(cmd.tab))).c_str());
+        openUiTab(cmd.tab);
+        break;
+    case p4n::ui::StoreCommandKind::OpenGameDetail:
+        if(lookupCatalogGame(cmd.catalogIndex, true) != nullptr) {
+            openGameDetailPage(cmd.catalogIndex,true);
+        }
+        break;
+    case p4n::ui::StoreCommandKind::LaunchGame:
+        if(lookupCatalogGame(cmd.catalogIndex, true) != nullptr) {
+            startGameByCatalogIndex(cmd.catalogIndex,3,true);
+        }
+        break;
+    case p4n::ui::StoreCommandKind::CategoryChanged:
+        rebuildStoreViewGames();
+        break;
+    case p4n::ui::StoreCommandKind::RefreshStore:
+        std::remove(activeCatalogSnapshotPath(true, false));
+        catalogFullLoaded.store(false,std::memory_order_release);
+        storeCatalogState.store(0);
+        storeCatalogCount.store(0);
+        g_p4nStoreMasterValid=false;
+        g_p4nStoreGames.clear();
+        startStoreCatalogFetch();
+        break;
+    case p4n::ui::StoreCommandKind::OpenSearch:
+        openCatalogSearchKeyboard();
+        break;
+    case p4n::ui::StoreCommandKind::ClearSearch:
+        catalogSearch.clear();
+        g_p4nStoreState.searchQuery.clear();
+        startLiveStoreSearch("");
+        rebuildStoreViewGames();
+        break;
+    case p4n::ui::StoreCommandKind::ToggleFavorite:
+        toggleStoreSelectedFavorite();
+        break;
+    case p4n::ui::StoreCommandKind::ProfileMenuAction:
+        executeProfileMenuAction(cmd.profileAction);
+        break;
+    }
+    markP4nUiDirty();
+}
+static void executeSearchCommand(const p4n::ui::SearchCommand& cmd) {
+    switch(cmd.kind) {
+    case p4n::ui::SearchCommandKind::None: break;
+    case p4n::ui::SearchCommandKind::OpenTab:
+        opennow::LogAppLifecycleEvent("MENU_NAV",("search_tab="+std::to_string(static_cast<int>(cmd.tab))).c_str());
+        openUiTab(cmd.tab);
+        break;
+    case p4n::ui::SearchCommandKind::OpenKeyboard:
+        openCatalogSearchKeyboard();
+        break;
+    case p4n::ui::SearchCommandKind::ClearQuery:
+        catalogSearch.clear();
+        g_p4nSearchState.query.clear();
+        rebuildSearchViewGames();
+        break;
+    case p4n::ui::SearchCommandKind::FilterChanged:
+        rebuildSearchViewGames();
+        break;
+    case p4n::ui::SearchCommandKind::LaunchGame:
+        if(cmd.catalogIndex>=0 && cmd.catalogIndex<storeCatalogCount.load()) {
+            startGameByCatalogIndex(cmd.catalogIndex,3,true);
+        }
+        break;
+    case p4n::ui::SearchCommandKind::OpenStoreQr:
+        if(cmd.catalogIndex>=0 && cmd.catalogIndex<storeCatalogCount.load()) {
+            openGameDetailPage(cmd.catalogIndex,true);
+        }
+        break;
+    case p4n::ui::SearchCommandKind::ProfileMenuAction:
+        executeProfileMenuAction(cmd.profileAction);
+        break;
+    }
+    markP4nUiDirty();
+}
+static void executeLibraryCommand(const p4n::ui::LibraryCommand& cmd) {
+    switch(cmd.kind) {
+    case p4n::ui::LibraryCommandKind::None:
+        break;
+    case p4n::ui::LibraryCommandKind::OpenTab:
+        opennow::LogAppLifecycleEvent("MENU_NAV",("tab="+std::to_string(static_cast<int>(cmd.tab))).c_str());
+        openUiTab(cmd.tab);
+        break;
+    case p4n::ui::LibraryCommandKind::OpenGameDetail:
+        if(cmd.catalogIndex>=0 && cmd.catalogIndex<catalogCount.load()) {
+            openGameDetailPage(cmd.catalogIndex,false);
+        }
+        break;
+    case p4n::ui::LibraryCommandKind::LaunchGame:
+        if(cmd.catalogIndex>=0 && cmd.catalogIndex<catalogCount.load()) {
+            char det[192]; snprintf(det,sizeof(det),"MENU_NAV launch index=%d title=\"%s\"",cmd.catalogIndex,catalogGames[cmd.catalogIndex].title);
+            opennow::LogAppLifecycleEvent("MENU_NAV",det);
+            startGameByCatalogIndex(cmd.catalogIndex,0,false);
+        }
+        break;
+    case p4n::ui::LibraryCommandKind::ResumeActiveSession:
+        if(g_activeRecoverableSession && !activeSessionId.empty() && !pendingGameSession.session_id.empty()) {
+            opennow::LogAppLifecycleEvent("ACTIVE_SESSION_BANNER_RECONNECT",("session_id="+activeSessionId).c_str());
+            g_activeRecoverableSession=false;
+            launchState.store(2);
+            startPreparedStream();
+        }
+        break;
+    case p4n::ui::LibraryCommandKind::OpenLogin:
+        page=4; selection=0;
+        if(authState.load()!=3) startGfnLogin();
+        break;
+    case p4n::ui::LibraryCommandKind::RefreshLibrary:
+        removeAllCatalogSnapshots(true);
+        catalogState.store(0);
+        startCatalogFetch();
+        markP4nUiDirty();
+        break;
+    case p4n::ui::LibraryCommandKind::ToggleFavorite:
+        toggleLibrarySelectedFavorite();
+        break;
+    case p4n::ui::LibraryCommandKind::OpenSearch:
+        openUiTab(p4n::ui::UiTab::Store);
+        openCatalogSearchKeyboard();
+        break;
+    case p4n::ui::LibraryCommandKind::ProfileMenuAction:
+        executeProfileMenuAction(cmd.profileAction);
+        break;
+    }
+    markP4nUiDirty();
+}
+static bool hasUnsavedSettingsChanges() {
+    return resolution != savedResolution ||
+           bitrate != savedBitrate ||
+           fps != savedFps ||
+           networkMode != savedNetworkMode ||
+           language != savedLanguage ||
+           rememberLogin != savedRememberLogin ||
+           inputDevice != savedInputDevice ||
+           streamRegion != savedStreamRegion ||
+           decoderMode != savedDecoderMode ||
+           sharpnessLevel != savedSharpnessLevel ||
+           imageQualityMode != savedImageQualityMode ||
+           audioBufferMs != savedAudioBufferMs ||
+           gameLanguage != savedGameLanguage ||
+           g_gyroConfig != g_savedGyroConfig;
+}
+static std::vector<p4n::ui::SettingsRegionEntry> buildSettingsRegionEntries() {
+    std::vector<p4n::ui::SettingsRegionEntry> out;
+    std::lock_guard<std::mutex> lock(settingsRegionsMutex);
+    out.reserve(settingsRegions.size());
+    for (const auto& r : settingsRegions) {
+        p4n::ui::SettingsRegionEntry e{};
+        e.name = r.name;
+        e.url = r.url;
+        e.pingMs = (r.ping_ms > 0 && r.ping_ms <= 9999) ? r.ping_ms : -1;
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+static std::string buildProfileLinkedSummary() {
+    if (authState.load() != 3) return "";
+    const int libCnt = static_cast<int>(g_p4nLibraryGames.size());
+    if (libCnt <= 0) return "";
+    char buf[96];
+    if (language == 1) std::snprintf(buf, sizeof(buf), "%d games in your library", libCnt);
+    else std::snprintf(buf, sizeof(buf), "%d juegos en tu biblioteca", libCnt);
+    return std::string(buf);
+}
+static void executeSettingsCommand(const p4n::ui::SettingsCommand& cmd) {
+    switch (cmd.kind) {
+    case p4n::ui::SettingsCommandKind::None:
+        break;
+    case p4n::ui::SettingsCommandKind::OpenTab:
+        opennow::LogAppLifecycleEvent("MENU_NAV", ("settings_tab=" + std::to_string(static_cast<int>(cmd.tab))).c_str());
+        openUiTab(cmd.tab);
+        break;
+    case p4n::ui::SettingsCommandKind::AdjustItem: {
+        const int dir = (cmd.direction >= 0) ? 1 : -1;
+        saveResult = 0;
+        opennow::TraceAppAction("SETTINGS_ADJUST", "modular_v121");
+        switch (cmd.item) {
+        case p4n::ui::SettingItemId::Resolution:
+            resolution = (resolution + dir + 3) % 3;
+            break;
+        case p4n::ui::SettingItemId::Fps: {
+            fps = (fps == 30) ? 60 : 30;
+            char fpsDetail[64];
+            std::snprintf(fpsDetail, sizeof(fpsDetail), "fps=%d frame_budget_us=%d", fps, (fps == 30) ? 33333 : 16666);
+            opennow::LogAppLifecycleEvent("SETTINGS_FPS_CHANGED", fpsDetail);
+            break;
+        }
+        case p4n::ui::SettingItemId::Bitrate: {
+            static const int kBitrateSteps[] = {25, 30, 35};
+            constexpr int kSteps = 3;
+            int idx = 0;
+            for (int i = 0; i < kSteps; ++i) if (kBitrateSteps[i] == bitrate) { idx = i; break; }
+            idx = (idx + dir + kSteps) % kSteps;
+            bitrate = kBitrateSteps[idx];
+            char brDetail[80];
+            std::snprintf(brDetail, sizeof(brDetail), "bitrate_mbps=%d window=25-35_mbps", bitrate);
+            opennow::LogAppLifecycleEvent("SETTINGS_BITRATE_CHANGED", brDetail);
+            break;
+        }
+        case p4n::ui::SettingItemId::ImageQuality:
+            imageQualityMode = (imageQualityMode + dir + 3) % 3;
+            break;
+        case p4n::ui::SettingItemId::Decoder:
+            decoderMode = (decoderMode + dir + 3) % 3;
+            opennow::LogAppLifecycleEvent("SETTINGS_DECODER_CHANGED", ("mode=" + std::to_string(decoderMode)).c_str());
+            if (decoderMode == 1) {
+                opennow::LogAppLifecycleEvent("HWVDEC_ATTEMPT", "trigger=user_selected_hardware api=v2");
+                const opennow::videodec2_probe::HardwareDecodeProbeResult pr =
+                    opennow::videodec2_probe::RunHardwareDecodeProbe();
+                (void)pr;
+            }
+            break;
+        case p4n::ui::SettingItemId::Sharpness:
+            sharpnessLevel = (sharpnessLevel + dir + 4) % 4;
+            applySharpness();
+            opennow::LogAppLifecycleEvent("SETTINGS_SHARPNESS_CHANGED", ("level=" + std::to_string(sharpnessLevel)).c_str());
+            break;
+        case p4n::ui::SettingItemId::UiLanguage:
+            language = (language == 0) ? 1 : 0;
+            syncCatalogLocaleFromUiLanguage();
+            // Recargar descripciones de Biblioteca y Tienda en el nuevo idioma de interfaz
+            if (authState.load() == 3) {
+                catalogState.store(0);
+                startCatalogFetch();
+                catalogFullLoaded.store(false, std::memory_order_release);
+                storeCatalogState.store(0);
+                g_p4nStoreMasterValid = false;
+                startStoreCatalogFetch();
+            }
+            break;
+        case p4n::ui::SettingItemId::GameLanguage:
+            gameLanguage = (gameLanguage + dir + 8) % 8;
+            break;
+        case p4n::ui::SettingItemId::AudioBufferMs:
+            audioBufferMs += dir * 10;
+            if (audioBufferMs < 20) audioBufferMs = 20;
+            if (audioBufferMs > 80) audioBufferMs = 80;
+            break;
+        case p4n::ui::SettingItemId::InputDevice:
+            inputDevice = (inputDevice + dir + 3) % 3;
+            break;
+        case p4n::ui::SettingItemId::RememberLogin:
+            rememberLogin = !rememberLogin;
+            if (!rememberLogin) {
+                try { opennow::GfnClient client; client.ClearSavedSession(); } catch (...) {}
+            }
+            opennow::LogAppLifecycleEvent("AUTH_REMEMBER_TOGGLE", rememberLogin ? "enabled" : "disabled");
+            break;
+        case p4n::ui::SettingItemId::GyroEnabled:
+            g_gyroConfig.enabled = !g_gyroConfig.enabled;
+            g_gyroFilter.Reset();
+            if (g_gyroConfig.enabled) {
+                const int32_t h = resolvePs4PadVibrationHandle();
+                if (h >= 0) ensurePs4MotionSensorEnabled(h);
+            }
+            opennow::LogAppLifecycleEvent("SETTINGS_GYRO_ENABLED", g_gyroConfig.enabled ? "1" : "0");
+            break;
+        case p4n::ui::SettingItemId::GyroOutputMode:
+            g_gyroConfig.outputMode = (g_gyroConfig.outputMode == p4n::gyro::GyroOutputMode::Mouse)
+                                          ? p4n::gyro::GyroOutputMode::RightStick
+                                          : p4n::gyro::GyroOutputMode::Mouse;
+            g_gyroFilter.Reset();
+            break;
+        case p4n::ui::SettingItemId::GyroSensitivity:
+            g_gyroConfig.sensitivityPct = std::clamp(g_gyroConfig.sensitivityPct + dir * 10, 20, 300);
+            break;
+        case p4n::ui::SettingItemId::GyroAcceleration: {
+            constexpr int kN = static_cast<int>(p4n::gyro::GyroAccelMode::Count);
+            g_gyroConfig.accelMode = static_cast<p4n::gyro::GyroAccelMode>((static_cast<int>(g_gyroConfig.accelMode) + dir + kN) % kN);
+            break;
+        }
+        case p4n::ui::SettingItemId::GyroAxisMode: {
+            constexpr int kN = static_cast<int>(p4n::gyro::GyroAxisMode::Count);
+            g_gyroConfig.axisMode = static_cast<p4n::gyro::GyroAxisMode>((static_cast<int>(g_gyroConfig.axisMode) + dir + kN) % kN);
+            break;
+        }
+        default:
+            break;
+        }
+        // v1.24: guardado permanente automatico tras cada cambio de ajuste
+        (void)saveSettings();
+        break;
+    }
+    case p4n::ui::SettingsCommandKind::OpenRegionPicker: {
+        opennow::LogAppLifecycleEvent("REGION_PICKER_OPEN", "source=settings_v121; fetch=async");
+        opennow::TraceAppAction("REGION_PICKER_OPEN", "source=settings_v121");
+        startSettingsRegionFetch();
+        const auto regEntries = buildSettingsRegionEntries();
+        p4n::ui::SettingsOpenRegionPicker(g_p4nSettingsState, streamRegion, regEntries);
+        settingsRegionPickerVisible = g_p4nSettingsState.regionPickerOpen;
+        settingsRegionSelection = g_p4nSettingsState.regionSelection;
+        break;
+    }
+    case p4n::ui::SettingsCommandKind::CommitRegion:
+        settingsRegionSelection = cmd.regionIndex;
+        commitSettingsRegionSelection();
+        g_p4nSettingsState.regionPickerOpen = false;
+        g_p4nSettingsState.focusZone = p4n::ui::SettingsFocusZone::Items;
+        (void)saveSettings();
+        break;
+    case p4n::ui::SettingsCommandKind::RetryRegionFetch:
+        settingsRegionState.store(0);
+        startSettingsRegionFetch();
+        break;
+    case p4n::ui::SettingsCommandKind::StartSpeedTest:
+        startSpeedTest();
+        break;
+    case p4n::ui::SettingsCommandKind::OpenAccountLogin:
+        openAccountPage(); if (authState.load() != 3) startGfnLogin();
+        break;
+    case p4n::ui::SettingsCommandKind::OpenAbout:
+        openAboutPage();
+        break;
+    case p4n::ui::SettingsCommandKind::SaveSettings:
+        (void)saveSettings();
+        break;
+    case p4n::ui::SettingsCommandKind::DiscardAndLeave:
+        if (hasUnsavedSettingsChanges()) (void)saveSettings();
+        openUiTab(p4n::ui::UiTab::Library);
+        break;
+    case p4n::ui::SettingsCommandKind::ProfileMenuAction:
+        executeProfileMenuAction(cmd.profileAction);
+        break;
+    case p4n::ui::SettingsCommandKind::StartGyroButtonListen:
+        startGyroButtonListening();
+        break;
+    case p4n::ui::SettingsCommandKind::StartGyroCalibration:
+        startGyroCalibration();
+        break;
+    }
+    markP4nUiDirty();
+}
+static void activate() {
+    opennow::LogAppLifecycleEvent("UI_ACTIVATE",("page="+std::to_string(page)+" selection="+std::to_string(selection)).c_str());
+    opennow::TraceAppAction("UI_ACTIVATE",("page="+std::to_string(page)+" selection="+std::to_string(selection)).c_str());
+    if (page==0) {
+        const auto cmd=p4n::ui::LibraryActivate(g_p4nLibraryState,g_p4nLibraryRecentGames,g_p4nLibraryGames);
+        executeLibraryCommand(cmd);
+    }
+    else if (page==1) {
+        int regCount=0;
+        { std::lock_guard<std::mutex> lock(settingsRegionsMutex); regCount=static_cast<int>(settingsRegions.size()); }
+        const auto cmd=p4n::ui::SettingsActivate(g_p4nSettingsState,regCount);
+        executeSettingsCommand(cmd);
+    }
+    // v1.23: prueba de conexion (page==2) eliminada.
+    else if (page==3) {
+        const auto cmd=p4n::ui::StoreActivate(g_p4nStoreState,g_p4nStoreGames);
+        executeStoreCommand(cmd);
+    }
+    // v1.23: Buscar fusionado en Tienda (page==3).
+    else if (page==4) {
+        const auto cmd=p4n::ui::AccountActivate(g_p4nAccountState);
+        executeAccountCommand(cmd);
+    }
+    // v1.23: probador de mando (page==7) eliminado.
+    else if (page==8) {
+        const auto cmd=p4n::ui::AboutActivate(g_p4nAboutState);
+        executeAboutCommand(cmd);
+    }
+    else if (page==10) {
+        const auto cmd=p4n::ui::GameDetailActivate(g_p4nGameDetailState);
+        executeGameDetailCommand(cmd);
+    }
     else if(page==6) {
         if(launchState.load()==2) startPreparedStream();
-        else if(launchState.load()==3) startSelectedGame();
+        else if(launchState.load()==3) {
+            if(g_lastLaunchedCatalogIndex>=0) startGameByCatalogIndex(g_lastLaunchedCatalogIndex,g_launchReturnPage,g_lastLaunchedFromStore);
+            else startSelectedGame();
+        }
     }
 }
 static void pollNativePad() {
@@ -4996,50 +8303,12 @@ static void pollNativePad() {
     }
     auto down=[&](uint32_t mask){ return (now&mask)!=0; };
     auto pressed=[&](uint32_t mask){ return (now&mask)!=0 && (before&mask)==0; };
-    // Beta disclaimer owns all input until accepted, so no navigation can happen
-    // behind the modal.
-    if(betaDisclaimerVisible) {
-        if(pressed(ORBIS_PAD_BUTTON_SQUARE)) {
-            betaDisclaimerDontShowAgain=!betaDisclaimerDontShowAgain;
-            opennow::LogAppLifecycleEvent("BETA_DISCLAIMER_TOGGLE",
-                betaDisclaimerDontShowAgain?"dont_show_again=1":"dont_show_again=0");
-        } else if(pressed(ORBIS_PAD_BUTTON_CROSS) || pressed(ORBIS_PAD_BUTTON_CIRCLE)) {
-            betaDisclaimerVisible=false;
-            // Persist the choice: saveSettings() already owns settings.cfg, so the
-            // preference survives without a second writer to the same file.
-            if(!saveSettings()) {
-                opennow::LogAppLifecycleEvent("BETA_DISCLAIMER_SAVE_FAILED","reason=save_settings");
-            }
-            opennow::LogAppLifecycleEvent("BETA_DISCLAIMER_ACCEPTED",
-                betaDisclaimerDontShowAgain?"dont_show_again=1":"dont_show_again=0");
-        }
-        return;
-    }
-    if(page==7) {
-        if(pressed(ORBIS_PAD_BUTTON_SQUARE) && beginInputCalibration())
-            opennow::LogAppLifecycleEvent("GAMEPAD_CALIBRATION_ACTION","source=scePad_square");
-        if(down(ORBIS_PAD_BUTTON_CIRCLE)) {
-            if(!testerCircleHeld) { testerCircleHeld=true; testerCircleSince=std::chrono::steady_clock::now(); }
-            else if(std::chrono::steady_clock::now()-testerCircleSince>=std::chrono::milliseconds(900)) {
-                // Al salir del probador, el foco vuelve a SU tarjeta. Antes era `selection=4` escrito
-                // a mano: correcto con la tabla de hoy, pero apuntaria a otra tarjeta si la tabla
-                // cambiara de orden. Buscando por accion eso no puede pasar.
-                page=0; selection=homeIndexFor(HomeAction::kControllerTest); testerCircleHeld=false;
-                opennow::LogAppLifecycleEvent("GAMEPAD_TEST_EXIT","method=hold_circle");
-            }
-        } else testerCircleHeld=false;
-        return;
-    }
-    if(page==1 && settingsRegionPickerVisible) {
-        if(pressed(ORBIS_PAD_BUTTON_UP)) nav(-1);
-        else if(pressed(ORBIS_PAD_BUTTON_DOWN)) nav(1);
-        if(pressed(ORBIS_PAD_BUTTON_CROSS)) commitSettingsRegionSelection();
-        else if(pressed(ORBIS_PAD_BUTTON_CIRCLE)) { settingsRegionPickerVisible=false; opennow::LogAppLifecycleEvent("REGION_PICKER_CLOSE","source=cancel"); }
-        return;
-    }
+    // v1.23: aviso beta y probador de mando eliminados.
+    // v1.21: el selector modal de region en page==1 se gestiona de forma unificada via ui_settings_view.
     if(page==5 && streamStartState.load()==3 && (pressed(ORBIS_PAD_BUTTON_CIRCLE) || pressed(ORBIS_PAD_BUTTON_CROSS))) {
-        opennow::LogAppLifecycleEvent("STREAM_ERROR_DISMISS","source=scePad_startup_error");
-        leaveStream();
+        opennow::LogAppLifecycleEvent("STREAM_ERROR_DISMISS","source=scePad_startup_error keep_alive=1");
+        leaveStream(false);
+        startRecoverableSessionVerify("startup_error_dismiss");
         return;
     }
     if(page==5) {
@@ -5047,104 +8316,100 @@ static void pollNativePad() {
         if(!hasPublishedStream()) return;
         if(hasPublishedStream() && activeStream->is_terminal()) {
             if(pressed(ORBIS_PAD_BUTTON_CIRCLE) || pressed(ORBIS_PAD_BUTTON_CROSS)) {
-                opennow::LogAppLifecycleEvent("STREAM_ERROR_DISMISS","source=scePad");
-                leaveStream();
+                opennow::LogAppLifecycleEvent("STREAM_ERROR_DISMISS","source=scePad keep_alive=1");
+                leaveStream(false);
+                startRecoverableSessionVerify("terminal_dismiss_scepad");
             }
             return;
         }
-        const uint32_t chord=ORBIS_PAD_BUTTON_L3|ORBIS_PAD_BUTTON_TRIANGLE;
-        const uint32_t forcedExitChord = chord | ORBIS_PAD_BUTTON_OPTIONS;
-        if((now & forcedExitChord) == forcedExitChord) {
-            if(s_forcedExitChordSince == std::chrono::steady_clock::time_point{}) {
-                s_forcedExitChordSince = std::chrono::steady_clock::now();
-            } else if(std::chrono::steady_clock::now() - s_forcedExitChordSince >= std::chrono::milliseconds(2000)) {
-                s_forcedExitChordSince = std::chrono::steady_clock::time_point{};
-                g_streamExitPromptActive = false;
-                opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                opennow::LogAppLifecycleEvent("STREAM_EXIT_FORCED_HOTKEY", "source=l3_triangle_options");
-                leaveStream();
-                return;
-            }
-        } else {
-            s_forcedExitChordSince = std::chrono::steady_clock::time_point{};
-        }
-        const bool chordNow = (now&chord)==chord;
-        if(chordNow && (before&chord)!=chord) {
-            if(!g_streamExitPromptActive) {
-                g_streamExitPromptActive = true;
-                s_menuChordReleasedSinceOpen = false;
-                updateVideoOutMenuOverlay();
-                opennow::PS4VideoOutRenderer::SetInGameMenuActive(true);
-                opennow::LogAppLifecycleEvent("STREAM_MENU_OPEN", "source=scePad_l3_triangle");
-                opennow::LogAppLifecycleEvent("STREAM_EXIT_PROMPT", "input_filtered_all_actions=1");
-                // Suppress only while opening, so closing with the same chord
-                // leaves the game immediately responsive.
-                suppressStreamInputBriefly();
-            } else {
-                g_streamExitPromptActive = false;
-                s_menuActionsPrevButtons = 0; // Re-arm the action edge detector.
-                opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                opennow::LogAppLifecycleEvent("STREAM_MENU_CLOSE", "source=scePad_l3_triangle_toggle");
-            }
-        }
-        if(!chordNow) {
-            s_menuChordReleasedSinceOpen = true;
-        }
-        streamMenuChordWasDown = chordNow;
-
-        if(g_streamExitPromptActive && s_menuChordReleasedSinceOpen) {
-            if(pressed(ORBIS_PAD_BUTTON_CROSS)) { // [X] Reanudar
-                g_streamExitPromptActive = false;
-                opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_RESUME", "source=scePad_cross");
-                suppressStreamInputBriefly();
-                return;
-            } else if(pressed(ORBIS_PAD_BUTTON_CIRCLE)) { // [O] Salir al catalogo (mantener sesion viva)
-                g_streamExitPromptActive = false;
-                opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_LEAVE_ALIVE", "source=scePad_circle");
-                leaveStream(false);
-                return;
-            } else if(pressed(ORBIS_PAD_BUTTON_SQUARE)) { // [Cuadrado] Alternar HUD
-                opennow::PS4VideoOutRenderer::ToggleStatsHud();
-                const bool hudNow = opennow::PS4VideoOutRenderer::IsStatsHudActive();
-                opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_TOGGLE_HUD", ("enabled=" + std::to_string(hudNow ? 1 : 0)).c_str());
-                suppressStreamInputBriefly();
-                return;
-            } else if(pressed(ORBIS_PAD_BUTTON_TRIANGLE)) { // [Triangulo] Cerrar sesion GFN
-                g_streamExitPromptActive = false;
-                opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
-                opennow::LogAppLifecycleEvent("STREAM_MENU_ACTION_STOP_SESSION", "source=scePad_triangle");
-                leaveStream(true);
-                return;
-            }
-        }
+        // v1.22: menu lateral, gestos táctiles y teclado OSK gestionados de forma unificada en sendGamepadState().
+        return;
+    }
+    if (page == 1 && (g_gyroListeningButton ||
+        (g_gyroUiSuppressUntilMs != 0 && static_cast<Sint32>(SDL_GetTicks() - g_gyroUiSuppressUntilMs) < 0))) {
         return;
     }
     if(pressed(ORBIS_PAD_BUTTON_UP)) nav(-1);
     else if(pressed(ORBIS_PAD_BUTTON_DOWN)) nav(1);
     if(pressed(ORBIS_PAD_BUTTON_LEFT)) moveHorizontal(-1);
     else if(pressed(ORBIS_PAD_BUTTON_RIGHT)) moveHorizontal(1);
-    if(pressed(ORBIS_PAD_BUTTON_TRIANGLE) && page==3) {
-        if(g_activeRecoverableSession && !activeSessionId.empty()) {
-            opennow::LogAppLifecycleEvent("ACTIVE_SESSION_BANNER_DISCARD", ("session_id=" + activeSessionId).c_str());
-            leaveStream(true); // Close session on GFN
-            g_activeRecoverableSession = false;
-        } else {
-            openCatalogSearchKeyboard();
+    if(page==0) {
+        if(pressed(ORBIS_PAD_BUTTON_OPTIONS)) { p4n::ui::LibraryToggleProfileMenu(g_p4nLibraryState); markP4nUiDirty(); }
+        if(pressed(ORBIS_PAD_BUTTON_R1)) switchTopBarTab(1);
+        else if(pressed(ORBIS_PAD_BUTTON_L1)) switchTopBarTab(-1);
+        // v1.25: Biblioteca limpia estilo PSBox (sin barra de filtros).
+        if(pressed(ORBIS_PAD_BUTTON_TRIANGLE)) {
+            if(g_activeRecoverableSession && !activeSessionId.empty() && !pendingGameSession.session_id.empty()) {
+                executeLibraryCommand({p4n::ui::LibraryCommandKind::ResumeActiveSession});
+            } else { openUiTab(p4n::ui::UiTab::Store); openCatalogSearchKeyboard(); }
+        }
+        if(pressed(ORBIS_PAD_BUTTON_L3) || pressed(ORBIS_PAD_BUTTON_R3)) toggleLibrarySelectedFavorite();
+    }
+    if(page==3) {
+        if(pressed(ORBIS_PAD_BUTTON_OPTIONS)) { p4n::ui::StoreToggleProfileMenu(g_p4nStoreState); markP4nUiDirty(); }
+        if(!g_p4nStoreState.qrModalOpen) {
+            if(pressed(ORBIS_PAD_BUTTON_R1)) switchTopBarTab(1);
+            else if(pressed(ORBIS_PAD_BUTTON_L1)) switchTopBarTab(-1);
+            if(pressed(ORBIS_PAD_BUTTON_SQUARE)) executeStoreCommand(p4n::ui::StoreCycleCategory(g_p4nStoreState,static_cast<int>(g_p4nStoreGames.size()),1));
+            if(pressed(ORBIS_PAD_BUTTON_TRIANGLE)) openCatalogSearchKeyboard();
+            if(pressed(ORBIS_PAD_BUTTON_L3) || pressed(ORBIS_PAD_BUTTON_R3)) toggleStoreSelectedFavorite();
         }
     }
-    if(pressed(ORBIS_PAD_BUTTON_R1) && page==3) cycleCatalogFilter(1);
-    else if(pressed(ORBIS_PAD_BUTTON_L1) && page==3) cycleCatalogFilter(-1);
-    if((pressed(ORBIS_PAD_BUTTON_L3)||pressed(ORBIS_PAD_BUTTON_R3)) && page==3) toggleSelectedCatalogFavorite();
-    if(pressed(ORBIS_PAD_BUTTON_SQUARE) && page==3 && catalogSearchActive) eraseCatalogSearchChar();
+    if(false) {
+        if(pressed(ORBIS_PAD_BUTTON_OPTIONS)) { p4n::ui::SearchToggleProfileMenu(g_p4nSearchState); markP4nUiDirty(); }
+        if(pressed(ORBIS_PAD_BUTTON_R1)) switchTopBarTab(1);
+        else if(pressed(ORBIS_PAD_BUTTON_L1)) switchTopBarTab(-1);
+        if(pressed(ORBIS_PAD_BUTTON_TRIANGLE)) openCatalogSearchKeyboard();
+        if(pressed(ORBIS_PAD_BUTTON_SQUARE)) { catalogSearch.clear(); g_p4nSearchState.query.clear(); rebuildSearchViewGames(); }
+        if(pressed(ORBIS_PAD_BUTTON_L3) || pressed(ORBIS_PAD_BUTTON_R3)) toggleSearchSelectedFavorite();
+    }
+    if(page==1) {
+        if(!g_p4nSettingsState.regionPickerOpen) {
+            if(pressed(ORBIS_PAD_BUTTON_OPTIONS)) { p4n::ui::SettingsToggleProfileMenu(g_p4nSettingsState); markP4nUiDirty(); }
+            if(!g_p4nSettingsState.profileMenuOpen) {
+                if(pressed(ORBIS_PAD_BUTTON_R1)) switchTopBarTab(1);
+                else if(pressed(ORBIS_PAD_BUTTON_L1)) switchTopBarTab(-1);
+                if(pressed(ORBIS_PAD_BUTTON_SQUARE) || pressed(ORBIS_PAD_BUTTON_TRIANGLE)) { (void)saveSettings(); markP4nUiDirty(); }
+            }
+        } else {
+            if(pressed(ORBIS_PAD_BUTTON_SQUARE)) { executeSettingsCommand({p4n::ui::SettingsCommandKind::RetryRegionFetch}); }
+        }
+    }
+    if(page==4) {
+        if(pressed(ORBIS_PAD_BUTTON_OPTIONS)) { p4n::ui::AccountToggleProfileMenu(g_p4nAccountState); markP4nUiDirty(); }
+        if(!g_p4nAccountState.profileMenuOpen) {
+            if(pressed(ORBIS_PAD_BUTTON_R1)) switchTopBarTab(1);
+            else if(pressed(ORBIS_PAD_BUTTON_L1)) switchTopBarTab(-1);
+        }
+    }
+    if(page==8) {
+        if(pressed(ORBIS_PAD_BUTTON_OPTIONS)) { p4n::ui::AboutToggleProfileMenu(g_p4nAboutState); markP4nUiDirty(); }
+        if(!g_p4nAboutState.profileMenuOpen) {
+            if(pressed(ORBIS_PAD_BUTTON_R1)) switchTopBarTab(1);
+            else if(pressed(ORBIS_PAD_BUTTON_L1)) switchTopBarTab(-1);
+        }
+    }
+    if(page==10) {
+        if(pressed(ORBIS_PAD_BUTTON_L1)) { p4n::ui::GameDetailCycleStore(g_p4nGameDetailState, -1); markP4nUiDirty(); }
+        else if(pressed(ORBIS_PAD_BUTTON_R1)) { p4n::ui::GameDetailCycleStore(g_p4nGameDetailState, 1); markP4nUiDirty(); }
+        if(!g_p4nGameDetailState.qrModalOpen && pressed(ORBIS_PAD_BUTTON_TRIANGLE)) {
+            toggleCatalogIndexFavorite(g_p4nGameDetailState.catalogIndex, g_p4nGameDetailState.fromStore);
+        }
+    }
     if(pressed(ORBIS_PAD_BUTTON_CROSS)) { if(page!=7) activate(); }
     if(pressed(ORBIS_PAD_BUTTON_CIRCLE) && page!=7) {
-        if(page==1 && settingsRegionPickerVisible) { settingsRegionPickerVisible=false; }
-        else if(page==1) { discardSettings(); page=0; selection=0; }
-        else if(page==3) backFromCatalog();
+        if(page==0) { if(p4n::ui::LibraryCancel(g_p4nLibraryState)) markP4nUiDirty(); }
+        else if(page==1) {
+            const auto cmd=p4n::ui::SettingsCancel(g_p4nSettingsState);
+            settingsRegionPickerVisible=g_p4nSettingsState.regionPickerOpen;
+            executeSettingsCommand(cmd);
+        }
+        else if(page==3) { if(!p4n::ui::StoreCancel(g_p4nStoreState)) { if(!catalogSearch.empty()) { catalogSearch.clear(); g_p4nStoreState.searchQuery.clear(); rebuildStoreViewGames(); } else openUiTab(p4n::ui::UiTab::Library); } else markP4nUiDirty(); }
+        else if(page==4) { if(p4n::ui::AccountCancel(g_p4nAccountState)) markP4nUiDirty(); else { cancelGfnLogin(); openUiTab(p4n::ui::UiTab::Library); } }
+        else if(page==8) { if(p4n::ui::AboutCancel(g_p4nAboutState)) markP4nUiDirty(); else openUiTab(p4n::ui::UiTab::Library); }
+        else if(page==10) { executeGameDetailCommand(p4n::ui::GameDetailCancel(g_p4nGameDetailState)); }
         else if(page==6) cancelPreparedLaunch();
-        else { if(page==4) cancelGfnLogin(); page=0; selection=0; }
+        else { page=0; selection=0; markP4nUiDirty(); }
     }
     const int axes[4]={static_cast<int>(ps4PadState.leftStick.x)-128,static_cast<int>(ps4PadState.leftStick.y)-128,
                        static_cast<int>(ps4PadState.rightStick.x)-128,static_cast<int>(ps4PadState.rightStick.y)-128};
@@ -5158,13 +8423,8 @@ static void pollNativePad() {
     }
 }
 static void activateStreamMenu() {
-    opennow::LogAppLifecycleEvent("STREAM_MENU_ACTIVATE",("selection="+std::to_string(streamMenuSelection)).c_str());
-    switch(streamMenuSelection) {
-    case 0: streamMenuVisible=false; suppressStreamInputBriefly(); statsLastSampleMs=0; break;
-    case 1: streamMenuVisible=false; suppressStreamInputBriefly(); statsLastSampleMs=0; page=0; selection=5; opennow::LogAppLifecycleEvent("STREAM_MINIMIZED"); break;
-    case 2: streamStatsVisible=!streamStatsVisible; streamMenuVisible=false; suppressStreamInputBriefly(); statsLastSampleMs=0; break;
-    case 3: streamMenuVisible=false; leaveStream(); break;
-    }
+    // v1.22.3: menu heredado desactivado; el panel lateral se gestiona en processInGamePadMenuAndGestures().
+    opennow::LogAppLifecycleEvent("STREAM_MENU_LEGACY_IGNORED",("selection="+std::to_string(streamMenuSelection)).c_str());
 }
 // Strict input trap for the beta disclaimer.
 //
@@ -5176,6 +8436,8 @@ static void activateStreamMenu() {
 //
 // Returns true when the event was consumed and must not reach the UI.
 static bool consumeDisclaimerEvent(const SDL_Event& ev) {
+    (void)ev;
+    return false;
     if(!betaDisclaimerVisible) return false;
     const bool isButtonDown =
         (ev.type==SDL_JOYBUTTONDOWN && !SDL_GameControllerFromInstanceID(ev.jbutton.which)) ||
@@ -5224,62 +8486,90 @@ static bool consumeDisclaimerEvent(const SDL_Event& ev) {
 }
 
 static void handleKey(SDL_Keycode key) {
-    if(page==1 && settingsRegionPickerVisible) {
-        if(key==SDLK_UP || key==SDLK_w) nav(-1);
-        else if(key==SDLK_DOWN || key==SDLK_s) nav(1);
-        else if(key==SDLK_RETURN || key==SDLK_SPACE) commitSettingsRegionSelection();
-        else if(key==SDLK_ESCAPE || key==SDLK_BACKSPACE) settingsRegionPickerVisible=false;
-        return;
+    if(page==1 && key==SDLK_F2) { (void)saveSettings(); markP4nUiDirty(); return; }
+    if(page==3 && key==SDLK_F3) { toggleStoreSelectedFavorite(); return; }
+    if(page==10 && key==SDLK_F3) { toggleCatalogIndexFavorite(g_p4nGameDetailState.catalogIndex, g_p4nGameDetailState.fromStore); return; }
+    if(page==9 && key==SDLK_F3) { toggleSearchSelectedFavorite(); return; }
+    if(page==9 && key==SDLK_BACKSPACE) { eraseCatalogSearchChar(); return; }
+    if (key==SDLK_UP || (key==SDLK_w && page!=9)) nav(-1);
+    else if (key==SDLK_DOWN || (key==SDLK_s && page!=9)) nav(1);
+    else if (key==SDLK_LEFT || (key==SDLK_a && page!=9)) moveHorizontal(-1);
+    else if (key==SDLK_RIGHT || (key==SDLK_d && page!=9)) moveHorizontal(1);
+    else if (key==SDLK_RETURN || (key==SDLK_SPACE && page!=9)) activate();
+    else if((page==0 || page==1 || page==3 || page==4 || page==8) && key==SDLK_TAB) switchTopBarTab((SDL_GetModState()&KMOD_SHIFT)?-1:1);
+    else if(page==0 && key==SDLK_F1) { p4n::ui::LibraryToggleProfileMenu(g_p4nLibraryState); markP4nUiDirty(); }
+    else if(page==1 && key==SDLK_F1) { p4n::ui::SettingsToggleProfileMenu(g_p4nSettingsState); markP4nUiDirty(); }
+    else if(page==3 && key==SDLK_F1) { p4n::ui::StoreToggleProfileMenu(g_p4nStoreState); markP4nUiDirty(); }
+    else if(page==4 && key==SDLK_F1) { p4n::ui::AccountToggleProfileMenu(g_p4nAccountState); markP4nUiDirty(); }
+    else if(page==8 && key==SDLK_F1) { p4n::ui::AboutToggleProfileMenu(g_p4nAboutState); markP4nUiDirty(); }
+    else if(page==0 && (key==SDLK_ESCAPE || key==SDLK_BACKSPACE)) { if(p4n::ui::LibraryCancel(g_p4nLibraryState)) markP4nUiDirty(); }
+    else if(page==1 && (key==SDLK_ESCAPE || key==SDLK_BACKSPACE)) {
+        const auto cmd=p4n::ui::SettingsCancel(g_p4nSettingsState);
+        settingsRegionPickerVisible=g_p4nSettingsState.regionPickerOpen;
+        executeSettingsCommand(cmd);
     }
-    if(page==3 && key==SDLK_F3) { toggleSelectedCatalogFavorite(); return; }
-    if(page==3 && catalogSearchActive) {
-        if(key==SDLK_BACKSPACE) eraseCatalogSearchChar();
-        else if(key==SDLK_ESCAPE || key==SDLK_RETURN || key==SDLK_KP_ENTER) toggleCatalogSearch();
-        else if(key==SDLK_TAB) cycleCatalogFilter((SDL_GetModState()&KMOD_SHIFT)?-1:1);
-        else if(key==SDLK_UP) nav(-1);
-        else if(key==SDLK_DOWN) nav(1);
-        return;
-    }
-    if (key==SDLK_UP || key==SDLK_w) nav(-1);
-    else if (key==SDLK_DOWN || key==SDLK_s) nav(1);
-    else if (key==SDLK_LEFT || key==SDLK_a) moveHorizontal(-1);
-    else if (key==SDLK_RIGHT || key==SDLK_d) moveHorizontal(1);
-    else if (key==SDLK_RETURN || key==SDLK_SPACE) activate();
-    else if(page==3 && key==SDLK_TAB) cycleCatalogFilter((SDL_GetModState()&KMOD_SHIFT)?-1:1);
-    else if(page==3 && (key==SDLK_y || key==SDLK_SLASH)) toggleCatalogSearch();
+    else if(page==3 && (key==SDLK_ESCAPE || key==SDLK_BACKSPACE)) { if(!p4n::ui::StoreCancel(g_p4nStoreState)) { if(!catalogSearch.empty()) { catalogSearch.clear(); g_p4nStoreState.searchQuery.clear(); rebuildStoreViewGames(); } else openUiTab(p4n::ui::UiTab::Library); } else markP4nUiDirty(); }
+    else if(page==4 && (key==SDLK_ESCAPE || key==SDLK_BACKSPACE)) { if(p4n::ui::AccountCancel(g_p4nAccountState)) markP4nUiDirty(); else { cancelGfnLogin(); openUiTab(p4n::ui::UiTab::Library); } }
+    else if(page==8 && (key==SDLK_ESCAPE || key==SDLK_BACKSPACE)) { if(p4n::ui::AboutCancel(g_p4nAboutState)) markP4nUiDirty(); else openUiTab(p4n::ui::UiTab::Library); }
+    else if(page==10 && (key==SDLK_ESCAPE || key==SDLK_BACKSPACE)) { executeGameDetailCommand(p4n::ui::GameDetailCancel(g_p4nGameDetailState)); }
     else if (key==SDLK_ESCAPE || key==SDLK_BACKSPACE) {
-        if(page==1) discardSettings();
-        if(page==4) cancelGfnLogin();
         if(page==6) { cancelPreparedLaunch(); return; }
-        page=0; selection=0;
+        page=0; selection=0; markP4nUiDirty();
     }
 }
 static void handleMousePosition(int x,int y) {
-    if(page==0) {
-        // EL HIT-TEST DEL RATON TIENE QUE USAR LA MISMA REJILLA QUE EL DIBUJADO.
-        // Estaba con `ys[]={265,440,615,790}`: CUATRO filas, cuando la rejilla tiene TRES. Con un
-        // clic por debajo de y=755 (que no es ninguna tarjeta) `i` podia llegar a 6 u 8, sacando la
-        // seleccion del rango valido. Ahora las dos constantes salen del mismo sitio.
-        const int xs[2]={120,980};
-        const int ys[kHomeRows]={265,440,615};
-        for(int i=0;i<kHomeCardCount;i++) {
-            const int row=i/2,col=i%2;
-            if(x>=xs[col] && x<xs[col]+820 && y>=ys[row] && y<ys[row]+140) { selection=i; break; }
+    if(page==0 && !g_p4nLibraryState.profileMenuOpen) {
+        for(size_t i=0;i<g_p4nLibraryLayout.recentCardRects.size() && i<g_p4nLibraryLayout.recentCardIndices.size();++i) {
+            if(g_p4nLibraryLayout.recentCardRects[i].contains(x,y)) {
+                if(g_p4nLibraryState.focusZone!=p4n::ui::LibraryFocusZone::RecentRow || g_p4nLibraryState.recentSelected!=g_p4nLibraryLayout.recentCardIndices[i]) {
+                    g_p4nLibraryState.focusZone=p4n::ui::LibraryFocusZone::RecentRow;
+                    g_p4nLibraryState.recentSelected=g_p4nLibraryLayout.recentCardIndices[i];
+                    markP4nUiDirty();
+                }
+                return;
+            }
+        }
+        for(size_t i=0;i<g_p4nLibraryLayout.gridCardRects.size() && i<g_p4nLibraryLayout.gridCardIndices.size();++i) {
+            if(g_p4nLibraryLayout.gridCardRects[i].contains(x,y)) {
+                if(g_p4nLibraryState.focusZone!=p4n::ui::LibraryFocusZone::LibraryGrid || g_p4nLibraryState.gridSelected!=g_p4nLibraryLayout.gridCardIndices[i]) {
+                    g_p4nLibraryState.focusZone=p4n::ui::LibraryFocusZone::LibraryGrid;
+                    g_p4nLibraryState.gridSelected=g_p4nLibraryLayout.gridCardIndices[i];
+                    markP4nUiDirty();
+                }
+                return;
+            }
         }
     }
-    else if(page==1) {
-        // 7 filas, coincidiendo con el dibujado (y=252+i*58, alto 50). Si estos numeros
-        // no coinciden con los del panel, el clic de raton selecciona la fila equivocada.
-        // Mismas constantes que el dibujado (kRowTop=268, kRowStep=46, kRowH=42). Si no coinciden,
-    // el clic de raton selecciona la fila equivocada.
-    for(int i=0;i<15;i++) { const int rowY=268+i*42; if(y>=rowY && y<rowY+38) { selection=i; break; } }
-    } else if(page==3 && catalogState.load()==2) {
-        if(y>=292 && y<360 && x<850) { catalogSearchActive=true; SDL_StartTextInput(); }
-        else if(y>=292 && y<360 && x>=850) cycleCatalogFilter();
-        else if(y>=390 && y<912) {
-            const int row=(y-390)/58;
-            const int index=catalogOffset+row;
-            if(index<catalogVisibleCount) catalogSelection=index;
+    else if(page==1 && !g_p4nSettingsState.profileMenuOpen && !g_p4nSettingsState.regionPickerOpen) {
+        for(size_t i=0;i<g_p4nSettingsLayout.itemRects.size();++i) {
+            if(g_p4nSettingsLayout.itemRects[i].contains(x,y)) {
+                if(g_p4nSettingsState.focusZone!=p4n::ui::SettingsFocusZone::Items || g_p4nSettingsState.selectedItem!=static_cast<int>(i)) {
+                    g_p4nSettingsState.focusZone=p4n::ui::SettingsFocusZone::Items;
+                    g_p4nSettingsState.selectedItem=static_cast<int>(i);
+                    markP4nUiDirty();
+                }
+                break;
+            }
+        }
+    } else if(page==3 && !g_p4nStoreState.qrModalOpen && !g_p4nStoreState.profileMenuOpen) {
+        for(size_t i=0;i<g_p4nStoreLayout.visibleCardRects.size() && i<g_p4nStoreLayout.visibleCardIndices.size();++i) {
+            if(g_p4nStoreLayout.visibleCardRects[i].contains(x,y)) {
+                if(g_p4nStoreState.selectedIndex!=g_p4nStoreLayout.visibleCardIndices[i]) {
+                    g_p4nStoreState.selectedIndex=g_p4nStoreLayout.visibleCardIndices[i];
+                    markP4nUiDirty();
+                }
+                break;
+            }
+        }
+    } else if(page==9 && !g_p4nSearchState.profileMenuOpen) {
+        for(size_t i=0;i<g_p4nSearchLayout.visibleCardRects.size() && i<g_p4nSearchLayout.visibleCardIndices.size();++i) {
+            if(g_p4nSearchLayout.visibleCardRects[i].contains(x,y)) {
+                if(g_p4nSearchState.selectedIndex!=g_p4nSearchLayout.visibleCardIndices[i]) {
+                    g_p4nSearchState.selectedIndex=g_p4nSearchLayout.visibleCardIndices[i];
+                    markP4nUiDirty();
+                }
+                break;
+            }
         }
     } else selection=0;
 }
@@ -5346,7 +8636,7 @@ static int pageTransitionAlpha() {
 // AMBITO DE FICHERO, no dentro de `main()`: las usan tanto `main()` (la etapa STAGE_DRAW) como
 // `draw()`, que es una funcion aparte. Puestas dentro de `main()` no serian visibles desde `draw()`.
 //
-// MOTIVO: el cierre inesperado que se reporto dejo esta traza en `/data/gfnps4/last_stage.txt`:
+// MOTIVO: el cierre inesperado que se reporto dejo esta traza en `/data/p4ncloud/last_stage.txt`:
 //
 //     stage=5 name=DRAW beat=1037
 //
@@ -5413,6 +8703,379 @@ enum : int {
     STAGE_SDL_UPDATE_WINDOW    = 27   // antes de SDL_UpdateWindowSurface (el flip del driver)
 };
 
+static void blitP4nCanvasToActiveSurface() {
+    SDL_Surface* dst = pigletVideoActive ? pigletOverlaySurface : (g_ownCanvas ? g_ownCanvas : (window ? SDL_GetWindowSurface(window) : nullptr));
+    if(!dst || !dst->pixels || g_p4nCanvas.Empty()) return;
+    if(SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
+    const bool dstIsBgra = (dst->format && dst->format->format == SDL_PIXELFORMAT_ARGB8888);
+    if(dstIsBgra) {
+        g_p4nCanvas.CopyToBgraPitch(static_cast<uint8_t*>(dst->pixels), dst->w, dst->h, dst->pitch);
+    } else {
+        g_p4nCanvas.CopyToRgbaPitch(static_cast<uint8_t*>(dst->pixels), dst->w, dst->h, dst->pitch);
+    }
+    if(SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+}
+static void syncImageCacheTargets(int canvasW, int canvasH) {
+    const int marginX = p4n::ui::theme::ScaleX(p4n::ui::theme::kMarginX, canvasW);
+    const int contentW = std::max(320, canvasW - marginX * 2);
+    const int gap = p4n::ui::theme::ScaleX(18, canvasW);
+    const int cardW = std::max(80, (contentW - gap * (p4n::ui::kLibraryVisibleCards - 1)) / p4n::ui::kLibraryVisibleCards);
+    const int cardH = p4n::ui::theme::ScaleY(374, canvasH);
+    // v1.25: Fondo panoramico a resolucion de lienzo (para Detalle del juego y cola de inicio)
+    g_p4nImageCache.SetTargetSizes(cardW, cardH, canvasW, canvasH);
+
+    // Tamano exacto de tarjeta en Tienda (3x6 sin banner) para ruta rapida memcpy 1:1 en BlitImageCover
+    const int sTopBarH = p4n::ui::theme::ScaleY(p4n::ui::theme::kTopBarHeight, canvasH);
+    const int sCatH    = p4n::ui::theme::ScaleY(38, canvasH);
+    const int sGridTop = sTopBarH + p4n::ui::theme::ScaleY(16, canvasH) + sCatH + p4n::ui::theme::ScaleY(16, canvasH);
+    const int sFooterY = canvasH - p4n::ui::theme::ScaleY(p4n::ui::theme::kFooterHeight, canvasH);
+    const int sAvailH  = std::max(120, sFooterY - sGridTop - p4n::ui::theme::ScaleY(10, canvasH));
+    const int sGapX    = p4n::ui::theme::ScaleX(20, canvasW);
+    const int sGapY    = p4n::ui::theme::ScaleY(16, canvasH);
+    const int sCardW   = std::max(80, (contentW - sGapX * (p4n::ui::kStoreGridCols - 1)) / p4n::ui::kStoreGridCols);
+    const int sRowH    = (sAvailH - sGapY * (p4n::ui::kStoreGridVisibleRows - 1)) / p4n::ui::kStoreGridVisibleRows;
+    const int sCardH   = std::max(p4n::ui::theme::ScaleY(110, canvasH), sRowH - p4n::ui::theme::ScaleY(24, canvasH));
+    g_p4nImageCache.SetStoreCoverTargetSize(sCardW, sCardH);
+}
+static void prepareStreamLaunchWallpaper() {
+    const int cw = (g_ownCanvas && g_ownCanvas->w > 0) ? g_ownCanvas->w : (W > 0 ? W : 1920);
+    const int ch = (g_ownCanvas && g_ownCanvas->h > 0) ? g_ownCanvas->h : (H > 0 ? H : 1080);
+    if (g_p4nLaunchBaseValid && g_p4nLaunchBaseCanvas.Width() == cw && g_p4nLaunchBaseCanvas.Height() == ch) {
+        return;
+    }
+    std::string heroUrl;
+    if (const CatalogGame* lg = lookupCatalogGame(g_lastLaunchedCatalogIndex, g_lastLaunchedFromStore)) {
+        if (lg->heroImageUrl[0]) heroUrl = lg->heroImageUrl;
+    }
+    if (heroUrl.empty()) heroUrl = launchCoverUrl;
+    std::shared_ptr<const p4n::ui::RgbaImage> bgImg;
+    if (!heroUrl.empty()) {
+        bgImg = g_p4nImageCache.RequestHeroDebounced(heroUrl, SDL_GetTicks(), 0);
+        if (!bgImg && !launchCoverUrl.empty()) bgImg = g_p4nImageCache.RequestCover(launchCoverUrl, true);
+    }
+    g_p4nLaunchBaseCanvas.Resize(cw, ch);
+    if (bgImg && bgImg->valid()) {
+        g_p4nLaunchBaseCanvas.BlitImageCover(*bgImg, p4n::ui::Rect{0, 0, cw, ch}, 0, 255);
+        g_p4nLaunchBaseCanvas.FillGradientV(p4n::ui::Rect{0, 0, cw, ch}, p4n::ui::Rgba{8, 11, 15, 118}, p4n::ui::Rgba{8, 11, 15, 204});
+    } else {
+        g_p4nLaunchBaseCanvas.FillCachedMatteBackground(p4n::ui::theme::kBgBase, p4n::ui::Rgba{8, 11, 14, 255});
+    }
+    g_p4nLaunchBaseValid = true;
+}
+static void drawStreamWaitingWallpaper(bool isPendingOwner) {
+    (void)isPendingOwner;
+    const int cw = (g_ownCanvas && g_ownCanvas->w > 0) ? g_ownCanvas->w : (W > 0 ? W : 1920);
+    const int ch = (g_ownCanvas && g_ownCanvas->h > 0) ? g_ownCanvas->h : (H > 0 ? H : 1080);
+    if (g_p4nCanvas.Width() != cw || g_p4nCanvas.Height() != ch) g_p4nCanvas.Resize(cw, ch);
+    if (g_p4nLaunchBaseValid && !g_p4nLaunchBaseCanvas.Empty()) {
+        g_p4nCanvas.BlitRawCanvas(g_p4nLaunchBaseCanvas);
+    } else {
+        g_p4nCanvas.FillCachedMatteBackground(p4n::ui::theme::kBgBase, p4n::ui::Rgba{8, 11, 14, 255});
+    }
+    // Barra de progreso sutil en el borde inferior sobre el fondo del juego (sin ventana 'Preparando el equipo')
+    const int barH = std::max(4, p4n::ui::theme::ScaleY(5, ch));
+    const int barY = ch - barH;
+    g_p4nCanvas.FillRect(p4n::ui::Rect{0, barY, cw, barH}, p4n::ui::Rgba{14, 19, 24, 180});
+    // Barra unidireccional continua de izquierda a derecha (sin rebote, v1.26.12)
+    const int segW = std::max(160, cw / 4);
+    const int span = cw + segW;
+    const int segX = static_cast<int>((SDL_GetTicks() / 3u) % static_cast<uint32_t>(span)) - segW;
+    g_p4nCanvas.PushClip(p4n::ui::Rect{0, barY, cw, barH});
+    g_p4nCanvas.FillRect(p4n::ui::Rect{segX, barY, segW, barH}, p4n::ui::theme::kLime);
+    g_p4nCanvas.PopClip();
+    blitP4nCanvasToActiveSurface();
+}
+static void drawModernLibraryAndOverlay() {
+    const int cw = (g_ownCanvas && g_ownCanvas->w > 0) ? g_ownCanvas->w : (W > 0 ? W : 1920);
+    const int ch = (g_ownCanvas && g_ownCanvas->h > 0) ? g_ownCanvas->h : (H > 0 ? H : 1080);
+    if(g_p4nCanvas.Width() != cw || g_p4nCanvas.Height() != ch) {
+        g_p4nCanvas.Resize(cw, ch);
+        g_p4nLaunchBaseValid = false;
+        syncImageCacheTargets(cw, ch);
+        markP4nUiDirty();
+    }
+    const Uint32 nowMs = SDL_GetTicks();
+    const bool isLaunchOverlay = (page == 6);
+    const int basePage = isLaunchOverlay ? g_launchReturnPage : page;
+    const int curAuthSt = authState.load();
+    const bool signedInNow = (curAuthSt == 3);
+    const int catSt = catalogState.load();
+    const bool loadingNow = (catSt == 1);
+    const bool errNow = (catSt == 3);
+    const int storeCatSt = storeCatalogState.load();
+    const bool storeLoadingNow = (storeCatSt == 1);
+    const bool storeErrNow = (storeCatSt == 3);
+    const uint64_t imgRev = g_p4nImageCache.Revision();
+    const int lState = launchState.load();
+    const int lCloud = launchCloudStatus.load();
+    const int lQueue = launchQueuePosition.load();
+    const int lPolls = launchPollCount.load();
+    const int regSt = settingsRegionState.load();
+    const int spdSt = (testKind == 1) ? probeState.load() : 0;
+    const int spdMbps = (testKind == 1) ? probeSpeedMbps10.load() : 0;
+    static int s_prevAuthSt = -1, s_prevCatSt = -1, s_prevStoreCatSt = -1, s_prevLang = -1, s_prevRec = -1, s_prevRem = -1;
+    static int s_prevPage = -1, s_prevLState = -1, s_prevLCloud = -1, s_prevLQueue = -1, s_prevLPolls = -1;
+    static int s_prevRegSt = -1, s_prevSpdSt = -1, s_prevSpdMbps = -1, s_prevSaveRes = -99;
+    if(s_prevAuthSt != curAuthSt || s_prevCatSt != catSt || s_prevStoreCatSt != storeCatSt || s_prevLang != language ||
+       s_prevRec != (g_activeRecoverableSession?1:0) || s_prevRem != (rememberLogin?1:0) || s_prevPage != page ||
+       s_prevLState != lState || s_prevLCloud != lCloud || s_prevLQueue != lQueue || s_prevLPolls != lPolls ||
+       s_prevRegSt != regSt || s_prevSpdSt != spdSt || s_prevSpdMbps != spdMbps || s_prevSaveRes != saveResult ||
+       imgRev != g_p4nLastImageRev) {
+        if(s_prevPage != page) g_p4nLaunchBaseValid = false;
+        s_prevAuthSt = curAuthSt; s_prevCatSt = catSt; s_prevStoreCatSt = storeCatSt; s_prevLang = language;
+        s_prevRec = g_activeRecoverableSession ? 1 : 0; s_prevRem = rememberLogin ? 1 : 0; s_prevPage = page;
+        s_prevLState = lState; s_prevLCloud = lCloud; s_prevLQueue = lQueue; s_prevLPolls = lPolls;
+        s_prevRegSt = regSt; s_prevSpdSt = spdSt; s_prevSpdMbps = spdMbps; s_prevSaveRes = saveResult;
+        g_p4nLastImageRev = imgRev;
+        g_p4nUiDirty = true;
+    }
+    const bool liveSearchingNow = liveSearchRunning.load(std::memory_order_acquire) && !g_p4nStoreState.searchQuery.empty();
+    const bool needLoadingAnim = (page == 0 && loadingNow && g_p4nLibraryGames.empty()) ||
+                                 (page == 3 && ((storeLoadingNow && g_p4nStoreGames.empty()) || liveSearchingNow)) ||
+                                 (page == 1 && (regSt == 1 || spdSt == 1)) ||
+                                 (page == 4 && curAuthSt == 1);
+    // Auto-rotacion suave del banner destacado de Tienda cada 7.5 s cuando el usuario no lo esta manipulando
+    static Uint32 s_lastHeroRotateMs = 0;
+    if (page == 3 && !isLaunchOverlay && g_p4nStoreState.searchQuery.empty() && g_p4nStoreState.scrollRow == 0 &&
+        !g_p4nStoreState.profileMenuOpen && !g_p4nStoreState.qrModalOpen &&
+        g_p4nStoreState.focusZone != p4n::ui::StoreFocusZone::Hero && g_p4nStoreState.heroCount > 1) {
+        if (s_lastHeroRotateMs == 0) s_lastHeroRotateMs = nowMs;
+        else if (static_cast<Uint32>(nowMs - s_lastHeroRotateMs) >= 7500u) {
+            s_lastHeroRotateMs = nowMs;
+            g_p4nStoreState.heroIndex = (g_p4nStoreState.heroIndex + 1) % g_p4nStoreState.heroCount;
+            g_p4nUiDirty = true;
+        }
+    } else {
+        s_lastHeroRotateMs = nowMs;
+    }
+    const bool needLaunchAnim  = (isLaunchOverlay && (lState == 1 || lState == 2));
+    const bool needHeroDebounce = (!isLaunchOverlay && g_p4nImageCache.HasPendingHeroDebounce());
+    if((needLoadingAnim || needLaunchAnim || needHeroDebounce) &&
+       static_cast<Uint32>(nowMs - g_p4nLastAnimTick) >= 50u) {
+        g_p4nLastAnimTick = nowMs;
+        g_p4nUiDirty = true;
+    }
+    if(g_p4nUiDirty) {
+        std::string uName, uSub;
+        if(signedInNow) {
+            SDL_LockMutex(authMutex);
+            uName = !authSession.user.display_name.empty() ? authSession.user.display_name : authSession.user.email;
+            uSub = authSession.user.membership_tier;
+            SDL_UnlockMutex(authMutex);
+        }
+        const std::string linkedSum = buildProfileLinkedSummary();
+        auto drawBaseInto = [&](p4n::ui::Canvas& target) {
+            if(basePage == 1) {
+                g_p4nSettingsState.language = language;
+                g_p4nSettingsState.signedIn = signedInNow;
+                g_p4nSettingsState.hasRecoverableSession = g_activeRecoverableSession;
+                g_p4nSettingsState.userName = uName;
+                g_p4nSettingsState.userSubtitle = uSub;
+                g_p4nSettingsState.linkedSummary = linkedSum;
+                g_p4nSettingsState.appVersion = GFN_APP_VERSION;
+                p4n::ui::SettingsValues sv{};
+                sv.language = language;
+                sv.inputDevice = inputDevice;
+                sv.resolution = resolution;
+                sv.fps = fps;
+                sv.bitrate = bitrate;
+                sv.networkMode = networkMode;
+                sv.imageQualityMode = imageQualityMode;
+                sv.audioBufferMs = audioBufferMs;
+                sv.gameLanguage = gameLanguage;
+                sv.decoderMode = decoderMode;
+                sv.sharpnessLevel = sharpnessLevel;
+                sv.rememberLogin = rememberLogin;
+                sv.streamRegion = streamRegion;
+                sv.regionLabel = settingsRegionLabel();
+                sv.regionState = regSt;
+                sv.speedTestState = spdSt;
+                sv.speedTestMbps10 = spdMbps;
+                sv.speedTestHttpStatus = (testKind == 1) ? probeHttpStatus.load() : 0;
+                sv.gyroEnabled = g_gyroConfig.enabled;
+                sv.gyroButton = g_gyroConfig.button;
+                sv.gyroOutputMode = g_gyroConfig.outputMode;
+                sv.gyroSensitivityPct = g_gyroConfig.sensitivityPct;
+                sv.gyroAccelMode = g_gyroConfig.accelMode;
+                sv.gyroAxisMode = g_gyroConfig.axisMode;
+                sv.gyroListeningButton = g_gyroListeningButton;
+                sv.gyroCalibrating = g_gyroCalibrator.running;
+                sv.gyroCalibProgressPct = g_gyroCalibrator.progressPct;
+                sv.gyroLiveMotionPct = g_gyroCalibrator.liveMotionPct;
+                sv.gyroCalibResult = g_gyroCalibrator.lastResult;
+                sv.gyroHasBias = (p4n::gyro::EncodeGyroBiasMrad10(g_gyroConfig.biasX) != 0 ||
+                                  p4n::gyro::EncodeGyroBiasMrad10(g_gyroConfig.biasY) != 0 ||
+                                  p4n::gyro::EncodeGyroBiasMrad10(g_gyroConfig.biasZ) != 0);
+                sv.hasUnsavedChanges = hasUnsavedSettingsChanges();
+                sv.saveResult = saveResult;
+                const auto regEntries = buildSettingsRegionEntries();
+                p4n::ui::ClampSettingsState(g_p4nSettingsState, static_cast<int>(regEntries.size()));
+                g_p4nSettingsLayout = p4n::ui::DrawSettingsView(
+                    target, g_p4nFont, g_p4nSettingsState, sv, regEntries,
+                    g_p4nBrandLogo.valid() ? &g_p4nBrandLogo : nullptr, nowMs);
+            } else if(basePage == 8) {
+                g_p4nAboutState.language = language;
+                g_p4nAboutState.signedIn = signedInNow;
+                g_p4nAboutState.hasRecoverableSession = g_activeRecoverableSession;
+                g_p4nAboutState.userName = uName;
+                g_p4nAboutState.userSubtitle = uSub;
+                g_p4nAboutState.linkedSummary = linkedSum;
+                g_p4nAboutState.appVersion = GFN_APP_VERSION;
+                g_p4nAboutState.titleId = "JOAN00001";
+                g_p4nAboutState.dataPath = "/data/p4ncloud";
+                p4n::ui::ClampAboutState(g_p4nAboutState);
+                g_p4nAboutLayout = p4n::ui::DrawAboutView(
+                    target, g_p4nFont, g_p4nAboutState,
+                    g_p4nBrandLogo.valid() ? &g_p4nBrandLogo : nullptr);
+            } else if(basePage == 4) {
+                g_p4nAccountState.language = language;
+                g_p4nAccountState.authState = curAuthSt;
+                g_p4nAccountState.hasRecoverableSession = g_activeRecoverableSession;
+                g_p4nAccountState.rememberLogin = rememberLogin;
+                g_p4nAccountState.linkedSummary = linkedSum;
+                g_p4nAccountState.regionLabel = settingsRegionLabel();
+                g_p4nAccountState.appVersion = GFN_APP_VERSION;
+                {
+                    SDL_LockMutex(authMutex);
+                    g_p4nAccountState.userName = authSession.user.display_name;
+                    g_p4nAccountState.userEmail = authSession.user.email;
+                    g_p4nAccountState.membershipTier = authSession.user.membership_tier;
+                    g_p4nAccountState.qrVerificationUri = authChallenge.verification_uri_complete;
+                    g_p4nAccountState.qrUserCode = authChallenge.user_code;
+                    g_p4nAccountState.authError = authError;
+                    SDL_UnlockMutex(authMutex);
+                }
+                p4n::ui::ClampAccountState(g_p4nAccountState);
+                g_p4nAccountLayout = p4n::ui::DrawAccountView(
+                    target, g_p4nFont, g_p4nAccountState,
+                    g_p4nBrandLogo.valid() ? &g_p4nBrandLogo : nullptr,
+                    encodeQrMatrixForUi, nowMs);
+            } else if(basePage == 10) {
+                g_p4nGameDetailState.language = language;
+                g_p4nGameDetailState.signedIn = signedInNow;
+                g_p4nGameDetailState.userName = uName;
+                g_p4nGameDetailState.userTier = uSub;
+                g_p4nGameDetailState.regionLabel = settingsRegionLabel();
+                g_p4nGameDetailState.appVersion = GFN_APP_VERSION;
+                p4n::ui::ClampGameDetailState(g_p4nGameDetailState);
+                g_p4nGameDetailLayout = p4n::ui::DrawGameDetailView(
+                    target, g_p4nFont, g_p4nGameDetailState,
+                    &g_p4nImageCache, g_p4nBrandLogo.valid() ? &g_p4nBrandLogo : nullptr,
+                    encodeQrMatrixForUi, nowMs);
+            } else if(basePage == 3) {
+                g_p4nStoreState.language = language;
+                g_p4nStoreState.signedIn = signedInNow;
+                g_p4nStoreState.catalogLoading = storeLoadingNow;
+                g_p4nStoreState.catalogError = storeErrNow;
+                g_p4nStoreState.fullCatalogLoaded = catalogFullLoaded.load(std::memory_order_acquire);
+                g_p4nStoreState.liveSearching = liveSearchingNow;
+                g_p4nStoreState.hasRecoverableSession = g_activeRecoverableSession;
+                g_p4nStoreState.recoverableTitle = activeGameTitle;
+                g_p4nStoreState.appVersion = GFN_APP_VERSION;
+                g_p4nStoreState.userName = uName;
+                g_p4nStoreState.userSubtitle = uSub;
+                g_p4nStoreState.linkedSummary = linkedSum;
+                g_p4nStoreState.searchKeyboardActive = catalogSearchActive;
+                if(g_p4nStoreState.searchQuery != catalogSearch) {
+                    g_p4nStoreState.searchQuery = catalogSearch;
+                    rebuildStoreViewGames();
+                }
+                p4n::ui::ClampStoreState(g_p4nStoreState, static_cast<int>(g_p4nStoreGames.size()));
+                g_p4nStoreLayout = p4n::ui::DrawStoreView(
+                    target, g_p4nFont, g_p4nStoreState, g_p4nStoreGames,
+                    &g_p4nImageCache, g_p4nBrandLogo.valid() ? &g_p4nBrandLogo : nullptr,
+                    encodeQrMatrixForUi, nowMs);
+            } else {
+                g_p4nLibraryState.language = language;
+                g_p4nLibraryState.signedIn = signedInNow;
+                g_p4nLibraryState.catalogLoading = loadingNow && g_p4nLibraryGames.empty();
+                g_p4nLibraryState.catalogError = errNow;
+                g_p4nLibraryState.hasRecoverableSession = g_activeRecoverableSession;
+                g_p4nLibraryState.recoverableTitle = activeGameTitle;
+                g_p4nLibraryState.appVersion = GFN_APP_VERSION;
+                g_p4nLibraryState.userName = uName;
+                g_p4nLibraryState.userSubtitle = uSub;
+                g_p4nLibraryState.linkedSummary = linkedSum;
+                p4n::ui::ClampLibraryState(g_p4nLibraryState,
+                                           static_cast<int>(g_p4nLibraryRecentGames.size()),
+                                           static_cast<int>(g_p4nLibraryGames.size()));
+                g_p4nLibraryLayout = p4n::ui::DrawLibraryView(
+                    target, g_p4nFont, g_p4nLibraryState, g_p4nLibraryRecentGames, g_p4nLibraryGames,
+                    &g_p4nImageCache, g_p4nBrandLogo.valid() ? &g_p4nBrandLogo : nullptr, nowMs);
+            }
+        };
+
+        if(isLaunchOverlay) {
+            std::string launchHeroUrl;
+            if(const CatalogGame* lg = lookupCatalogGame(g_lastLaunchedCatalogIndex, g_lastLaunchedFromStore)) {
+                if(lg->heroImageUrl[0]) launchHeroUrl = lg->heroImageUrl;
+            }
+            if(launchHeroUrl.empty()) launchHeroUrl = launchCoverUrl;
+            std::shared_ptr<const p4n::ui::RgbaImage> heroBgImg;
+            if(!launchHeroUrl.empty()) heroBgImg = g_p4nImageCache.RequestHeroDebounced(launchHeroUrl, nowMs, 0);
+
+            // Cachear el banner escalado a pantalla completa en g_p4nLaunchBaseCanvas para mantener 60 FPS en cola.
+            static const p4n::ui::RgbaImage* s_launchBaseHeroPtr = nullptr;
+            const p4n::ui::RgbaImage* curHeroPtr = (heroBgImg && heroBgImg->valid()) ? heroBgImg.get() : nullptr;
+            if(!g_p4nLaunchBaseValid || g_p4nLaunchBaseCanvas.Width() != cw || g_p4nLaunchBaseCanvas.Height() != ch || s_launchBaseHeroPtr != curHeroPtr) {
+                g_p4nLaunchBaseCanvas.Resize(cw, ch);
+                if(curHeroPtr) {
+                    g_p4nLaunchBaseCanvas.BlitImageCover(*curHeroPtr, p4n::ui::Rect{0, 0, cw, ch}, 0, 255);
+                    g_p4nLaunchBaseCanvas.FillGradientV(p4n::ui::Rect{0, 0, cw, ch}, p4n::ui::Rgba{8, 11, 15, 168}, p4n::ui::Rgba{8, 11, 15, 232});
+                } else {
+                    drawBaseInto(g_p4nLaunchBaseCanvas);
+                    g_p4nLaunchBaseCanvas.FillRect(p4n::ui::Rect{0, 0, cw, ch}, p4n::ui::theme::kOverlayScrim);
+                }
+                s_launchBaseHeroPtr = curHeroPtr;
+                g_p4nLaunchBaseValid = true;
+            }
+            g_p4nCanvas.BlitRawCanvas(g_p4nLaunchBaseCanvas);
+            logLaunchDrawStage(1, "header");
+            p4n::ui::LaunchOverlayState lo{};
+            lo.language = language;
+            lo.launchState = lState;
+            lo.cloudStatus = lCloud;
+            lo.queuePosition = lQueue;
+            lo.rawQueuePosition = launchRawQueuePosition.load();
+            lo.serverSwitchCount = launchServerSwitchCount.load();
+            lo.pollCount = lPolls;
+            lo.animMs = nowMs;
+            lo.elapsedSec = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - launchStartedAt).count());
+            if(lState == 2) {
+                const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(launchReadyAt - std::chrono::steady_clock::now()).count();
+                lo.countdownSec = static_cast<int>(std::max<int64_t>(0, (remMs + 999) / 1000));
+            }
+            lo.gameTitle = launchTitle;
+            lo.storeName = launchStore;
+            {
+                SDL_LockMutex(launchMutex);
+                lo.serverHost = launchServerHost;
+                SDL_UnlockMutex(launchMutex);
+            }
+            if(lo.serverHost.empty()) lo.serverHost = settingsRegionLabel();
+            const int lRes = (resolution >= 0 && resolution <= 2) ? resolution : 0;
+            const int lBr = (networkMode == 0) ? std::min(bitrate, 15) : bitrate;
+            char prof[128]; snprintf(prof, sizeof(prof), "%s • %d FPS • %d MBPS", resolutions[lRes], fps, lBr);
+            lo.profileLine = prof;
+            if(lState == 3) {
+                SDL_LockMutex(launchMutex); lo.errorMessage = launchError; SDL_UnlockMutex(launchMutex);
+            }
+            std::shared_ptr<const p4n::ui::RgbaImage> coverImg;
+            if(!launchCoverUrl.empty()) coverImg = g_p4nImageCache.RequestCover(launchCoverUrl, true);
+            (void)p4n::ui::DrawLaunchOverlay(g_p4nCanvas, g_p4nFont, lo, coverImg.get(), false, nullptr);
+            logLaunchDrawStage(3, "preparation_card");
+        } else {
+            g_p4nLaunchBaseValid = false;
+            drawBaseInto(g_p4nCanvas);
+        }
+        g_p4nUiDirty = false;
+        g_p4nCanvasBlitPending = true;
+    }
+    if(g_p4nCanvasBlitPending) {
+        blitP4nCanvasToActiveSurface();
+        g_p4nCanvasBlitPending = false;
+    }
+}
 static void draw() {
     // =============================================================================================
     // MEDICION DEL TIEMPO DE DIBUJADO, POR FASES
@@ -5458,70 +9121,11 @@ static void draw() {
     // que dibuja con SDL se lo salta. El camino de video directo sigue ejecutandose.
     const bool sdlAvailable = (renderer != nullptr);
 
-    // Beta disclaimer modal. Drawn as the very first layer so it stays on top of
-    // whatever page is active, and input is intercepted before navigation runs.
-    if(sdlAvailable && betaDisclaimerVisible) {
-        SDL_SetRenderDrawColor(renderer,10,14,21,255);
-        SDL_RenderClear(renderer);
-        fill(0,0,W,12,color(118,255,66));
-        panel(260,270,1400,520,true);
-        label(320,330,"AVISO IMPORTANTE",4);
-        label(320,420,"ESTA APLICACION ES UNA VERSION BETA EN ESTADO DE DESARROLLO.",3);
-        label(320,485,"PUEDE CONTENER ERRORES Y CAMBIOS SIN AVISO.",2);
-        label(320,545,"USALA BAJO TU PROPIA RESPONSABILIDAD.",2);
-        label(320,640,betaDisclaimerDontShowAgain?"[X] NO VOLVER A MOSTRAR ESTE AVISO":"[  ] NO VOLVER A MOSTRAR ESTE AVISO",3);
-        label(320,700,"CUADRADO: MARCAR / DESMARCAR",2);
-        label(320,740,"CRUZ O CIRCULO: ACEPTAR Y CONTINUAR",2);
-        presentFrame();
-        return;
-    }
+    // v1.23: aviso de version beta eliminado.
     if(sdlAvailable && page==5 && streamStartState.load()==1) {
         static bool firstConnectDrawLogged=false;
         if(!firstConnectDrawLogged) opennow::WriteStreamStartupStage("stream_connect_wait_draw_begin");
-        SDL_SetRenderDrawColor(renderer,10,14,21,255); SDL_RenderClear(renderer);
-        fill(0,0,W,12,color(118,255,66));
-        label(120,92,"PREPARANDO TU SESION DE JUEGO",4);
-        const SDL_Rect coverCard={120,160,1680,485};
-        if(catalogCoverTexture) {
-            int imageWidth=0,imageHeight=0;
-            SDL_QueryTexture(catalogCoverTexture,nullptr,nullptr,&imageWidth,&imageHeight);
-            if(imageWidth>0 && imageHeight>0) {
-                const float sourceAspect=static_cast<float>(imageWidth)/imageHeight;
-                const float targetAspect=static_cast<float>(coverCard.w)/coverCard.h;
-                SDL_Rect source={0,0,imageWidth,imageHeight};
-                if(sourceAspect>targetAspect) {
-                    source.w=static_cast<int>(imageHeight*targetAspect);
-                    source.x=(imageWidth-source.w)/2;
-                } else {
-                    source.h=static_cast<int>(imageWidth/targetAspect);
-                    source.y=(imageHeight-source.h)/2;
-                }
-                SDL_SetTextureBlendMode(catalogCoverTexture,SDL_BLENDMODE_BLEND);
-                SDL_SetTextureAlphaMod(catalogCoverTexture,135);
-                SDL_RenderCopy(renderer,catalogCoverTexture,&source,&coverCard);
-                SDL_SetTextureAlphaMod(catalogCoverTexture,255);
-            }
-        }
-        SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
-        SDL_SetRenderDrawColor(renderer,10,14,21,172);
-        SDL_RenderFillRect(renderer,&coverCard);
-        SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_NONE);
-        outline(coverCard.x,coverCard.y,coverCard.w,coverCard.h,color(49,62,79));
-        label(165,194,"GEFORCE NOW",2);
-        label(165,245,activeGameTitle.c_str(),4);
-        char selectedProfile[96];
-        const int launchResolution=resolution>=0 && resolution<=2 ? resolution : 0;
-        const int launchBitrate=networkMode==0?std::min(bitrate,15):bitrate;
-        snprintf(selectedProfile,sizeof(selectedProfile),"PERFIL: %s / %d MBPS / %d FPS",resolutions[launchResolution],launchBitrate,fps);
-        label(165,289,selectedProfile,2);
-        panel(120,375,1680,270,false);
-        fill(165,428,18,18,color(118,255,66));
-        label(215,422,"SERVIDOR DE NVIDIA LISTO",2);
-        fill(165,493,18,18,color(255,190,60));
-        label(215,487,"CONECTANDO LA SEÃƒÆ’Ã¢â‚¬ËœALIZACION SEGURA",2);
-        fill(165,558,18,18,color(49,62,79));
-        label(215,552,"ICE, VIDEO Y AUDIO SE ACTIVARAN DESPUES",2);
-        label(120,735,"LA PRIMERA CONEXION PUEDE TARDAR UNOS SEGUNDOS.",2);
+        drawStreamWaitingWallpaper(false);
         presentFrame();
         if(!firstConnectDrawLogged) { opennow::WriteStreamStartupStage("stream_connect_wait_draw_complete"); firstConnectDrawLogged=true; }
         return;
@@ -5537,11 +9141,7 @@ static void draw() {
     if(sdlAvailable && page==5 && !hasPublishedStream()) {
         static bool firstPendingOwnerDrawLogged=false;
         if(!firstPendingOwnerDrawLogged) opennow::WriteStreamStartupStage("stream_pending_owner_draw_begin");
-        SDL_SetRenderDrawColor(renderer,10,14,21,255); SDL_RenderClear(renderer);
-        panel(120,375,1680,270,false);
-        label(165,420,"INICIANDO LA CONEXION SEGURA",3);
-        label(165,486,"ESPERANDO A QUE WEBRTC COMPLETE EL INICIO",2);
-        label(165,548,"LA INTERFAZ SE ACTIVARA AL RECIBIR EL STREAM",2);
+        drawStreamWaitingWallpaper(true);
         presentFrame();
         if(!firstPendingOwnerDrawLogged) { opennow::WriteStreamStartupStage("stream_pending_owner_draw_complete"); firstPendingOwnerDrawLogged=true; }
         return;
@@ -5598,6 +9198,7 @@ static void draw() {
         }
 
         bool videoOutFramePresented = false;
+        bool gotVideoFrameThisDraw = false;
 
         // =============================================================================================
         // LIMPIEZA DEL LIENZO **ANTES** DE DIBUJAR EL VIDEO (no despues)
@@ -5662,6 +9263,7 @@ static void draw() {
                 frameLogged=true;
             }
 
+            if(frame) gotVideoFrameThisDraw = true;
             if(frame && !g_streamColorRangeLogged) {
                 char colorDetail[96];
                 std::snprintf(colorDetail, sizeof(colorDetail), "format=%d color_range=%d colorspace=%d",
@@ -5983,23 +9585,9 @@ static void draw() {
                     //   registrado a 540p y esos frames de 720p **si** se escalaran en la CPU. Es una
                     //   limitacion real (los buffers no se pueden re-registrar a mitad de sesion con
                     //   flips en vuelo), y se registra como `escalado_cpu=activo` para que se vea.
-                    {
-                        const int streamW = frame->width;
-                        const int streamH = frame->height;
-                        if(streamW > 0 && streamH > 0 &&
-                           streamW <= fbW && streamH <= fbH &&
-                           (streamW != fbW || streamH != fbH)) {
-                            char adaptDetail[224];
-                            std::snprintf(adaptDetail, sizeof(adaptDetail),
-                                          "framebuffer_antes=%dx%d framebuffer_ahora=%dx%d "
-                                          "frame_servidor=%dx%d motivo=eliminar_escalado_en_cpu_"
-                                          "el_hardware_de_videoout_escala_al_panel",
-                                          fbW, fbH, streamW, streamH, streamW, streamH);
-                            opennow::LogAppLifecycleEvent("VIDEOOUT_FRAMEBUFFER_ADAPTADO", adaptDetail);
-                            fbW = streamW;
-                            fbH = streamH;
-                        }
-                    }
+                    // v1.14: mantener el framebuffer a la resolucion configurada (720p o 1080p)
+                    // para no quedar atrapado en 540p si el primer cuadro llega comprimido.
+                    (void)frame;
 
                     // Se registra el tamanio elegido y si va a haber escalado, para poder comprobarlo
                     // en el log sin ambiguedad.
@@ -6086,22 +9674,8 @@ static void draw() {
                 if(g_videoOutHandoffDone && videoOutDirectActive) {
                     static uint64_t s_last_present_attempt_ms = 0;
                     static uint32_t s_present_retry_count = 0;
-                    static uint64_t s_last_stats_push_ms = 0;
                     const uint64_t now_ms = getProcessTimeUs() / 1000;
-
-                    if(now_ms - s_last_stats_push_ms >= 500) {
-                        s_last_stats_push_ms = now_ms;
-                        const auto net = activeStream->get_network_counters();
-                        const int rtt = activeStream->get_network_rtt_ms();
-                        opennow::PS4VideoOutRenderer::UpdateLiveStats(
-                            statsVideoFps > 0 ? statsVideoFps : 60,
-                            statsDecodeFps > 0 ? statsDecodeFps : 60,
-                            statsVideoKbps > 0 ? statsVideoKbps : 0,
-                            rtt >= 0 ? rtt : 0,
-                            frame ? frame->width : 1280,
-                            frame ? frame->height : 720
-                        );
-                    }
+                    // v1.25: Las metricas reales y el HUD BGRA Gontserrat se actualizan en refreshStreamStatsHud() sin fabricar 60 FPS.
 
                     // =====================================================================================
                     // GATE DE PRESENTACION ENDURECIDO (v4.23). ESTE ERA EL DEFECTO DE FONDO.
@@ -6486,7 +10060,7 @@ static void draw() {
             // declaracion y tocar el camino del menu.
             if(streamStatsVisible || streamMenuVisible) {
                 char title[200];
-                snprintf(title,sizeof(title),"AJ | %.130s | CIRCULO: JUEGO | L3+TRIANGULO: MENU",activeGameTitle.c_str());
+                snprintf(title,sizeof(title),"PLAY 4 NOW | %.130s | CIRCULO: JUEGO | L3+TRIANGULO: MENU",activeGameTitle.c_str());
                 label(20,12,title,2);
             }
         }
@@ -6566,29 +10140,59 @@ static void draw() {
             statsSwapFps=pigletVideoActive?static_cast<int>(PS4PigletVideoRenderer::GetSwapFps()):0;
             statsLastSampleMs=now; statsLastBytes=perf.access_unit_bytes; statsLastPresented=perf.presented_frames; statsLastDecoded=perf.decoded_frames;
         }
-        if(streamStatsVisible) {
-            const int rtt=activeStream->get_network_rtt_ms();
-            const auto net=activeStream->get_network_counters();
-            SDL_SetRenderDrawColor(renderer,8,13,22,238); SDL_Rect stats={24,74,1260,228}; SDL_RenderFillRect(renderer,&stats);
-            SDL_SetRenderDrawColor(renderer,118,255,66,255); SDL_RenderDrawRect(renderer,&stats);
-            char row[160];
-            snprintf(row,sizeof(row),"RECIBIDO %dP | MAX %dP | DEC %d FPS | PRESENT %d FPS | %d KBPS",activeStream->stream_height(),resolution?1080:720,statsDecodeFps,statsVideoFps,statsVideoKbps); label(42,86,row,2);
-            snprintf(row,sizeof(row),"LATENCIA %s MS  |  HUECOS RTP %u",rtt>=0?std::to_string(rtt).c_str():"--",net.sequence_gaps); label(42,120,row,2);
-            snprintf(row,sizeof(row),"PAQUETES RTP %u  |  CUADROS DESCARTADOS %u",net.packets_received,net.access_units_dropped); label(42,154,row,2);
-            snprintf(row,sizeof(row),"LIMITE %d MBPS  |  CONSUMO ACTUAL %d KBPS  |  ICE/UDP",bitrate,statsVideoKbps); label(42,188,row,2);
-            const std::string audio=activeStream->get_audio_debug_info();
-            auto audioMetric=[&](const char* key)->unsigned long long { const size_t pos=audio.find(key); return pos==std::string::npos?0ULL:std::strtoull(audio.c_str()+pos+strlen(key),nullptr,10); };
-            snprintf(row,sizeof(row),"AUDIO RX %llu  |  DEC %llu  |  SALIDAS %llu  |  DESC %llu",audioMetric("rx="),audioMetric("decoded="),audioMetric("samples="),audioMetric("drops=")); label(42,222,row,2);
-            const auto elapsed=activeStreamStartedAt.time_since_epoch().count()?std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now()-activeStreamStartedAt).count():0;
-            snprintf(row,sizeof(row),"SESION %02lld:%02lld  |  RESTANTE NO INFORMADO  |  RENDER %s",static_cast<long long>(elapsed/60),static_cast<long long>(elapsed%60),rendererHardwareAccelerated?"GPU":"SOFTWARE"); label(42,256,row,2);
+        if(streamStatsVisible && !g_p4nStatsHudCanvas.Empty()) {
+            SDL_Surface* dst = pigletVideoActive ? pigletOverlaySurface : (g_ownCanvas ? g_ownCanvas : (window ? SDL_GetWindowSurface(window) : nullptr));
+            if(dst && dst->pixels) {
+                if(SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
+                const int ox = std::max(0, g_p4nStatsHudOffsetX);
+                const int oy = std::max(0, g_p4nStatsHudOffsetY);
+                const int cw = std::min(g_p4nStatsHudCanvas.Width(), std::max(0, dst->w - ox));
+                const int ch = std::min(g_p4nStatsHudCanvas.Height(), std::max(0, dst->h - oy));
+                if(cw > 0 && ch > 0) {
+                    uint8_t* dstOrigin = static_cast<uint8_t*>(dst->pixels) + static_cast<size_t>(oy) * static_cast<size_t>(dst->pitch) + static_cast<size_t>(ox) * 4u;
+                    const bool dstIsBgra = (dst->format && dst->format->format == SDL_PIXELFORMAT_ARGB8888);
+                    if(dstIsBgra) g_p4nStatsHudCanvas.CopyToBgraPitch(dstOrigin, cw, ch, dst->pitch);
+                    else g_p4nStatsHudCanvas.CopyToRgbaPitch(dstOrigin, cw, ch, dst->pitch);
+                }
+                if(SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+            }
         }
-        if(streamMenuVisible) {
-            SDL_SetRenderDrawColor(renderer,8,13,22,245); SDL_Rect menu={540,300,840,470}; SDL_RenderFillRect(renderer,&menu);
-            SDL_SetRenderDrawColor(renderer,118,255,66,255); SDL_RenderDrawRect(renderer,&menu);
-            label(600,330,"MENU DE SESION",4);
-            const char* items[]={"REANUDAR JUEGO","MINIMIZAR Y VOLVER AL INICIO",streamStatsVisible?"ESTADISTICAS: ACTIVADAS":"ESTADISTICAS: DESACTIVADAS","CERRAR SESION DE JUEGO"};
-            for(int i=0;i<4;i++) { const int y=410+i*76; panel(590,y,740,62,streamMenuSelection==i); label(620,y+18,items[i],2); }
-            label(600,730,"L3 + TRIANGULO: ABRIR / CERRAR MENU   |   X: ELEGIR",2);
+        if(g_virtualKeyboardOpen && !g_p4nVirtualKeyboardCanvas.Empty()) {
+            SDL_Surface* dst = pigletVideoActive ? pigletOverlaySurface : (g_ownCanvas ? g_ownCanvas : (window ? SDL_GetWindowSurface(window) : nullptr));
+            if(dst && dst->pixels) {
+                if(SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
+                const int ox = std::max(0, g_p4nVirtualKeyboardOffsetX);
+                const int oy = std::max(0, g_p4nVirtualKeyboardOffsetY);
+                const int cw = std::min(g_p4nVirtualKeyboardCanvas.Width(), std::max(0, dst->w - ox));
+                const int ch = std::min(g_p4nVirtualKeyboardCanvas.Height(), std::max(0, dst->h - oy));
+                if(cw > 0 && ch > 0) {
+                    uint8_t* dstOrigin = static_cast<uint8_t*>(dst->pixels) + static_cast<size_t>(oy) * static_cast<size_t>(dst->pitch) + static_cast<size_t>(ox) * 4u;
+                    const bool dstIsBgra = (dst->format && dst->format->format == SDL_PIXELFORMAT_ARGB8888);
+                    if(dstIsBgra) g_p4nVirtualKeyboardCanvas.CopyToBgraPitch(dstOrigin, cw, ch, dst->pitch);
+                    else g_p4nVirtualKeyboardCanvas.CopyToRgbaPitch(dstOrigin, cw, ch, dst->pitch);
+                }
+                if(SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+            }
+        }
+        if((g_streamExitPromptActive || streamMenuVisible) && !g_p4nStreamMenuCanvas.Empty()) {
+            SDL_Surface* dst = pigletVideoActive ? pigletOverlaySurface : (g_ownCanvas ? g_ownCanvas : (window ? SDL_GetWindowSurface(window) : nullptr));
+            if(dst && dst->pixels) {
+                if(SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
+                const int ox = std::max(0, g_p4nStreamMenuOffsetX);
+                const int oy = std::max(0, g_p4nStreamMenuOffsetY);
+                const int cw = std::min(g_p4nStreamMenuCanvas.Width(), std::max(0, dst->w - ox));
+                const int ch = std::min(g_p4nStreamMenuCanvas.Height(), std::max(0, dst->h - oy));
+                if(cw > 0 && ch > 0) {
+                    uint8_t* dstOrigin = static_cast<uint8_t*>(dst->pixels) + static_cast<size_t>(oy) * static_cast<size_t>(dst->pitch) + static_cast<size_t>(ox) * 4u;
+                    const bool dstIsBgra = (dst->format && dst->format->format == SDL_PIXELFORMAT_ARGB8888);
+                    if(dstIsBgra) g_p4nStreamMenuCanvas.CopyToBgraPitch(dstOrigin, cw, ch, dst->pitch);
+                    else g_p4nStreamMenuCanvas.CopyToRgbaPitch(dstOrigin, cw, ch, dst->pitch);
+                }
+                if(SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+            }
+        }
+        if(!gotVideoFrameThisDraw && !activeStream->is_terminal() && g_p4nLaunchBaseValid && !g_videoOutHandoffDone) {
+            drawStreamWaitingWallpaper(false);
         }
         opennow::SetCurrentStage(STAGE_DRAW_PRESENT);
         presentFrame();
@@ -6643,6 +10247,16 @@ static void draw() {
         }
         return;
     }
+    // Fase 4 (v1.21): Biblioteca (0), Configuracion (1), Tienda (3), Buscar (9) y Overlay (6) sobre motor PSBox en RAM.
+    if(sdlAvailable && (page == 0 || page == 1 || page == 3 || page == 4 || page == 6 || page == 8 || page == 10)) {
+        opennow::SetCurrentStage(STAGE_DRAW_MENU_CONTENT);
+        drawModernLibraryAndOverlay();
+        opennow::SetCurrentStage(STAGE_DRAW_PRESENT);
+        if(page == 6) logLaunchDrawStage(4, "present_begin");
+        presentFrame();
+        if(page == 6) logLaunchDrawStage(5, "present_complete");
+        return;
+    }
     opennow::SetCurrentStage(STAGE_DRAW_MENU_BEGIN);
     // =============================================================================================
     // ORDEN DE LAS MARCAS DE FASE (v3.68). ANTES ESTABA MAL Y FALSEABA LA MEDIDA.
@@ -6688,7 +10302,7 @@ static void draw() {
     fill(0,0,W,10,color(118,255,66));                  // barra de acento
     fill(0,10,W,5,color(66,140,38));                    // resplandor: color intermedio, OPACO
     fillAlpha(0,0,W,200,color(16,22,33),90);            // velo tramado: 90 lineas, no 384.000 px
-    label(120,72,"AJ / GEFORCE NOW PS4",5);
+    label(120,72,"PLAY 4 NOW",5);
     label(120,130,"TU BIBLIOTECA, TU SESION, TU PERFIL DE STREAMING",2);
     if(page==0 || page==3) drawAccountBadge();
     // Linea divisoria con una sombra corta debajo.
@@ -6983,31 +10597,23 @@ static void draw() {
         //         fin del ultimo    = 782 + 186 = 968  <  985 (fondo del panel)  -> NO se sale
         //   El texto termina como mucho en y=830, y empieza en x=175; el QR empieza en x=1442.
         //   Hay 1442-175 = 1267 px de separacion horizontal: no hay solapamiento posible.
-        label(120,235,"ACERCA DE AJ / GEFORCE NOW PS4",4);
+        label(120,235,"ACERCA DE PLAY 4 NOW",4);
         panel(120,300,1680,712,false);
 
-        // --- Columna izquierda: que es esta aplicacion ---
+        // --- Columna izquierda: informacion de Play 4 Now (v1.23, sin referencias a AJ) ---
         int ty=352;
         const int lineStep=46;
-        label(175,ty,"CLIENTE NATIVO EXPERIMENTAL PARA PLAYSTATION 4.",3); ty+=62;
-        label(175,ty,"INTEGRACION CON WEBRTC PARA TRANSMISION EN LA NUBE, CON",2); ty+=lineStep;
-        label(175,ty,"DECODIFICACION POR HARDWARE Y PRESENTACION DIRECTA EN",2); ty+=lineStep;
-        label(175,ty,"PANTALLA (SCEVIDEOOUT 1080P60). AUDIO OPUS NATIVO POR",2); ty+=lineStep;
-        label(175,ty,"SCEAUDIOOUT Y ENTRADA DE ULTRA BAJA LATENCIA (SCEPAD).",2); ty+=lineStep+22;
-        label(175,ty,"ESTA ES UNA VERSION DE PRUEBA: NO ES UNA VERSION FINAL.",3); ty+=62;
-        label(175,ty,"PUEDE FALLAR, CAMBIAR SIN AVISO Y NO ESTA AFILIADA NI",2); ty+=lineStep;
-        label(175,ty,"RESPALDADA POR NVIDIA CORPORATION. TOMA OPENNOW-SWITCH",2); ty+=lineStep;
-        label(175,ty,"(LICENCIA MIT) COMO REFERENCIA DEL PROTOCOLO.",2);
+        label(175,ty,"PLAY 4 NOW - CLIENTE NATIVO DE CLOUD GAMING PARA PS4.",3); ty+=62;
+        label(175,ty,"TRANSMISION EN LA NUBE VIA WEBRTC CON DECODIFICACION POR",2); ty+=lineStep;
+        label(175,ty,"HARDWARE (LIBSCEVIDEODEC2) Y SALIDA DIRECTA A PANTALLA",2); ty+=lineStep;
+        label(175,ty,"(SCEVIDEOOUT 1080P60). AUDIO OPUS NATIVO (SCEAUDIOOUT)",2); ty+=lineStep;
+        label(175,ty,"Y ENTRADA DE ULTRA BAJA LATENCIA PARA DUALSHOCK 4.",2); ty+=lineStep+22;
+        label(175,ty,"INTERFAZ MODULAR Y PROYECTO INDEPENDIENTE (GPL-3.0).",3); ty+=62;
+        label(175,ty,"NO ESTA AFILIADA NI RESPALDADA POR NVIDIA CORPORATION",2); ty+=lineStep;
+        label(175,ty,"NI SONY INTERACTIVE ENTERTAINMENT. USA OPENNOW-SWITCH",2); ty+=lineStep;
+        label(175,ty,"COMO REFERENCIA DEL PROTOCOLO CLOUDMATCH Y WEBRTC.",2);
 
-        // AYUDA DE NAVEGACION EN LA ESQUINA SUPERIOR DERECHA.
-        //
-        // No cabe abajo: el pie de pagina ("AJ | PS4 | ... | VERSION") ya ocupa y=1035, y el ultimo QR
-        // termina en y=996. Ponerla en 1035 la solaparia con el pie.
-        //
-        // Aqui no molesta a nadie: el titulo "ACERCA DE AJ / GEFORCE NOW PS4" a escala 4 ocupa hasta
-        // x~715, y la columna de los QR empieza en x=1434. La ayuda (x=1120, ~387 px de ancho) cabe
-        // entera en ese hueco y queda a la vista sin competir con el texto informativo.
-        label(1120,220,"CIRCULO: VOLVER AL CENTRO DE JUEGO",2);
+        label(1160,220,"CIRCULO: VOLVER A BIBLIOTECA",2);
 
         // --- Columna derecha: los tres QR ---
         // Se dibujan SIEMPRE los tres huecos, aunque una imagen no haya cargado: asi la maquetacion
@@ -7046,19 +10652,48 @@ static void draw() {
         }
 
     } else if(page==4) {
-        label(120,235,"INICIAR SESION EN GEFORCE NOW",4);
-        panel(120,300,1680,570,false);
-        int state=authState.load();
-        if(state==1) label(180,345,"CONECTANDO CON NVIDIA...",3);
-        else if(state==2) {
+        const int state=authState.load();
+        label(120,235,state==3?"PERFIL DE GEFORCE NOW":"INICIAR SESION EN GEFORCE NOW",4);
+        panel(120,300,1680,460,false);
+        if(state==3) {
+            // v1.23: con sesion activa nunca se muestra el QR; se presenta el perfil.
+            std::string pName, pEmail, pTier;
+            SDL_LockMutex(authMutex);
+            pName = authSession.user.display_name;
+            pEmail = authSession.user.email;
+            pTier = authSession.user.membership_tier;
+            SDL_UnlockMutex(authMutex);
+            const std::string linkedSum = buildProfileLinkedSummary();
+            label(180,348,language==1?"CONNECTED GEFORCE NOW ACCOUNT":"CUENTA DE GEFORCE NOW CONECTADA",3);
+            char lineBuf[200];
+            snprintf(lineBuf,sizeof(lineBuf),"%s: %.120s",language==1?"USER":"USUARIO",
+                     !pName.empty()?pName.c_str():(!pEmail.empty()?pEmail.c_str():"NVIDIA"));
+            label(180,420,lineBuf,3);
+            if(!pEmail.empty() && pEmail!=pName) {
+                snprintf(lineBuf,sizeof(lineBuf),"EMAIL: %.130s",pEmail.c_str());
+                label(180,478,lineBuf,2);
+            }
+            snprintf(lineBuf,sizeof(lineBuf),"%s: %.110s",language==1?"PLAN":"PLAN",
+                     !pTier.empty()?pTier.c_str():"GeForce NOW");
+            label(180,530,lineBuf,2);
+            if(!linkedSum.empty()) {
+                snprintf(lineBuf,sizeof(lineBuf),"%s: %.110s",language==1?"LIBRARY":"BIBLIOTECA",linkedSum.c_str());
+                label(180,582,lineBuf,2);
+            }
+            label(180,646,rememberLogin
+                ?(language==1?"SESSION STORED ENCRYPTED ON THIS PS4":"SESION GUARDADA CIFRADA EN ESTE PS4")
+                :(language==1?"SESSION KEPT IN MEMORY ONLY":"LA CUENTA SE MANTIENE SOLO EN MEMORIA"),2);
+        } else if(state==1) {
+            label(180,345,"CONECTANDO CON NVIDIA...",3);
+        } else if(state==2) {
             opennow::QrLoginChallenge challenge;
             SDL_LockMutex(authMutex); challenge=authChallenge; SDL_UnlockMutex(authMutex);
             label(180,345,"ESCANEA EL CODIGO QR Y AUTORIZA EL INICIO",2);
             if(!challenge.verification_uri_complete.empty()) {
                 uint8_t temp[qrcodegen_BUFFER_LEN_MAX], qr[qrcodegen_BUFFER_LEN_MAX];
                 if(qrcodegen_encodeText(challenge.verification_uri_complete.c_str(),temp,qr,qrcodegen_Ecc_MEDIUM,1,qrcodegen_VERSION_MAX,qrcodegen_Mask_AUTO,true)) {
-                    int size=qrcodegen_getSize(qr), scale=std::min(9,400/(size+8));
-                    int originX=1290, originY=390, quiet=4*scale;
+                    int size=qrcodegen_getSize(qr), scale=std::min(9,360/(size+8));
+                    int originX=1290, originY=365, quiet=4*scale;
                     fill(originX-quiet,originY-quiet,(size+8)*scale,(size+8)*scale,color(255,255,255));
                     for(int qy=0;qy<size;qy++) for(int qx=0;qx<size;qx++)
                         if(qrcodegen_getModule(qr,qx,qy)) fill(originX+qx*scale,originY+qy*scale,scale,scale,color(10,14,21));
@@ -7068,17 +10703,16 @@ static void draw() {
             label(180,425,code,4);
             label(180,495,"ABRE NVIDIA.COM/LOGIN EN TU TELEFONO",2);
             label(180,540,rememberLogin?"SESION GUARDADA CIFRADA EN ESTE PS4":"LA CUENTA SE MANTIENE SOLO EN MEMORIA",2);
-        } else if(state==3) {
-            label(180,360,"SESION AUTORIZADA EN ESTA EJECUCION",3);
-            label(180,435,"SIGUIENTE: CATALOGO Y SESION DE JUEGO",2);
         } else if(state==4) {
             char error[180];
             SDL_LockMutex(authMutex); snprintf(error,sizeof(error),"ERROR: %.150s",authError.c_str()); SDL_UnlockMutex(authMutex);
             label(180,355,error,2);
-        } else label(180,355,"PULSA X PARA SOLICITAR UN NUEVO CODIGO",2);
+        } else {
+            label(180,355,"PULSA X PARA SOLICITAR UN NUEVO CODIGO",2);
+        }
         panel(120,790,1680,62,selection==2); label(155,810,rememberLogin?"[X] MANTENER SESION INICIADA":"[ ] MANTENER SESION INICIADA",2); label(850,810,rememberLogin?"ACTIVADO":"DESACTIVADO",2);
         panel(120,895,820,75,selection==0); label(165,920,(state==1||state==2)?(language==0?"CANCELAR":"CANCEL"):(state==3?(language==0?"CERRAR SESION":"SIGN OUT"):(language==0?"INTENTAR DE NUEVO":"TRY AGAIN")),2);
-        panel(980,895,820,75,selection==1); label(1025,920,"VOLVER AL INICIO",2);
+        panel(980,895,820,75,selection==1); label(1025,920,"VOLVER A BIBLIOTECA",2);
         label(120,985,"CIRCULO: VOLVER",2);
     } else if(page==1) {
         // ---------------------------------------------------------------------------
@@ -7104,7 +10738,7 @@ static void draw() {
         constexpr int kValueX  = 1120;  // donde empiezan los valores (alineados entre si)
         constexpr int kPanelW  = 1680;
 
-        label(120,210,"CONFIGURACION AJ",4);
+        label(120,210,"CONFIGURACION",4);
 
         for(int i=0;i<kSettingsRows;i++) {
             const int rowY=kRowTop+i*kRowStep;
@@ -7149,9 +10783,9 @@ static void draw() {
             // el servidor entrega 960x540 en todas las sesiones, asi que aceptarlo es mas honesto que
             // llamarlo 1080p. **La peticion al servidor NO cambia** (sigue siendo 720p, que es lo
             // estable): lo unico que cambia es que la pantalla deja de mentir.
-            const char* resName = resolution==0 ? (language==0?"AUTOMATICA":"AUTOMATIC")
+            const char* resName = resolution==0 ? (language==0?"AUTOMATICA (720P)":"AUTOMATIC (720P)")
                                 : resolution==1 ? "720P (1280x720)"
-                                                : (language==0?"720P (1080P NO DISPONIBLE)":"720P (1080P UNAVAILABLE)");
+                                                : "1080P (1920x1080)";
             label(kValueX,rowTextY(2),resName,2);
         }
 
@@ -7215,7 +10849,10 @@ static void draw() {
             //   - la arbitracion no tiene firmas verificadas y cerro la aplicacion en la 3.11
             // Se muestra el estado REAL (de solo lectura) en vez de ofrecer una eleccion que no
             // cambia nada. El probe v1 se conserva como diagnostico interno, fuera de la UI.
-            label(kValueX,rowTextY(8),language==0?"NO DISPONIBLE (SW)":"NOT AVAILABLE (SW)",2);
+            const char* decLabel = (decoderMode==1)
+                ? "HARDWARE (VDEC2)"
+                : ((decoderMode==2) ? "SOFTWARE (FFMPEG)" : "AUTO (VDEC2)");
+            label(kValueX,rowTextY(8),decLabel,2);
         }
         // --- Fila 8: realce de nitidez del escalador ---
         // Compensa el suavizado que introduce el escalado cuando el servidor entrega 540p en vez de
@@ -7235,8 +10872,12 @@ static void draw() {
             // "720 y 720" y acabar con 1080p en el framebuffer, que fue el unico caso que cerro la
             // aplicacion. Ahora la resolucion la controla SOLO la fila 2 y aqui se muestra el
             // resultado real que se aplica, en modo informativo (sin ajuste).
-            label(kValueX,rowTextY(9),language==0?"720P (FIJO, 1080P DESCARTADO)"
-                                                 :"720P (FIXED, 1080P DISABLED)",2);
+            // v1.16: mostrar la resolucion real activa controlada por la fila 2 (ya con 1080p60 HW).
+            const char* activeVideoRes =
+                resolution==2 ? (language==0?"1080P (NATIVO 1920x1080)":"1080P (NATIVE 1920x1080)")
+              : resolution==1 ? (language==0?"720P (FIJO 1280x720)":"720P (FIXED 1280x720)")
+                              : (language==0?"AUTO (HASTA 720P)":"AUTO (UP TO 720P)");
+            label(kValueX,rowTextY(9),activeVideoRes,2);
         }
         label(kLabelX,rowTextY(10),language==0?"REALCE DE NITIDEZ":"SHARPNESS",2);
         {
@@ -7481,7 +11122,7 @@ static void draw() {
         // string in sync with $appVersion in scripts/build-ps4.ps1; the decoder tag now
         // reports the software path explicitly so a future hardware backend is visible
         // here too.
-        snprintf(footer,sizeof(footer),"AJ  |  PS4  |  %s  |  UI %d FPS  |  VERSION " GFN_APP_VERSION,
+        snprintf(footer,sizeof(footer),"PLAY 4 NOW  |  PS4  |  %s  |  UI %d FPS  |  VERSION " GFN_APP_VERSION,
                  pigletVideoActive?"GLES GPU / H264 SW":(rendererHardwareAccelerated?"SDL GPU / H264 SW":"SDL VIDEOOUT / H264 SW"),
                  appLoopFps);
         label(120,1035,footer,2);
@@ -7572,8 +11213,8 @@ static void logBuildInventory() {
     // Boot inventory. Answers "what is this build running on?" from the log alone,
     // so a report can be diagnosed without asking which PKG or console was used.
     opennow::LogAppLifecycleEvent("BOOT_BUILD",
-        "app_version=" GFN_APP_VERSION " videoout_buffers=4 scaler=threaded decoder=FFmpeg-SW "
-        "flip_sync=equeue input_throttle=125Hz");
+        "app_version=" GFN_APP_VERSION " videoout_buffers=4 scaler=sse2_3stripe_psbox decoder=Videodec2-HW/SW "
+        "flip_sync=equeue_vsync input_throttle=125Hz keepalive_verify=1.19.1");
     opennow::LogAppLifecycleEvent("BOOT_COMPILER", __VERSION__);
 
     // Direct memory: tells us how much headroom the framebuffers and any hardware
@@ -7581,7 +11222,7 @@ static void logBuildInventory() {
     const size_t total = sceKernelGetDirectMemorySize();
     char memDetail[128];
     std::snprintf(memDetail, sizeof(memDetail),
-                  "direct_total_mb=%zu framebuffer_mb=7.91x3 at_1080p",
+                  "direct_total_mb=%zu framebuffer_mb=7.91x4 at_1080p",
                   total / (1024 * 1024));
     opennow::LogAppLifecycleEvent("BOOT_MEMORY", memDetail);
 
@@ -7709,6 +11350,9 @@ static void logBuildInventory() {
 
 int main(int argc,char** argv) {
     setvbuf(stdout,NULL,_IONBF,0);
+#ifdef __ORBIS__
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     // =================================================================================================
     // LA TRAZA ARRANCA LO PRIMERO (v4.25)
     // =================================================================================================
@@ -7735,16 +11379,27 @@ int main(int argc,char** argv) {
         opennow::LogAppLifecycleEvent("APP_EXIT","normal");
     } } appExitLog;
     opennow::SetStreamDiagnosticsEnabled(true);
-    opennow::trace::BootStep("loadSettings", "lee /data/gfnps4/settings.cfg");
+    opennow::trace::BootStep("loadSettings", "lee /data/p4ncloud/settings.cfg");
     loadSettings();
+    syncCatalogLocaleFromUiLanguage();
     opennow::trace::BootStep("loadCatalogFavorites", nullptr);
     loadCatalogFavorites();
-    // Show the beta notice unless the user permanently dismissed it.
-    betaDisclaimerVisible=!betaDisclaimerDontShowAgain;
+    loadClaimedFreeGames();
+    // v1.23: aviso de version beta eliminado permanentemente.
+    betaDisclaimerVisible=false;
+    betaDisclaimerDontShowAgain=true;
     opennow::LogAppLifecycleEvent("BETA_DISCLAIMER_STATE",
         ("visible=" + std::to_string(betaDisclaimerVisible?1:0) +
          " persisted=" + std::to_string(betaDisclaimerDontShowAgain?1:0)).c_str());
-    opennow::LogAppLifecycleEvent("APP_SETTINGS_LOADED");
+    {
+        char sdet[160];
+        std::snprintf(sdet, sizeof(sdet),
+                      "rumble=%d deadzone=%d mic=%d gyro=%d gyro_btn=%d gyro_sens=%d quality=%d decoder=%d",
+                      rumbleEnabled ? 1 : 0, stickDeadzonePct, micEnabled ? 1 : 0,
+                      g_gyroConfig.enabled ? 1 : 0, static_cast<int>(g_gyroConfig.button),
+                      g_gyroConfig.sensitivityPct, imageQualityMode, decoderMode);
+        opennow::LogAppLifecycleEvent("APP_SETTINGS_LOADED", sdet);
+    }
     // EL REALCE SE APLICA AQUI, AL ARRANCAR.
     //
     // Antes vivia SOLO dentro de saveSettings(), que se ejecuta unicamente al pulsar X en "GUARDAR
@@ -7822,13 +11477,15 @@ int main(int argc,char** argv) {
 
     opennow::diag::SetSessionRecorderEnabled(true);
     opennow::diag::ResetSessionRecorder();
+    opennow::LogAppLifecycleEvent("BOOT_SDL_INIT_BEGIN","flags=joystick|gamecontroller|events");
     if(SDL_Init(SDL_INIT_JOYSTICK|SDL_INIT_GAMECONTROLLER|SDL_INIT_EVENTS)!=0) { opennow::LogAppLifecycleEvent("APP_INIT_FAILED","stage=sdl"); return 2; }
+    opennow::LogAppLifecycleEvent("BOOT_SDL_INIT_OK","sdl_ready=1");
     int randomRc=sceSysmoduleLoadModule(ORBIS_SYSMODULE_RANDOM);
     if(randomRc<0) {
         opennow::LogAppLifecycleEvent("APP_INIT_FAILED","stage=random_module");
         char message[128];
         snprintf(message,sizeof(message),"No se pudo cargar libSceRandom. Codigo Orbis: 0x%08X",static_cast<unsigned>(randomRc));
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"AJ GeForce NOW PS4",message,NULL);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Play 4 Now",message,NULL);
         SDL_Quit(); return 7;
     }
     unsigned char randomProbe[16];
@@ -7837,7 +11494,7 @@ int main(int argc,char** argv) {
         opennow::LogAppLifecycleEvent("APP_INIT_FAILED","stage=random_probe");
         char message[128];
         snprintf(message,sizeof(message),"libSceRandom no genero bytes. Codigo Orbis: 0x%08X",static_cast<unsigned>(randomRc));
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"AJ GeForce NOW PS4",message,NULL);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Play 4 Now",message,NULL);
         SDL_Quit(); return 7;
     }
     int networkRc=sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
@@ -7857,8 +11514,8 @@ int main(int argc,char** argv) {
             if(client.LoadSavedSession(saved)) { saved.persistence_enabled=true; authSession=std::move(saved); authState.store(3); opennow::LogAppLifecycleEvent("AUTH_RESTORED","source=encrypted_local_vault"); }
             else {
                 struct stat vaultInfo{},deviceInfo{};
-                const bool vaultExists=stat("/data/gfnps4/auth_accounts.json",&vaultInfo)==0;
-                const bool deviceExists=stat("/data/gfnps4/device_id.txt",&deviceInfo)==0;
+                const bool vaultExists=stat("/data/p4ncloud/auth_accounts.json",&vaultInfo)==0;
+                const bool deviceExists=stat("/data/p4ncloud/device_id.txt",&deviceInfo)==0;
                 opennow::LogAppLifecycleEvent("AUTH_RESTORE_MISSING",
                     (std::string("vault=")+(vaultExists?"present":"missing")+
                      " bytes="+(vaultExists?std::to_string(static_cast<long long>(vaultInfo.st_size)):"0")+
@@ -7907,7 +11564,7 @@ int main(int argc,char** argv) {
     //
     //    Es decir: **si la ruta directa no arranca, la app NO se queda sin imagen; vuelve a SDL.**
     //
-    // COMO SE DESACTIVA (por si hiciera falta): creando `/data/gfnps4/no_videoout.flag`, que devuelve
+    // COMO SE DESACTIVA (por si hiciera falta): creando `/data/p4ncloud/no_videoout.flag`, que devuelve
     // la app a la ruta SDL. La via es de **exclusion**, no de activacion: antes habia que crear un
     // fichero a mano para TENER los 60 fps, y como nadie lo sabe, la app caia siempre en SDL.
     // =====================================================================================================
@@ -7937,7 +11594,7 @@ int main(int argc,char** argv) {
     //
     //   - **POR DEFECTO: SDL.** Es la ruta con la que el proyecto alcanzo los 59 fps en la v3.62 y
     //     **la que no se ha visto cerrarse** en 460 s de sesion.
-    //   - **Para probar la ruta directa:** crear `/data/gfnps4/direct_videoout.flag`.
+    //   - **Para probar la ruta directa:** crear `/data/p4ncloud/direct_videoout.flag`.
     //   - `no_videoout.flag` se sigue respetando (fuerza SDL), pero ya no hace falta.
     //
     // NO se borra nada de la ruta directa: sigue entera, con su traspaso, su respaldo automatico, su
@@ -7946,8 +11603,8 @@ int main(int argc,char** argv) {
     {
         struct stat noFlagStat{};
         struct stat directFlagStat{};
-        const bool noVideoOutFlag    = (stat("/data/gfnps4/no_videoout.flag",    &noFlagStat)    == 0);
-        const bool directVideoOutFlag = (stat("/data/gfnps4/direct_videoout.flag", &directFlagStat) == 0);
+        const bool noVideoOutFlag    = (stat("/data/p4ncloud/no_videoout.flag",    &noFlagStat)    == 0);
+        const bool directVideoOutFlag = (stat("/data/p4ncloud/direct_videoout.flag", &directFlagStat) == 0);
 
         // Por defecto SDL. La ruta directa SOLO con su flag explicito y sin el de exclusion.
         // =========================================================================================
@@ -7979,18 +11636,18 @@ int main(int argc,char** argv) {
         if(!g_videoOutDebugFlagDetected) {
             opennow::LogAppLifecycleEvent("VIDEOOUT_DISABLED_OPT_IN",
                 noVideoOutFlag
-                    ? "path=/data/gfnps4/no_videoout.flag usando_ruta=SDL"
+                    ? "path=/data/p4ncloud/no_videoout.flag usando_ruta=SDL"
                     : "ruta=SDL por defecto motivo=estabilidad_la_directa_cerro_en_2s_en_la_405 "
-                      "activar_con=/data/gfnps4/direct_videoout.flag");
+                      "activar_con=/data/p4ncloud/direct_videoout.flag");
         } else {
             opennow::LogAppLifecycleEvent("VIDEOOUT_ENABLED_BY_FLAG",
-                "path=/data/gfnps4/direct_videoout.flag ruta=directa respaldo=SDL automatico "
+                "path=/data/p4ncloud/direct_videoout.flag ruta=directa respaldo=SDL automatico "
                 "aviso=ruta_en_pruebas_puede_cerrarse");
             // =========================================================================================
             // NO SE HACE UN AUTO-TEST DE VideoOut EN EL ARRANQUE. DECISION DELIBERADA.
             // =========================================================================================
             // El codigo anterior hacia `Initialize()` + `PresentTestPattern()` + `Shutdown()` aqui,
-            // pero **solo cuando existia `/data/gfnps4/debug_videoout.flag`**, que hay que crear a mano.
+            // pero **solo cuando existia `/data/p4ncloud/debug_videoout.flag`**, que hay que crear a mano.
             // Es decir: **ese auto-test NUNCA se ha ejecutado en consola.** Y aqui hay un riesgo real de
             // orden que si se ejecutaria:
             //
@@ -8021,7 +11678,7 @@ int main(int argc,char** argv) {
         // binario que el usuario ejecuta a diario), asi que la prueba se hace aqui y no en un binario
         // aparte que nunca ha llegado a ejecutarse.
         //
-        // COMO SE USA: crear el fichero `/data/gfnps4/test_scaler.flag` y arrancar la app. Se vera el
+        // COMO SE USA: crear el fichero `/data/p4ncloud/test_scaler.flag` y arrancar la app. Se vera el
         // patron de prueba durante unos 8 segundos y despues la app sigue normalmente.
         //
         // COMO SE LEE EL RESULTADO, y esto NO necesita log:
@@ -8054,28 +11711,28 @@ int main(int argc,char** argv) {
             // y **sale sin mostrar nada** — una pantalla negra sin explicacion, que es justo el sintoma
             // que hay que evitar.
             //
-            // Y el problema era que usaba **el mismo flag** (`/data/gfnps4/test_scaler.flag`) que el
+            // Y el problema era que usaba **el mismo flag** (`/data/p4ncloud/test_scaler.flag`) que el
             // usuario podria crear para el metodo seguro. Es decir: **crear el flag del metodo seguro
             // disparaba el metodo arriesgado.**
             //
             // AHORA:
-            //   - `/data/gfnps4/test_scaler.flag`  -> reservado para el metodo **SEGURO** (en el momento
+            //   - `/data/p4ncloud/test_scaler.flag`  -> reservado para el metodo **SEGURO** (en el momento
             //     del stream, donde el traspaso SDL -> VideoOut ya se hace de todas formas y el respaldo
             //     automatico existe). **Todavia no implementado**: si el fichero existe, se registra un
             //     aviso y NO se hace nada arriesgado.
-            //   - `/data/gfnps4/test_scaler_boot.flag` -> este metodo, el del arranque. **Nombre explicito
+            //   - `/data/p4ncloud/test_scaler_boot.flag` -> este metodo, el del arranque. **Nombre explicito
             //     y distinto a proposito**, para que solo lo dispare quien lea esta documentacion.
             //   - **La via RECOMENDADA sigue siendo la sonda arreglada** (`IV0000-VOSC00001`), que es un
             //     binario aparte y **no toca el cliente**.
             struct stat scalerFlagStat{};
             struct stat scalerBootFlagStat{};
-            if(stat("/data/gfnps4/test_scaler.flag", &scalerFlagStat) == 0) {
+            if(stat("/data/p4ncloud/test_scaler.flag", &scalerFlagStat) == 0) {
                 opennow::LogAppLifecycleEvent("VIDEOOUT_SCALER_TEST_FLAG_SAFE_PATH",
-                    "existe=/data/gfnps4/test_scaler.flag metodo=seguro_en_stream "
+                    "existe=/data/p4ncloud/test_scaler.flag metodo=seguro_en_stream "
                     "estado=no_implementado_todavia accion=ninguna "
                     "nota=use_la_sonda_o_test_scaler_boot.flag");
             }
-            if(stat("/data/gfnps4/test_scaler_boot.flag", &scalerBootFlagStat) == 0) {
+            if(stat("/data/p4ncloud/test_scaler_boot.flag", &scalerBootFlagStat) == 0) {
                 opennow::LogAppLifecycleEvent("VIDEOOUT_SCALER_TEST_BEGIN",
                     "framebuffer=960x540 panel=1080p duracion_s=8 lee_la_pantalla=1 "
                     "aviso=secuencia_initialize_shutdown_antes_de_sdl_NUNCA_PROBADA");
@@ -8291,10 +11948,24 @@ int main(int argc,char** argv) {
     if(!renderer) { opennow::LogAppLifecycleEvent("APP_INIT_FAILED","stage=renderer"); if(window) SDL_DestroyWindow(window); if(pigletVideoActive) PS4PigletVideoRenderer::Shutdown(); sceNetTerm(); SDL_Quit(); return 4; }
     const bool fontLoaded=loadUiFont();
     opennow::LogAppLifecycleEvent(fontLoaded?"UI_FONT_READY":"UI_FONT_FALLBACK","font=Gontserrat");
+    if(fontLoaded && !uiFontBytes.empty()) {
+        (void)g_p4nFont.LoadFromMemory(uiFontBytes.data(), uiFontBytes.size());
+    }
+    if(p4n::ui::LoadRawRgbaFile("/app0/assets/misc/p4n_logo.rgba", g_p4nBrandLogo)) {
+        opennow::LogAppLifecycleEvent("UI_BRAND_LOGO_LOADED", "path=/app0/assets/misc/p4n_logo.rgba");
+    }
+    syncImageCacheTargets(W > 0 ? W : 1920, H > 0 ? H : 1080);
+    // v1.20: nullptr activa el pool sceHttp dedicado con Keep-Alive y 2 hilos paralelos (sin competir con HttpMutex)
+    g_p4nImageCache.Start(nullptr, "/data/p4ncloud/covers");
+    if(authState.load() == 3) {
+        g_autoCatalogFetchedAfterLogin = true;
+        g_lastObservedAuthState = 3;
+        startCatalogFetch();
+    }
     // Los QR de "ACERCA DE" se decodifican EN HILOS DE FONDO aqui, al arrancar. Si se hiciera la
     // primera vez que se entra en la pantalla, el menu se quedaria clavado mientras se decodifican
     // los tres PNG. Al arrancar, ese coste no lo nota nadie.
-    startQrLoading();
+    // v1.24: los 3 QR heredados de 'Informacion de Play 4 Now' fueron eliminados.
     SDLVideoRenderer::SetRenderTarget(renderer);
 SDLVideoRenderer::SetRenderWindow(window);
 SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el LIENZO PROPIO
@@ -8343,9 +12014,10 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
     Uint32 launchUiHeartbeatAt=0;
     Uint32 lastActionTraceFlushAt=SDL_GetTicks();
     // Arranca el latido persistente. Marca cada etapa del bucle en
-    // /data/gfnps4/last_stage.txt para que un fallo duro (que no ejecuta los manejadores de
+    // /data/p4ncloud/last_stage.txt para que un fallo duro (que no ejecuta los manejadores de
     // senal) siga siendo diagnosticable. Se anaden etapas nuevas al final de esta lista.
     opennow::trace::BootStep("StartStageHeartbeat", "latido de etapa a disco");
+    opennow::StartStageHeartbeat();
     enum : int {
         STAGE_IDLE=0, STAGE_CATALOG, STAGE_EVENTS, STAGE_INPUT, STAGE_STREAM_UI, STAGE_DRAW, STAGE_PRESENT,
         STAGE_VIDEO_PICK, STAGE_VIDEO_CONVERT, STAGE_VIDEO_SCALE, STAGE_VIDEO_FLIP, STAGE_VIDEO_WAIT
@@ -8355,6 +12027,25 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
         opennow::SetCurrentStage(STAGE_IDLE);
         const Uint32 frameStartMs=SDL_GetTicks();
         publishPendingCatalog();
+        publishPendingStoreCatalog();
+        publishPendingLiveSearch();
+        {
+            const int curAuth = authState.load();
+            if(curAuth == 3 && g_lastObservedAuthState != 3) {
+                g_lastObservedAuthState = 3;
+                if(!g_autoCatalogFetchedAfterLogin) {
+                    g_autoCatalogFetchedAfterLogin = true;
+                    if(!storeCatalogIsAuthenticated.load(std::memory_order_acquire)) {
+                        catalogFullLoaded.store(false, std::memory_order_release);
+                    }
+                    startCatalogFetch();
+                }
+                if(page == 4) { page = 0; selection = 0; }
+                markP4nUiDirty();
+            } else if(curAuth != 3) {
+                g_lastObservedAuthState = curAuth;
+            }
+        }
         const Uint32 uiNow=SDL_GetTicks();
 
         // Watchdog de Piglet: monitorea que la presentaciÃƒÆ’Ã‚Â³n no se detenga tras el primer swap exitoso
@@ -8390,15 +12081,26 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
             opennow::LogAppLifecycleEvent("UI_LAUNCH_LOOP_ENTERED");
             launchUiLoopEnteredLogged=true;
         }
-        if(page==6 && static_cast<Uint32>(uiNow-launchUiHeartbeatAt)>=1000u) {
-            launchUiHeartbeatAt=uiNow;
-            const std::string detail="page=6 state="+std::to_string(launchState.load())+
-                " queue="+std::to_string(launchQueuePosition.load())+
-                " polls="+std::to_string(launchPollCount.load())+
-                " cloud_status="+std::to_string(launchCloudStatus.load())+
-                " elapsed_s="+std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now()-launchStartedAt).count());
-            opennow::LogAppLifecycleEvent("UI_LAUNCH_HEARTBEAT_1S",detail.c_str());
+        if(page==6) {
+            static int s_hbState=-1, s_hbCloud=-1, s_hbQueue=-1, s_hbSwitches=-1;
+            const int curSt=launchState.load(), curCl=launchCloudStatus.load();
+            const int curQ=launchQueuePosition.load(), curSw=launchServerSwitchCount.load();
+            const bool changed=(curSt!=s_hbState || curCl!=s_hbCloud || curQ!=s_hbQueue || curSw!=s_hbSwitches);
+            if(changed || launchUiHeartbeatAt==0 || static_cast<Uint32>(uiNow-launchUiHeartbeatAt)>=10000u) {
+                launchUiHeartbeatAt=uiNow;
+                s_hbState=curSt; s_hbCloud=curCl; s_hbQueue=curQ; s_hbSwitches=curSw;
+                std::string srvNow;
+                if(launchMutex && SDL_TryLockMutex(launchMutex)==0) { srvNow=launchServerHost; SDL_UnlockMutex(launchMutex); }
+                const std::string detail="page=6 state="+std::to_string(curSt)+
+                    " queue="+std::to_string(curQ)+
+                    " raw_queue="+std::to_string(launchRawQueuePosition.load())+
+                    " server="+(srvNow.empty()?"pending":srvNow)+
+                    " polls="+std::to_string(launchPollCount.load())+
+                    " cloud_status="+std::to_string(curCl)+
+                    " elapsed_s="+std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now()-launchStartedAt).count());
+                opennow::LogAppLifecycleEvent("UI_LAUNCH_HEARTBEAT_1S",detail.c_str());
+            }
         }
         if(streamStartState.load(std::memory_order_acquire)==2 && !streamFirstLoopLogged) {
             opennow::WriteStreamStartupStage("stream_ui_loop_entered");
@@ -8422,21 +12124,29 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
             }
         }
         opennow::SetCurrentStage(STAGE_EVENTS);
+        pollGyroSettingsModes();
         while(SDL_PollEvent(&ev)) {
             // Strict modal input trap: while the beta disclaimer is visible its
             // events are consumed here so nothing navigates the page underneath.
             if(consumeDisclaimerEvent(ev)) continue;
+            // Mientras se captura el boton de giroscopio en Configuracion, consumir eventos de mando.
+            if (page == 1 && (g_gyroListeningButton ||
+                (g_gyroUiSuppressUntilMs != 0 && static_cast<Sint32>(SDL_GetTicks() - g_gyroUiSuppressUntilMs) < 0))) {
+                if (ev.type == SDL_JOYBUTTONDOWN || ev.type == SDL_JOYHATMOTION || ev.type == SDL_JOYAXISMOTION ||
+                    ev.type == SDL_CONTROLLERBUTTONDOWN || ev.type == SDL_CONTROLLERAXISMOTION) {
+                    continue;
+                }
+            }
             traceSdlAction(ev,page);
             if(ev.type==SDL_QUIT) running=false;
             else if(ev.type==SDL_KEYDOWN) {
                 if(page==5 && hasPublishedStream() && ps4KeyboardHandle<0 && inputDevice!=0) {
                     const Uint16 exitMods=static_cast<Uint16>(KMOD_CTRL|KMOD_SHIFT);
-                    if(ev.key.keysym.sym==SDLK_F1) { streamMenuVisible=!streamMenuVisible; streamMenuSelection=0; }
-                    else if(streamMenuVisible) {
-                        if(ev.key.keysym.sym==SDLK_UP || ev.key.keysym.sym==SDLK_w) nav(-1);
-                        else if(ev.key.keysym.sym==SDLK_DOWN || ev.key.keysym.sym==SDLK_s) nav(1);
-                        else if(ev.key.keysym.sym==SDLK_RETURN || ev.key.keysym.sym==SDLK_SPACE) activateStreamMenu();
-                        else if(ev.key.keysym.sym==SDLK_ESCAPE || ev.key.keysym.sym==SDLK_BACKSPACE) streamMenuVisible=false;
+                    if(ev.key.keysym.sym==SDLK_F1) { toggleInGameSideMenu("keyboard_f1"); }
+                    else if(g_streamExitPromptActive || streamMenuVisible) {
+                        if(ev.key.keysym.sym==SDLK_UP || ev.key.keysym.sym==SDLK_w) { p4n::ui::StreamMenuMoveVertical(g_p4nStreamMenuState, -1); updateVideoOutMenuOverlay(); }
+                        else if(ev.key.keysym.sym==SDLK_DOWN || ev.key.keysym.sym==SDLK_s) { p4n::ui::StreamMenuMoveVertical(g_p4nStreamMenuState, 1); updateVideoOutMenuOverlay(); }
+                        else if(ev.key.keysym.sym==SDLK_ESCAPE || ev.key.keysym.sym==SDLK_BACKSPACE) toggleInGameSideMenu("keyboard_esc");
                     }
                     else if(ev.key.keysym.sym==SDLK_F10 && (ev.key.keysym.mod&exitMods)==exitMods) leaveStream();
                     else {
@@ -8446,7 +12156,7 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
                     }
                 } else if(page!=5) handleKey(ev.key.keysym.sym);
             }
-            else if(ev.type==SDL_TEXTINPUT && page==3 && ps4KeyboardHandle<0) editCatalogSearch(ev.text.text);
+            else if(ev.type==SDL_TEXTINPUT && page==3 && catalogSearchActive && ps4KeyboardHandle<0) editCatalogSearch(ev.text.text);
             else if(ev.type==SDL_KEYUP && page==5 && hasPublishedStream() && ps4KeyboardHandle<0 && inputDevice!=0) {
                 opennow::input::KeyboardStroke stroke{};
                 if(ev.key.keysym.sym!=SDLK_F1 && mapSdlKey(ev.key.keysym.sym,ev.key.keysym.mod,stroke))
@@ -8468,54 +12178,77 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
                 }
             } else if(ev.type==SDL_JOYBUTTONDOWN && !ps4PadReady && !SDL_GameControllerFromInstanceID(ev.jbutton.which)) {
                 if(page==5) {
-                    if(streamStartState.load()==3 && (ev.jbutton.button==0 || ev.jbutton.button==1)) leaveStream();
-                    else if(hasPublishedStream() && activeStream->is_terminal() && (ev.jbutton.button==0 || ev.jbutton.button==1)) leaveStream();
-                    else if(streamMenuVisible && ev.jbutton.button==0) activateStreamMenu();
-                    else if(streamMenuVisible && ev.jbutton.button==1) { streamMenuVisible=false; suppressStreamInputBriefly(); statsLastSampleMs=0; }
-                    else if(streamMenuVisible && ev.jbutton.button==13) nav(-1);
-                    else if(streamMenuVisible && ev.jbutton.button==14) nav(1);
+                    if(streamStartState.load()==3 && (ev.jbutton.button==0 || ev.jbutton.button==1)) { leaveStream(false); startRecoverableSessionVerify("startup_error_dismiss_joy"); }
+                    else if(hasPublishedStream() && activeStream->is_terminal() && (ev.jbutton.button==0 || ev.jbutton.button==1)) { leaveStream(false); startRecoverableSessionVerify("terminal_dismiss_joy"); }
+                    // v1.22.3: el menu lateral en partida se gestiona exclusivamente en processInGamePadMenuAndGestures().
                 }
-                else if(page==7 && ev.jbutton.button==2) {
-                    if(beginInputCalibration()) opennow::LogAppLifecycleEvent("GAMEPAD_CALIBRATION_ACTION","source=generic_joystick_square");
-                }
+                // v1.23: probador de mando (page==7) eliminado.
+                else if(page==0 && ev.jbutton.button==5) switchTopBarTab(1);
+                else if(page==0 && ev.jbutton.button==4) switchTopBarTab(-1);
+                else if(page==0 && ev.jbutton.button==9) { p4n::ui::LibraryToggleProfileMenu(g_p4nLibraryState); markP4nUiDirty(); }
+                else if(page==10 && ev.jbutton.button==4) { p4n::ui::GameDetailCycleStore(g_p4nGameDetailState, -1); markP4nUiDirty(); }
+                else if(page==10 && ev.jbutton.button==5) { p4n::ui::GameDetailCycleStore(g_p4nGameDetailState, 1); markP4nUiDirty(); }
+                else if(page==10 && !g_p4nGameDetailState.qrModalOpen && ev.jbutton.button==3) { toggleCatalogIndexFavorite(g_p4nGameDetailState.catalogIndex, g_p4nGameDetailState.fromStore); }
+                else if(page==0 && ev.jbutton.button==3) { if(g_activeRecoverableSession) executeLibraryCommand({p4n::ui::LibraryCommandKind::ResumeActiveSession}); else { openUiTab(p4n::ui::UiTab::Store); openCatalogSearchKeyboard(); } }
+                else if(page==0 && (ev.jbutton.button==11 || ev.jbutton.button==12)) toggleLibrarySelectedFavorite();
+                else if(page==0 && ev.jbutton.button==1) { if(p4n::ui::LibraryCancel(g_p4nLibraryState)) markP4nUiDirty(); }
                 else if(page==6 && ev.jbutton.button==1) cancelPreparedLaunch();
-                else if(page==3 && ev.jbutton.button==5) cycleCatalogFilter(1);
-                else if(page==3 && ev.jbutton.button==4) cycleCatalogFilter(-1);
-                else if(page==3 && ev.jbutton.button==3) openCatalogSearchKeyboard();
-                else if(page==3 && ev.jbutton.button==2 && catalogSearchActive) eraseCatalogSearchChar();
-                else if(page==3 && (ev.jbutton.button==11 || ev.jbutton.button==12)) {
-                    opennow::LogAppLifecycleEvent("FAVORITE_BUTTON_INPUT",("source=joystick button="+std::to_string(ev.jbutton.button)).c_str());
-                    toggleSelectedCatalogFavorite();
-                }
-                else if(page==7 && (ev.jbutton.button==0 || ev.jbutton.button==1)) { /* Circle requires a hold; Cross is shown in the tester. */ }
+                else if(page==3 && ev.jbutton.button==9) { p4n::ui::StoreToggleProfileMenu(g_p4nStoreState); markP4nUiDirty(); }
+                else if(page==3 && !g_p4nStoreState.qrModalOpen && ev.jbutton.button==5) switchTopBarTab(1);
+                else if(page==3 && !g_p4nStoreState.qrModalOpen && ev.jbutton.button==4) switchTopBarTab(-1);
+                else if(page==3 && !g_p4nStoreState.qrModalOpen && ev.jbutton.button==3) openCatalogSearchKeyboard();
+                else if(page==3 && !g_p4nStoreState.qrModalOpen && ev.jbutton.button==2) executeStoreCommand(p4n::ui::StoreCycleCategory(g_p4nStoreState,static_cast<int>(g_p4nStoreGames.size()),1));
+                else if(page==3 && !g_p4nStoreState.qrModalOpen && (ev.jbutton.button==11 || ev.jbutton.button==12)) toggleStoreSelectedFavorite();
+                else if(page==1 && !g_p4nSettingsState.regionPickerOpen && ev.jbutton.button==9) { p4n::ui::SettingsToggleProfileMenu(g_p4nSettingsState); markP4nUiDirty(); }
+                else if(page==1 && !g_p4nSettingsState.regionPickerOpen && !g_p4nSettingsState.profileMenuOpen && ev.jbutton.button==5) switchTopBarTab(1);
+                else if(page==1 && !g_p4nSettingsState.regionPickerOpen && !g_p4nSettingsState.profileMenuOpen && ev.jbutton.button==4) switchTopBarTab(-1);
+                else if(page==1 && !g_p4nSettingsState.regionPickerOpen && !g_p4nSettingsState.profileMenuOpen && (ev.jbutton.button==2 || ev.jbutton.button==3)) { (void)saveSettings(); markP4nUiDirty(); }
+                else if(page==1 && g_p4nSettingsState.regionPickerOpen && ev.jbutton.button==2) { executeSettingsCommand({p4n::ui::SettingsCommandKind::RetryRegionFetch}); }
+                else if(page==4 && ev.jbutton.button==9) { p4n::ui::AccountToggleProfileMenu(g_p4nAccountState); markP4nUiDirty(); }
+                else if(page==4 && !g_p4nAccountState.profileMenuOpen && ev.jbutton.button==5) switchTopBarTab(1);
+                else if(page==4 && !g_p4nAccountState.profileMenuOpen && ev.jbutton.button==4) switchTopBarTab(-1);
+                else if(page==8 && ev.jbutton.button==9) { p4n::ui::AboutToggleProfileMenu(g_p4nAboutState); markP4nUiDirty(); }
+                else if(page==8 && !g_p4nAboutState.profileMenuOpen && ev.jbutton.button==5) switchTopBarTab(1);
+                else if(page==8 && !g_p4nAboutState.profileMenuOpen && ev.jbutton.button==4) switchTopBarTab(-1);
                 else if(ev.jbutton.button==0) activate();
-                else if(ev.jbutton.button==1) { if(page==1) { discardSettings(); page=0; selection=0; } else if(page==3) backFromCatalog(); else { if(page==4) cancelGfnLogin(); page=0; selection=0; } }
+                else if(ev.jbutton.button==1) { if(page==1) { const auto cmd=p4n::ui::SettingsCancel(g_p4nSettingsState); settingsRegionPickerVisible=g_p4nSettingsState.regionPickerOpen; executeSettingsCommand(cmd); } else if(page==3) { if(!p4n::ui::StoreCancel(g_p4nStoreState)) { if(!catalogSearch.empty()) { catalogSearch.clear(); g_p4nStoreState.searchQuery.clear(); rebuildStoreViewGames(); } else openUiTab(p4n::ui::UiTab::Library); } else markP4nUiDirty(); } else if(page==4) { if(p4n::ui::AccountCancel(g_p4nAccountState)) markP4nUiDirty(); else { cancelGfnLogin(); openUiTab(p4n::ui::UiTab::Library); } } else if(page==8) { if(p4n::ui::AboutCancel(g_p4nAboutState)) markP4nUiDirty(); else openUiTab(p4n::ui::UiTab::Library); } else if(page==10) { executeGameDetailCommand(p4n::ui::GameDetailCancel(g_p4nGameDetailState)); } else { page=0; selection=0; markP4nUiDirty(); } }
                 else if(ev.jbutton.button==13) nav(-1);
                 else if(ev.jbutton.button==14) nav(1);
                 else if(ev.jbutton.button==15) moveHorizontal(-1);
                 else if(ev.jbutton.button==16) moveHorizontal(1);
             } else if(ev.type==SDL_CONTROLLERBUTTONDOWN && !ps4PadReady) {
-                if(page==7 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_X) {
-                    if(beginInputCalibration()) opennow::LogAppLifecycleEvent("GAMEPAD_CALIBRATION_ACTION","source=SDL_square");
-                }
-                else if(page==5 && streamStartState.load()==3 && (ev.cbutton.button==SDL_CONTROLLER_BUTTON_B || ev.cbutton.button==SDL_CONTROLLER_BUTTON_A)) leaveStream();
-                else if(page==5 && hasPublishedStream() && activeStream->is_terminal() && (ev.cbutton.button==SDL_CONTROLLER_BUTTON_B || ev.cbutton.button==SDL_CONTROLLER_BUTTON_A)) leaveStream();
-                else if(page==5 && streamMenuVisible && ev.cbutton.button==SDL_CONTROLLER_BUTTON_A) activateStreamMenu();
-                else if(page==5 && streamMenuVisible && ev.cbutton.button==SDL_CONTROLLER_BUTTON_B) { streamMenuVisible=false; suppressStreamInputBriefly(); statsLastSampleMs=0; }
-                else if(page==5 && streamMenuVisible && ev.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_UP) nav(-1);
-                else if(page==5 && streamMenuVisible && ev.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_DOWN) nav(1);
-                else if(page==5) { /* game buttons are forwarded from the polled pad state */ }
+                if(page==5 && streamStartState.load()==3 && (ev.cbutton.button==SDL_CONTROLLER_BUTTON_B || ev.cbutton.button==SDL_CONTROLLER_BUTTON_A)) { leaveStream(false); startRecoverableSessionVerify("startup_error_dismiss_ctrl"); }
+                else if(page==5 && hasPublishedStream() && activeStream->is_terminal() && (ev.cbutton.button==SDL_CONTROLLER_BUTTON_B || ev.cbutton.button==SDL_CONTROLLER_BUTTON_A)) { leaveStream(false); startRecoverableSessionVerify("terminal_dismiss_ctrl"); }
+                else if(page==5) { /* v1.22.3: juego y menu lateral gestionados en sendGamepadState()/processInGamePadMenuAndGestures() */ }
+                else if(page==0 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) switchTopBarTab(1);
+                else if(page==0 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_LEFTSHOULDER) switchTopBarTab(-1);
+                else if(page==0 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_START) { p4n::ui::LibraryToggleProfileMenu(g_p4nLibraryState); markP4nUiDirty(); }
+                else if(page==10 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_LEFTSHOULDER) { p4n::ui::GameDetailCycleStore(g_p4nGameDetailState, -1); markP4nUiDirty(); }
+                else if(page==10 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) { p4n::ui::GameDetailCycleStore(g_p4nGameDetailState, 1); markP4nUiDirty(); }
+                else if(page==10 && !g_p4nGameDetailState.qrModalOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_Y) { toggleCatalogIndexFavorite(g_p4nGameDetailState.catalogIndex, g_p4nGameDetailState.fromStore); }
+                else if(page==0 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_Y) { if(g_activeRecoverableSession) executeLibraryCommand({p4n::ui::LibraryCommandKind::ResumeActiveSession}); else { openUiTab(p4n::ui::UiTab::Store); openCatalogSearchKeyboard(); } }
+                else if(page==0 && (ev.cbutton.button==SDL_CONTROLLER_BUTTON_LEFTSTICK || ev.cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSTICK)) toggleLibrarySelectedFavorite();
+                else if(page==0 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_B) { if(p4n::ui::LibraryCancel(g_p4nLibraryState)) markP4nUiDirty(); }
                 else if(page==6 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_B) cancelPreparedLaunch();
-                else if(page==3 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) cycleCatalogFilter(1);
-                else if(page==3 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_LEFTSHOULDER) cycleCatalogFilter(-1);
-                else if(page==3 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_Y) openCatalogSearchKeyboard();
-                else if(page==3 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_X && catalogSearchActive) eraseCatalogSearchChar();
-                else if(page==3 && (ev.cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSTICK || ev.cbutton.button==SDL_CONTROLLER_BUTTON_LEFTSTICK)) {
-                    opennow::LogAppLifecycleEvent("FAVORITE_BUTTON_INPUT",("source=controller button="+std::to_string(ev.cbutton.button)).c_str());
-                    toggleSelectedCatalogFavorite();
-                }
+                else if(page==3 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_START) { p4n::ui::StoreToggleProfileMenu(g_p4nStoreState); markP4nUiDirty(); }
+                else if(page==3 && !g_p4nStoreState.qrModalOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) switchTopBarTab(1);
+                else if(page==3 && !g_p4nStoreState.qrModalOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_LEFTSHOULDER) switchTopBarTab(-1);
+                else if(page==3 && !g_p4nStoreState.qrModalOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_Y) openCatalogSearchKeyboard();
+                else if(page==3 && !g_p4nStoreState.qrModalOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_X) executeStoreCommand(p4n::ui::StoreCycleCategory(g_p4nStoreState,static_cast<int>(g_p4nStoreGames.size()),1));
+                else if(page==3 && !g_p4nStoreState.qrModalOpen && (ev.cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSTICK || ev.cbutton.button==SDL_CONTROLLER_BUTTON_LEFTSTICK)) toggleStoreSelectedFavorite();
+                else if(page==1 && !g_p4nSettingsState.regionPickerOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_START) { p4n::ui::SettingsToggleProfileMenu(g_p4nSettingsState); markP4nUiDirty(); }
+                else if(page==1 && !g_p4nSettingsState.regionPickerOpen && !g_p4nSettingsState.profileMenuOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) switchTopBarTab(1);
+                else if(page==1 && !g_p4nSettingsState.regionPickerOpen && !g_p4nSettingsState.profileMenuOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_LEFTSHOULDER) switchTopBarTab(-1);
+                else if(page==1 && !g_p4nSettingsState.regionPickerOpen && !g_p4nSettingsState.profileMenuOpen && (ev.cbutton.button==SDL_CONTROLLER_BUTTON_X || ev.cbutton.button==SDL_CONTROLLER_BUTTON_Y)) { (void)saveSettings(); markP4nUiDirty(); }
+                else if(page==1 && g_p4nSettingsState.regionPickerOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_X) { executeSettingsCommand({p4n::ui::SettingsCommandKind::RetryRegionFetch}); }
+                else if(page==4 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_START) { p4n::ui::AccountToggleProfileMenu(g_p4nAccountState); markP4nUiDirty(); }
+                else if(page==4 && !g_p4nAccountState.profileMenuOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) switchTopBarTab(1);
+                else if(page==4 && !g_p4nAccountState.profileMenuOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_LEFTSHOULDER) switchTopBarTab(-1);
+                else if(page==8 && ev.cbutton.button==SDL_CONTROLLER_BUTTON_START) { p4n::ui::AboutToggleProfileMenu(g_p4nAboutState); markP4nUiDirty(); }
+                else if(page==8 && !g_p4nAboutState.profileMenuOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) switchTopBarTab(1);
+                else if(page==8 && !g_p4nAboutState.profileMenuOpen && ev.cbutton.button==SDL_CONTROLLER_BUTTON_LEFTSHOULDER) switchTopBarTab(-1);
                 else if(ev.cbutton.button==SDL_CONTROLLER_BUTTON_A) activate();
-                else if(ev.cbutton.button==SDL_CONTROLLER_BUTTON_B) { if(page==7) { /* Hold Circle to leave the tester. */ } else if(page==1) { discardSettings(); page=0; selection=0; } else if(page==3) backFromCatalog(); else { if(page==4) cancelGfnLogin(); page=0; selection=0; } }
+                else if(ev.cbutton.button==SDL_CONTROLLER_BUTTON_B) { if(page==1) { const auto cmd=p4n::ui::SettingsCancel(g_p4nSettingsState); settingsRegionPickerVisible=g_p4nSettingsState.regionPickerOpen; executeSettingsCommand(cmd); } else if(page==3) { if(!p4n::ui::StoreCancel(g_p4nStoreState)) { if(!catalogSearch.empty()) { catalogSearch.clear(); g_p4nStoreState.searchQuery.clear(); rebuildStoreViewGames(); } else openUiTab(p4n::ui::UiTab::Library); } else markP4nUiDirty(); } else if(page==4) { if(p4n::ui::AccountCancel(g_p4nAccountState)) markP4nUiDirty(); else { cancelGfnLogin(); openUiTab(p4n::ui::UiTab::Library); } } else if(page==8) { if(p4n::ui::AboutCancel(g_p4nAboutState)) markP4nUiDirty(); else openUiTab(p4n::ui::UiTab::Library); } else if(page==10) { executeGameDetailCommand(p4n::ui::GameDetailCancel(g_p4nGameDetailState)); } else { page=0; selection=0; markP4nUiDirty(); } }
                 else if(ev.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_UP) nav(-1);
                 else if(ev.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_DOWN) nav(1);
                 else if(ev.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_LEFT) moveHorizontal(-1);
@@ -8541,11 +12274,9 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
                 else if(page==5) { lastMouseX=ev.motion.x; lastMouseY=ev.motion.y; }
                 else handleMousePosition(ev.motion.x,ev.motion.y);
             } else if(ev.type==SDL_MOUSEBUTTONDOWN) {
-                if(page==5 && streamMenuVisible && ev.button.button==SDL_BUTTON_LEFT) {
+                if(page==5 && (g_streamExitPromptActive || streamMenuVisible) && ev.button.button==SDL_BUTTON_LEFT) {
                     lastMouseX=ev.button.x; lastMouseY=ev.button.y;
-                    if(ev.button.x>=590 && ev.button.x<=1330 && ev.button.y>=410 && ev.button.y<714) {
-                        streamMenuSelection=std::clamp((ev.button.y-410)/76,0,3); activateStreamMenu();
-                    } else streamMenuVisible=false;
+                    toggleInGameSideMenu("mouse_click_close");
                 }
                 else if(page==5 && hasPublishedStream() && inputDevice!=0) {
                     lastMouseX=ev.button.x; lastMouseY=ev.button.y;
@@ -8555,10 +12286,31 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
                 }
                 else if(page==5) { lastMouseX=ev.button.x; lastMouseY=ev.button.y; }
                 else {
-                    handleMousePosition(ev.button.x,ev.button.y);
-                    if(page==1 && (selection<5 || selection==7)) adjust(ev.button.x>=W/2?1:-1);
-                    else if(page==3) { if(ev.button.y>=390 && ev.button.y<912 && ev.button.x<1320) activate(); }
-                    else activate();
+                    if(page==0) {
+                        const auto cmd=p4n::ui::LibraryHandleClick(g_p4nLibraryState,g_p4nLibraryLayout,g_p4nLibraryRecentGames,g_p4nLibraryGames,ev.button.x,ev.button.y);
+                        executeLibraryCommand(cmd);
+                    } else if(page==10) {
+                        const auto cmd=p4n::ui::GameDetailHandleClick(g_p4nGameDetailState,g_p4nGameDetailLayout,ev.button.x,ev.button.y);
+                        executeGameDetailCommand(cmd);
+                    } else if(page==3) {
+                        const auto cmd=p4n::ui::StoreHandleClick(g_p4nStoreState,g_p4nStoreLayout,g_p4nStoreGames,ev.button.x,ev.button.y);
+                        executeStoreCommand(cmd);
+                    } else if(page==1) {
+                        int regCount=0;
+                        { std::lock_guard<std::mutex> lock(settingsRegionsMutex); regCount=static_cast<int>(settingsRegions.size()); }
+                        const auto cmd=p4n::ui::SettingsHandleClick(g_p4nSettingsState,g_p4nSettingsLayout,regCount,ev.button.x,ev.button.y);
+                        settingsRegionPickerVisible=g_p4nSettingsState.regionPickerOpen;
+                        executeSettingsCommand(cmd);
+                    } else if(page==4) {
+                        const auto cmd=p4n::ui::AccountHandleClick(g_p4nAccountState,g_p4nAccountLayout,ev.button.x,ev.button.y);
+                        executeAccountCommand(cmd);
+                    } else if(page==8) {
+                        const auto cmd=p4n::ui::AboutHandleClick(g_p4nAboutState,g_p4nAboutLayout,ev.button.x,ev.button.y);
+                        executeAboutCommand(cmd);
+                    } else {
+                        handleMousePosition(ev.button.x,ev.button.y);
+                        activate();
+                    }
                 }
             } else if(ev.type==SDL_MOUSEBUTTONUP && page==5) {
                 lastMouseX=ev.button.x; lastMouseY=ev.button.y;
@@ -8590,22 +12342,31 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
             opennow::LogAppLifecycleEvent("STREAM_UI_PAD_POLL_COMPLETE");
             streamFirstPadPassLogged=true;
         }
-        if(page==7 && !ps4PadReady) {
-            SDL_GameController* testPad=gameControllers[0]; SDL_Joystick* testJoy=genericJoysticks[0];
-            const bool circle=testPad?SDL_GameControllerGetButton(testPad,SDL_CONTROLLER_BUTTON_B)!=0:(testJoy && SDL_JoystickNumButtons(testJoy)>1 && SDL_JoystickGetButton(testJoy,1));
-            if(circle) {
-                if(!testerCircleHeld) { testerCircleHeld=true; testerCircleSince=std::chrono::steady_clock::now(); }
-                else if(std::chrono::steady_clock::now()-testerCircleSince>=std::chrono::milliseconds(900)) { page=0; selection=4; testerCircleHeld=false; }
-            } else testerCircleHeld=false;
-        }
-        if(page==6 && launchState.load()==2 && std::chrono::steady_clock::now()>=launchReadyAt) {
-            opennow::LogAppLifecycleEvent("STREAM_AUTO_CONNECT","countdown=10s");
+        if(page==6 && !launchCancelled.load() && launchState.load()==2 && std::chrono::steady_clock::now()>=launchReadyAt) {
+            opennow::LogAppLifecycleEvent("STREAM_AUTO_CONNECT","countdown=0s_instant");
             startPreparedStream();
         }
         if(probeThread && probeState.load()!=1) { SDL_WaitThread(probeThread,NULL); probeThread=NULL; }
         if(settingsRegionThread && settingsRegionState.load()!=1) { SDL_WaitThread(settingsRegionThread,NULL); settingsRegionThread=nullptr; }
         if(authThread && authState.load()!=1 && authState.load()!=2) { SDL_WaitThread(authThread,NULL); authThread=NULL; }
-        if(launchThread && launchState.load()!=1) { SDL_WaitThread(launchThread,NULL); launchThread=NULL; }
+        if(launchThread && !launchWorkerRunning.load(std::memory_order_acquire)) { SDL_WaitThread(launchThread,NULL); launchThread=NULL; }
+        if(storeCatalogThread && !storeCatalogWorkerRunning.load(std::memory_order_acquire)) { SDL_WaitThread(storeCatalogThread,NULL); storeCatalogThread=NULL; }
+        pollRecoverableSessionVerify();
+        pollStreamKeyboardAsync();
+        pumpStreamKeyQueue();
+        if(page==5 && hasPublishedStream()) {
+            updateStreamPadVibration();
+            recordStreamFrametimeSample();
+            refreshStreamStatsHud(false);
+            if(activeStream->get_video_performance().decoded_frames > 0) {
+                g_startupAutoRetryCount = 0;
+            }
+            const Uint32 menuRefreshPeriodMs = micEnabled ? 120u : 500u;
+            if(g_streamExitPromptActive && !g_streamImeOpen && !g_virtualKeyboardOpen &&
+               static_cast<Uint32>(SDL_GetTicks() - g_p4nStreamMenuLastRefreshMs) >= menuRefreshPeriodMs) {
+                updateVideoOutMenuOverlay();
+            }
+        }
         maintainCatalogCover();
         if(streamStartState.load(std::memory_order_acquire)==2 && !streamCoverPassLogged) {
             opennow::WriteStreamStartupStage("stream_ui_maintenance_complete");
@@ -8694,13 +12455,24 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
                     }
                 }
 #endif
-                char memDetail[200];
+                size_t flexFreeBytes = 0;
+                bool haveFlex = false;
+#ifdef __ORBIS__
+                using AvailFlexFn = int32_t(*)(size_t*);
+                const AvailFlexFn availFlexFn = reinterpret_cast<AvailFlexFn>(&sceKernelAvailableFlexibleMemorySize);
+                if (availFlexFn(&flexFreeBytes) == 0) {
+                    haveFlex = true;
+                }
+#endif
+                char memDetail[256];
                 std::snprintf(memDetail,sizeof(memDetail),
-                              "uptime_ms=%llu direct_total_mb=%llu direct_free_mb=%llu have_reading=%d",
+                              "uptime_ms=%llu direct_total_mb=%llu direct_free_mb=%llu flex_free_mb=%llu have_reading=%d have_flex=%d",
                               static_cast<unsigned long long>(memNowMs),
                               static_cast<unsigned long long>(totalBytes/(1024ull*1024ull)),
                               static_cast<unsigned long long>(freeBytes/(1024ull*1024ull)),
-                              haveReading?1:0);
+                              static_cast<unsigned long long>(flexFreeBytes/(1024ull*1024ull)),
+                              haveReading?1:0,
+                              haveFlex?1:0);
                 opennow::LogAppLifecycleEvent("MEMORY_WATCH",memDetail);
             }
         }
@@ -8714,8 +12486,8 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
             const uint64_t recNow=SDL_GetTicks();
             if(recNow-s_lastRecDump>=30000) {
                 s_lastRecDump=recNow;
-                opennow::diag::DumpSessionRecorder("/data/gfnps4/session_frames.csv");
-                opennow::diag::DumpSessionSummary("/data/gfnps4/session_summary.txt");
+                opennow::diag::DumpSessionRecorder("/data/p4ncloud/session_frames.csv");
+                opennow::diag::DumpSessionSummary("/data/p4ncloud/session_summary.txt");
             }
         }
         // Telemetria de arranque del bucle: registra el primer frame y despues uno cada 5 s.
@@ -8725,7 +12497,8 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
             static uint64_t s_lastDrawLogMs=0;
             ++s_drawCount;
             const uint64_t drawNowMs=SDL_GetTicks();
-            if(s_drawCount==1 || drawNowMs-s_lastDrawLogMs>=5000) {
+            const uint64_t drawTickIntervalMs=(page==6)?15000ULL:5000ULL;
+            if(s_drawCount==1 || drawNowMs-s_lastDrawLogMs>=drawTickIntervalMs) {
                 s_lastDrawLogMs=drawNowMs;
                 char drawDetail[128];
                 std::snprintf(drawDetail,sizeof(drawDetail),
@@ -8758,12 +12531,35 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
                     char detail[192];
                     std::snprintf(detail,sizeof(detail),
                                   "source=main_loop peer_terminal=1 start_state=%d "
-                                  "action=return_to_menu_and_close_session",
+                                  "action=return_to_menu_keep_alive_and_verify",
                                   streamStartState.load());
                     opennow::LogAppLifecycleEvent("STREAM_SESSION_ENDED",detail);
-                    // close_cloud_session=true: libera la plaza en el servicio y evita dejar una
-                    // sesion colgada en la cuenta.
-                    leaveStream(true);
+                    // v1.19.1: nunca enviar DELETE /v2/session/... automaticamente al caer el peer.
+                    // Si el corte fue transitorio (DTLS/NAT/red), la sesion en la nube sigue viva
+                    // y se puede reanudar al instante; si NVIDIA ya la cerro, la comprobacion
+                    // asincrona limpia el banner automaticamente en <1 s.
+                    const bool startupFailure = (activeStream->get_video_performance().decoded_frames == 0);
+                    const bool canAutoRetry = startupFailure &&
+                                              !activeSessionId.empty() &&
+                                              !pendingGameSession.session_id.empty() &&
+                                              g_startupAutoRetryCount < 2;
+                    opennow::LogAppLifecycleEvent("STREAM_SESSION_ENDED_POLICY",
+                        startupFailure ? "keep_alive=1 reason=startup_ice_retry"
+                                       : "keep_alive=1 reason=peer_dropped_verify_cloud");
+                    leaveStream(false);
+                    if(canAutoRetry) {
+                        ++g_startupAutoRetryCount;
+                        opennow::LogAppLifecycleEvent("STREAM_STARTUP_AUTO_RETRY",
+                            ("attempt=" + std::to_string(g_startupAutoRetryCount) +
+                             " delay_ms=1800 session_id=" + activeSessionId).c_str());
+                        g_activeRecoverableSession = false;
+                        launchState.store(2);
+                        launchReadyAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
+                        page = 6;
+                        markP4nUiDirty();
+                    } else {
+                        startRecoverableSessionVerify(startupFailure ? "startup_ice_retry" : "peer_dropped");
+                    }
                 }
             } else {
                 s_terminalSeenFrames=0;
@@ -8838,7 +12634,8 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
             static uint64_t s_drSum=0, s_drFrames=0, s_drLastLog=0;
             s_drSum += (t_draw_loop1 > t_draw_loop0) ? (t_draw_loop1 - t_draw_loop0) : 0;
             ++s_drFrames;
-            if(s_drLastLog == 0 || (t_draw_loop1 - s_drLastLog) >= 1000000ULL) {
+            const uint64_t drIntervalUs = (page == 6) ? 15000000ULL : 1000000ULL;
+            if(s_drLastLog == 0 || (t_draw_loop1 - s_drLastLog) >= drIntervalUs) {
                 s_drLastLog = t_draw_loop1;
                 const uint64_t n = s_drFrames ? s_drFrames : 1;
                 char dl[176];
@@ -8908,7 +12705,8 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
         }
         {
             const uint32_t nowMs2 = SDL_GetTicks();
-            if(s_iterLastLogMs == 0 || (nowMs2 - s_iterLastLogMs) >= 1000u) {
+            const uint32_t lbIntervalMs = (page == 6) ? 15000u : 1000u;
+            if(s_iterLastLogMs == 0 || (nowMs2 - s_iterLastLogMs) >= lbIntervalMs) {
                 s_iterLastLogMs = nowMs2;
                 const uint64_t n = s_iterFrames ? s_iterFrames : 1;
                 char lp[200];
@@ -8954,16 +12752,31 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
                 //   - **el decodificador SI esta produciendo** (si no produce, el problema es otro y
                 //     degradar no arreglaria nada)
                 // 3 segundos y no 1 porque un tiron puntual no debe tumbar la ruta que da 60 fps.
-                if (videoOutDirectActive && g_videoOutHandoffDone && g_traceDecodeFps > 0) {
+                if (videoOutDirectActive && g_videoOutHandoffDone && activeStream) {
+                    static uint32_t s_watchdogSeenGen = 0;
                     static uint32_t s_lastPresentedFramesSeen = 0;
+                    static uint64_t s_lastDecodedFramesSeen = 0;
                     static Uint32 s_lastPresentAdvanceMs = 0;
                     const uint32_t presentadosAhora = opennow::PS4VideoOutRenderer::GetPresentedFrames();
+                    const uint64_t decodificadosAhora = activeStream->get_video_performance().decoded_frames;
                     const Uint32 ahoraMs = SDL_GetTicks();
-                    if (presentadosAhora != s_lastPresentedFramesSeen) {
+                    // v1.26.0: Al iniciar sesion o armar el reloj por primera vez, igualar
+                    // s_lastDecodedFramesSeen = decodificadosAhora para que un microcorte de red
+                    // (decodificadosAhora sin crecer) jamas dispare VIDEOOUT_QUARANTINED hacia SDL.
+                    if (s_watchdogSeenGen != g_videoOutWatchdogSessionGen || s_lastPresentAdvanceMs == 0) {
+                        s_watchdogSeenGen = g_videoOutWatchdogSessionGen;
+                        s_lastPresentedFramesSeen = presentadosAhora;
+                        s_lastDecodedFramesSeen = decodificadosAhora;
+                        s_lastPresentAdvanceMs = ahoraMs;
+                    } else if (presentadosAhora != s_lastPresentedFramesSeen) {
                         // Avanza: la presentacion funciona. Se reinicia el reloj de vigilancia.
                         s_lastPresentedFramesSeen = presentadosAhora;
+                        s_lastDecodedFramesSeen = decodificadosAhora;
                         s_lastPresentAdvanceMs = ahoraMs;
-                    } else if (s_lastPresentAdvanceMs == 0) {
+                    } else if (decodificadosAhora <= s_lastDecodedFramesSeen) {
+                        // Sin frames nuevos del decodificador (p. ej. microcorte de red/perdida RTP):
+                        // VideoOut no esta colgado; reiniciar reloj para no degradar en falso a SDL.
+                        s_lastDecodedFramesSeen = decodificadosAhora;
                         s_lastPresentAdvanceMs = ahoraMs;
                     } else if ((ahoraMs - s_lastPresentAdvanceMs) > 3000u) {
                         char wd[224];
@@ -9001,9 +12814,11 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
                     "ciclo_cerrado=1 el_cierre_NO_esta_en_el_cierre_del_bucle");
             }
         }
+        pumpGnmSubmitDone();
         ++perfSampleFrames;
         const Uint32 sampleElapsed=SDL_GetTicks()-perfSampleStart;
-        if(sampleElapsed>=5000) {
+        const Uint32 perfIntervalMs=(page==6)?15000u:5000u;
+        if(sampleElapsed>=perfIntervalMs) {
             const int loopFps=static_cast<int>((static_cast<uint64_t>(perfSampleFrames)*1000u)/sampleElapsed);
             appLoopFps=loopFps;
             const std::string detail="loop_fps="+std::to_string(loopFps)+
@@ -9061,6 +12876,8 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
     if(probeThread) { SDL_WaitThread(probeThread,NULL); probeThread=NULL; }
     if(settingsRegionThread) { SDL_WaitThread(settingsRegionThread,NULL); settingsRegionThread=nullptr; }
     if(catalogThread) { SDL_WaitThread(catalogThread,NULL); catalogThread=NULL; }
+    storeCatalogStopRequested.store(true, std::memory_order_release);
+    if(storeCatalogThread) { SDL_WaitThread(storeCatalogThread,NULL); storeCatalogThread=NULL; }
     cancelGfnLogin();
     if(authThread) { SDL_WaitThread(authThread,NULL); authThread=NULL; }
     launchCancelled.store(true);
@@ -9072,6 +12889,8 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
     else if(g_activeRecoverableSession || !activeSessionId.empty()) {
         leaveStream(true);
     }
+    g_sessionVerifyGen.fetch_add(1, std::memory_order_acq_rel);
+    if(g_sessionVerifyThread) { SDL_WaitThread(g_sessionVerifyThread,NULL); g_sessionVerifyThread=nullptr; }
     if(stopThread) { SDL_WaitThread(stopThread,NULL); stopThread=NULL; }
     // Los QR de "ACERCA DE": una textura de SDL no se libera sola. Se sueltan antes de destruir el
     // renderizador, porque destruir una textura despues del renderizador al que pertenece es
@@ -9080,6 +12899,7 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
     for(auto& item:textCache) if(item.second) SDL_DestroyTexture(item.second);
     textCache.clear();
     if(ps4KeyboardHandle>=0) { sceKeyboardClose(ps4KeyboardHandle); ps4KeyboardHandle=-1; }
+    stopPs4PadVibration();
     if(ps4PadHandle>=0) { scePadClose(ps4PadHandle); ps4PadHandle=-1; }
     if(ps4MouseHandle>=0) { sceMouseClose(ps4MouseHandle); ps4MouseHandle=-1; ps4MouseReady=false; }
     SDL_DestroyMutex(authMutex); authMutex=NULL;
@@ -9088,6 +12908,7 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
     // Release the persistent Net/SSL/HTTP contexts before bringing the network
     // stack down. Previously they were leaked on every exit, which left sockets
     // and TLS state open when the system killed the process.
+    g_p4nImageCache.Stop();
     opennow::ShutdownHttpClient();
     // Tear down the graphics owner before sceNetTerm(): VideoOut/Piglet cleanup
     // must not race a half-closed network stack.
@@ -9096,6 +12917,7 @@ SDLVideoRenderer::SetRenderCanvas(g_ownCanvas);   // el escalador escribe en el 
     if(renderer) { SDL_DestroyRenderer(renderer); renderer=nullptr; }
     if(pigletOverlaySurface) { SDL_FreeSurface(pigletOverlaySurface); pigletOverlaySurface=nullptr; }
     if(window) { SDL_DestroyWindow(window); window=nullptr; }
+    opennow::StopStageHeartbeat();
     sceNetTerm();
     SDL_Quit(); return 0;
 }

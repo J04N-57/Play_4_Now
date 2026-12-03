@@ -6,6 +6,8 @@
 #include "../stream_settings.hpp"
 
 #include <algorithm>
+#include <mutex>
+#include <atomic>
 #include <cctype>
 #include <stdexcept>
 #include <string>
@@ -27,6 +29,14 @@ constexpr const char* kGraphQlEndpoint     = "https://games.geforce.com/graphql"
 constexpr const char* kClientVersion       = "2.0.80.173";
 constexpr const char* kLcarsClientId       = "ec7e38d4-03af-4b58-b131-cfb0495903ab";
 constexpr const char* kDefaultLocale       = "en_US";
+std::mutex g_catalogLocaleMutex;
+std::string g_catalogLocale = "es_ES";
+
+std::string ActiveCatalogLocale()
+{
+    std::lock_guard<std::mutex> lock(g_catalogLocaleMutex);
+    return g_catalogLocale.empty() ? std::string(kDefaultLocale) : g_catalogLocale;
+}
 constexpr const char* kPanelsQueryHash = "f8e26265a5db5c20e1334a6872cf04b6e3970507697f6ae55a6ddefa5420daf0";
 constexpr const char* kLibraryWithTimeQueryHash = "039e8c0d553972975485fee56e59f2549d2fdb518e247a42ab5022056a74406f";
 constexpr const char* kPlayOrigin          = "https://play.geforcenow.com";
@@ -85,10 +95,10 @@ std::vector<std::string> BuildGraphQlHeaders(const std::string& token)
     return headers;
 }
 
-std::string OptimizeImageUrl(const std::string& url)
+std::string OptimizeImageUrl(const std::string& url, int width = 240)
 {
     if (url.find("img.nvidiagrid.net") != std::string::npos)
-        return url + ";w=272";
+        return url + ";w=" + std::to_string(width);
 
     return url;
 }
@@ -108,6 +118,82 @@ bool IsNumericId(const std::string& value)
     });
 }
 
+std::uint8_t ParseControlToken(const std::string& raw)
+{
+    std::string up = raw;
+    for (char& ch : up)
+    {
+        if (ch >= 'a' && ch <= 'z')
+            ch = static_cast<char>(ch - ('a' - 'A'));
+    }
+    std::uint8_t mask = 0;
+    if (up.find("GAMEPAD") != std::string::npos ||
+        up.find("CONTROLLER") != std::string::npos ||
+        up.find("JOYPAD") != std::string::npos ||
+        up.find("DUALSHOCK") != std::string::npos ||
+        up.find("DUALSENSE") != std::string::npos ||
+        up.find("XBOX") != std::string::npos)
+    {
+        mask |= kControlFlagGamepad;
+    }
+    if (up.find("KEYBOARD") != std::string::npos ||
+        up.find("MOUSE") != std::string::npos ||
+        up.find("KBM") != std::string::npos ||
+        up.find("KB_M") != std::string::npos)
+    {
+        mask |= kControlFlagKeyboardMouse;
+    }
+    return mask;
+}
+
+std::uint8_t ParseControlsFromJsonValue(json_t* node)
+{
+    if (!node)
+        return 0;
+    std::uint8_t mask = 0;
+    if (json_is_string(node))
+    {
+        const char* val = json_string_value(node);
+        if (val && *val)
+            mask |= ParseControlToken(val);
+        return mask;
+    }
+    if (json_is_array(node))
+    {
+        size_t i = 0;
+        json_t* elem = nullptr;
+        json_array_foreach(node, i, elem)
+        {
+            mask |= ParseControlsFromJsonValue(elem);
+        }
+        return mask;
+    }
+    if (json_is_object(node))
+    {
+        for (const char* k : {"name", "type", "controlType", "inputMethod", "value"})
+        {
+            mask |= ParseControlsFromJsonValue(json_object_get(node, k));
+        }
+        if (GetBool(node, "gamepad") || GetBool(node, "controller"))
+            mask |= kControlFlagGamepad;
+        if (GetBool(node, "keyboard") || GetBool(node, "mouse") || GetBool(node, "keyboardMouse"))
+            mask |= kControlFlagKeyboardMouse;
+    }
+    return mask;
+}
+
+std::uint8_t ExtractSupportedControls(json_t* obj)
+{
+    if (!obj || !json_is_object(obj))
+        return 0;
+    std::uint8_t mask = 0;
+    for (const char* k : {"supportedControls", "inputMethods", "controls", "supportedInputMethods"})
+    {
+        mask |= ParseControlsFromJsonValue(json_object_get(obj, k));
+    }
+    return mask;
+}
+
 GameInfo ParseApp(json_t* app)
 {
     GameInfo game;
@@ -122,19 +208,46 @@ GameInfo ParseApp(json_t* app)
     game.publisher          = GetString(app, "publisherName");
     json_t* app_gfn = json_object_get(app, "gfn");
     game.membership_tier_label = GetString(app_gfn, "minimumMembershipTierLabel");
+    game.supported_controls |= ExtractSupportedControls(app);
+    game.supported_controls |= ExtractSupportedControls(app_gfn);
     json_t* app_library = app_gfn ? json_object_get(app_gfn, "library") : nullptr;
     game.last_played = GetString(app_library, "lastPlayedDate");
     if (game.last_played.empty())
         game.last_played = GetString(app_library, "lastPlayedAt");
 
     json_t* images = json_object_get(app, "images");
-    for (const char* key : {"KEY_ART", "GAME_BOX_ART", "TV_BANNER", "HERO_IMAGE"})
+    for (const char* key : {"GAME_BOX_ART", "KEY_ART", "TV_BANNER", "HERO_IMAGE"})
     {
         const std::string candidate = GetString(images, key);
         if (!candidate.empty())
         {
-            game.image_url = OptimizeImageUrl(candidate);
+            game.image_url = OptimizeImageUrl(candidate, 240);
             break;
+        }
+    }
+    for (const char* key : {"HERO_IMAGE", "TV_BANNER", "KEY_ART", "GAME_BOX_ART"})
+    {
+        const std::string candidate = GetString(images, key);
+        if (!candidate.empty())
+        {
+            game.hero_image_url = OptimizeImageUrl(candidate, 960);
+            break;
+        }
+    }
+
+    json_t* genres = json_object_get(app, "genres");
+    if (json_is_array(genres))
+    {
+        size_t gindex = 0;
+        json_t* gentry = nullptr;
+        json_array_foreach(genres, gindex, gentry)
+        {
+            if (json_is_string(gentry))
+            {
+                const char* value = json_string_value(gentry);
+                if (value && *value)
+                    game.genres.emplace_back(value);
+            }
         }
     }
 
@@ -151,6 +264,8 @@ GameInfo ParseApp(json_t* app)
 
             json_t* gfn = json_object_get(entry, "gfn");
             variant.gfn_status = GetString(gfn, "status");
+            game.supported_controls |= ExtractSupportedControls(entry);
+            game.supported_controls |= ExtractSupportedControls(gfn);
 
             json_t* library = gfn ? json_object_get(gfn, "library") : nullptr;
             variant.library_status   = GetString(library, "status");
@@ -198,6 +313,18 @@ void MergeGame(GameInfo& target, const GameInfo& incoming)
     if (target.image_url.empty())
         target.image_url = incoming.image_url;
 
+    if (target.hero_image_url.empty())
+        target.hero_image_url = incoming.hero_image_url;
+
+    if (target.store_url.empty())
+        target.store_url = incoming.store_url;
+
+    for (const auto& genre : incoming.genres)
+    {
+        if (std::find(target.genres.begin(), target.genres.end(), genre) == target.genres.end())
+            target.genres.push_back(genre);
+    }
+
     if (target.description.empty())
         target.description = incoming.description;
 
@@ -215,6 +342,7 @@ void MergeGame(GameInfo& target, const GameInfo& incoming)
         target.membership_tier_label = incoming.membership_tier_label;
 
     target.is_in_library = target.is_in_library || incoming.is_in_library;
+    target.supported_controls |= incoming.supported_controls;
 
     for (const auto& store : incoming.available_stores)
     {
@@ -255,7 +383,7 @@ void ThrowIfGraphQlFailed(json_t* root)
 std::string BuildLibraryUrl(const std::string& vpc_id, bool with_library_time)
 {
     const std::string variables =
-        std::string("{\"vpcId\":\"") + vpc_id + "\",\"locale\":\"" + kDefaultLocale +
+        std::string("{\"vpcId\":\"") + vpc_id + "\",\"locale\":\"" + ActiveCatalogLocale() +
         "\",\"panelNames\":[\"LIBRARY\"]}";
 
     const std::string extensions =
@@ -363,10 +491,15 @@ PublicGame ToPublicGame(const GameInfo& source)
     game.uuid                  = source.uuid;
     game.launch_app_id         = source.launch_app_id;
     game.title                 = source.title;
+    game.description           = source.description;
     game.publisher             = source.publisher;
     game.image_url             = source.image_url;
+    game.hero_image_url        = source.hero_image_url;
+    game.store_url             = source.store_url;
     game.membership_tier_label = source.membership_tier_label;
+    game.genres                = source.genres;
     game.is_in_library         = source.is_in_library;
+    game.supported_controls    = source.supported_controls;
     game.variants              = source.variants;
 
     if (source.selected_variant_index < source.variants.size())
@@ -417,11 +550,41 @@ CatalogPage ParseCatalogPage(JsonPtr& root, const std::string& cursor)
     return page;
 }
 
+// v1.26.0: arrancar directo en modo 1 (items { supportedControls }) evitando el
+// HTTP 400 sistematico del esquema antiguo gfn { supportedControls }.
+std::atomic<int> g_catalogControlsSchemaMode{1};
+
 std::string BuildCatalogRequestBody(
     const std::string& vpc_id, const std::string& search_query,
-    const std::string& cursor)
+    const std::string& cursor, int schema_mode)
 {
-    static const char* kBrowseQuery = R"GRAPHQL(
+    static const char* kBrowseQueryControls = R"GRAPHQL(
+query GetFilterBrowseResults($vpcId: String!, $locale: String!, $sortString: String!, $fetchCount: Int!, $cursor: String!, $filters: AppFilterFields!) {
+  apps(vpcId: $vpcId, language: $locale, orderBy: $sortString, first: $fetchCount, after: $cursor, filters: $filters) {
+    numberReturned numberSupported
+    pageInfo { hasNextPage endCursor totalCount }
+    items {
+      id title longDescription shortDescription publisherName
+      images { KEY_ART GAME_BOX_ART TV_BANNER HERO_IMAGE }
+      variants { id appStore gfn { status library { status selected } } }
+      gfn { playabilityState minimumMembershipTierLabel supportedControls }
+    }
+  }
+})GRAPHQL";
+    static const char* kBrowseQueryItemControls = R"GRAPHQL(
+query GetFilterBrowseResults($vpcId: String!, $locale: String!, $sortString: String!, $fetchCount: Int!, $cursor: String!, $filters: AppFilterFields!) {
+  apps(vpcId: $vpcId, language: $locale, orderBy: $sortString, first: $fetchCount, after: $cursor, filters: $filters) {
+    numberReturned numberSupported
+    pageInfo { hasNextPage endCursor totalCount }
+    items {
+      id title longDescription shortDescription publisherName supportedControls
+      images { KEY_ART GAME_BOX_ART TV_BANNER HERO_IMAGE }
+      variants { id appStore gfn { status library { status selected } } }
+      gfn { playabilityState minimumMembershipTierLabel }
+    }
+  }
+})GRAPHQL";
+    static const char* kBrowseQueryBase = R"GRAPHQL(
 query GetFilterBrowseResults($vpcId: String!, $locale: String!, $sortString: String!, $fetchCount: Int!, $cursor: String!, $filters: AppFilterFields!) {
   apps(vpcId: $vpcId, language: $locale, orderBy: $sortString, first: $fetchCount, after: $cursor, filters: $filters) {
     numberReturned numberSupported
@@ -434,7 +597,33 @@ query GetFilterBrowseResults($vpcId: String!, $locale: String!, $sortString: Str
     }
   }
 })GRAPHQL";
-    static const char* kSearchQuery = R"GRAPHQL(
+    static const char* kSearchQueryControls = R"GRAPHQL(
+query GetSearchFilterResults($vpcId: String!, $locale: String!, $sortString: String!, $fetchCount: Int!, $cursor: String!, $searchString: String!, $filters: AppFilterFields!) {
+  apps(vpcId: $vpcId, language: $locale, orderBy: $sortString, first: $fetchCount, after: $cursor, searchQuery: $searchString, filters: $filters) {
+    numberReturned numberSupported
+    pageInfo { hasNextPage endCursor totalCount }
+    items {
+      id title longDescription shortDescription publisherName
+      images { KEY_ART GAME_BOX_ART TV_BANNER HERO_IMAGE }
+      variants { id appStore gfn { status library { status selected } } }
+      gfn { playabilityState minimumMembershipTierLabel supportedControls }
+    }
+  }
+})GRAPHQL";
+    static const char* kSearchQueryItemControls = R"GRAPHQL(
+query GetSearchFilterResults($vpcId: String!, $locale: String!, $sortString: String!, $fetchCount: Int!, $cursor: String!, $searchString: String!, $filters: AppFilterFields!) {
+  apps(vpcId: $vpcId, language: $locale, orderBy: $sortString, first: $fetchCount, after: $cursor, searchQuery: $searchString, filters: $filters) {
+    numberReturned numberSupported
+    pageInfo { hasNextPage endCursor totalCount }
+    items {
+      id title longDescription shortDescription publisherName supportedControls
+      images { KEY_ART GAME_BOX_ART TV_BANNER HERO_IMAGE }
+      variants { id appStore gfn { status library { status selected } } }
+      gfn { playabilityState minimumMembershipTierLabel }
+    }
+  }
+})GRAPHQL";
+    static const char* kSearchQueryBase = R"GRAPHQL(
 query GetSearchFilterResults($vpcId: String!, $locale: String!, $sortString: String!, $fetchCount: Int!, $cursor: String!, $searchString: String!, $filters: AppFilterFields!) {
   apps(vpcId: $vpcId, language: $locale, orderBy: $sortString, first: $fetchCount, after: $cursor, searchQuery: $searchString, filters: $filters) {
     numberReturned numberSupported
@@ -448,11 +637,23 @@ query GetSearchFilterResults($vpcId: String!, $locale: String!, $sortString: Str
   }
 })GRAPHQL";
 
+    const char* selectedQuery = nullptr;
+    if (search_query.empty())
+    {
+        selectedQuery = (schema_mode == 0) ? kBrowseQueryControls
+                                           : ((schema_mode == 1) ? kBrowseQueryItemControls : kBrowseQueryBase);
+    }
+    else
+    {
+        selectedQuery = (schema_mode == 0) ? kSearchQueryControls
+                                           : ((schema_mode == 1) ? kSearchQueryItemControls : kSearchQueryBase);
+    }
+
     JsonPtr body(json_object(), &json_decref);
     JsonPtr variables(json_object(), &json_decref);
-    json_object_set_new(body.get(), "query", json_string(search_query.empty() ? kBrowseQuery : kSearchQuery));
+    json_object_set_new(body.get(), "query", json_string(selectedQuery));
     json_object_set_new(variables.get(), "vpcId", json_string(vpc_id.c_str()));
-    json_object_set_new(variables.get(), "locale", json_string(kDefaultLocale));
+    json_object_set_new(variables.get(), "locale", json_string(ActiveCatalogLocale().c_str()));
     json_object_set_new(
         variables.get(), "sortString",
         json_string("itemMetadata.relevance:DESC,sortName:ASC"));
@@ -508,6 +709,23 @@ std::string BuildSteamImageUrl(const std::string& steam_url)
         return "";
 
     return "https://cdn.cloudflare.steamstatic.com/steam/apps/" + steam_id + "/library_600x900.jpg";
+}
+
+std::string BuildSteamHeroUrl(const std::string& steam_url)
+{
+    const std::string marker = "/app/";
+    const auto marker_pos    = steam_url.find(marker);
+    if (marker_pos == std::string::npos)
+        return "";
+
+    const auto id_begin = marker_pos + marker.size();
+    const auto id_end   = steam_url.find('/', id_begin);
+    const std::string steam_id =
+        steam_url.substr(id_begin, id_end == std::string::npos ? std::string::npos : id_end - id_begin);
+    if (steam_id.empty())
+        return "";
+
+    return "https://cdn.cloudflare.steamstatic.com/steam/apps/" + steam_id + "/header.jpg";
 }
 
 } // namespace
@@ -566,14 +784,37 @@ std::vector<LoginProvider> GfnClient::FetchLoginProviders() const
     return providers;
 }
 
+void GfnClient::SetCatalogLocale(const std::string& locale)
+{
+    std::lock_guard<std::mutex> lock(g_catalogLocaleMutex);
+    g_catalogLocale = locale.empty() ? std::string(kDefaultLocale) : locale;
+}
+
+std::string GfnClient::CatalogLocale()
+{
+    return ActiveCatalogLocale();
+}
+
 std::vector<PublicGame> GfnClient::FetchPublicGames() const
 {
     const std::string proxy_url = community_proxy::EnabledUrl(LoadStreamSettings());
-    const HttpResponse response = http_client_.Get(
-        kPublicCatalogEndpoint,
+    const std::string loc = ActiveCatalogLocale();
+    std::string endpoint = kPublicCatalogEndpoint;
+    if (loc.rfind("es", 0) == 0)
+        endpoint = "https://static.nvidiagrid.net/supported-public-game-list/locales/gfnpc-es-ES.json";
+    HttpResponse response = http_client_.Get(
+        endpoint,
         kUserAgent,
         {"Accept: application/json"},
         proxy_url);
+    if (response.status_code != 200 && endpoint != kPublicCatalogEndpoint)
+    {
+        response = http_client_.Get(
+            kPublicCatalogEndpoint,
+            kUserAgent,
+            {"Accept: application/json"},
+            proxy_url);
+    }
 
     if (response.status_code != 200)
     {
@@ -601,7 +842,11 @@ std::vector<PublicGame> GfnClient::FetchPublicGames() const
         game.title     = title;
         game.store     = InferStore(item);
         game.publisher = GetString(item, "publisher");
-        game.image_url = BuildSteamImageUrl(GetString(item, "steamUrl"));
+        const std::string steam_url = GetString(item, "steamUrl");
+        game.store_url      = steam_url;
+        game.image_url      = BuildSteamImageUrl(steam_url);
+        game.hero_image_url = BuildSteamHeroUrl(steam_url);
+        game.supported_controls = ExtractSupportedControls(item);
         if (game.id.empty())
             game.id = game.title;
 
@@ -640,33 +885,55 @@ CatalogPage GfnClient::FetchCatalogPage(
     std::string jwt_token = ResolveSessionJwt(session);
     const std::string proxy_url = community_proxy::EnabledUrl(LoadStreamSettings());
 
-    HttpResponse response = http_client_.Post(
-        kGraphQlEndpoint,
-        kUserAgent,
-        BuildGraphQlPostHeaders(jwt_token),
-        BuildCatalogRequestBody(vpc_id, search_query, cursor),
-        proxy_url, {.max_body_bytes = kCatalogPageBytes});
+    int mode = g_catalogControlsSchemaMode.load(std::memory_order_relaxed);
+    if (mode < 0 || mode > 2) mode = 2;
 
-    if (response.status_code == 401)
+    for (int attemptMode = mode; attemptMode <= 2; ++attemptMode)
     {
-        session = RecoverSavedSession(session, true);
-        jwt_token = ResolveSessionJwt(session);
-        response = http_client_.Post(
+        HttpResponse response = http_client_.Post(
             kGraphQlEndpoint,
             kUserAgent,
             BuildGraphQlPostHeaders(jwt_token),
-            BuildCatalogRequestBody(vpc_id, search_query, cursor),
+            BuildCatalogRequestBody(vpc_id, search_query, cursor, attemptMode),
             proxy_url, {.max_body_bytes = kCatalogPageBytes});
-    }
 
-    if (response.status_code != 200)
-    {
+        if (response.status_code == 401)
+        {
+            session = RecoverSavedSession(session, true);
+            jwt_token = ResolveSessionJwt(session);
+            response = http_client_.Post(
+                kGraphQlEndpoint,
+                kUserAgent,
+                BuildGraphQlPostHeaders(jwt_token),
+                BuildCatalogRequestBody(vpc_id, search_query, cursor, attemptMode),
+                proxy_url, {.max_body_bytes = kCatalogPageBytes});
+        }
+
+        if (response.status_code == 200)
+        {
+            JsonPtr root = LoadJson(response.body);
+            json_t* errors = root ? json_object_get(root.get(), "errors") : nullptr;
+            const bool hasGraphQlError = json_is_array(errors) && json_array_size(errors) > 0;
+            if (hasGraphQlError && attemptMode < 2)
+            {
+                g_catalogControlsSchemaMode.store(attemptMode + 1, std::memory_order_relaxed);
+                continue;
+            }
+            g_catalogControlsSchemaMode.store(attemptMode, std::memory_order_relaxed);
+            return ParseCatalogPage(root, cursor);
+        }
+
+        if (response.status_code == 400 && attemptMode < 2)
+        {
+            g_catalogControlsSchemaMode.store(attemptMode + 1, std::memory_order_relaxed);
+            continue;
+        }
+
         throw std::runtime_error(
             "Catalog browse failed with HTTP " + std::to_string(response.status_code));
     }
 
-    JsonPtr root = LoadJson(response.body);
-    return ParseCatalogPage(root, cursor);
+    throw std::runtime_error("Catalog browse failed after schema fallback");
 }
 std::vector<GameInfo> GfnClient::FetchLibraryGames(AuthSession& session) const
 {

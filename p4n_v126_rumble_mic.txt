@@ -1,0 +1,2616 @@
+===== FILE: src\opennow\webrtc\input.cpp | SHA256: B829C8AB2F1D307447D91051A126A555D6E944A331DA758901898699285B85DE =====
+#include "webrtc_session.hpp"
+#include "stream_diagnostics.hpp"
+#include "internal.hpp"
+
+#include <jansson.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+using namespace opennow::webrtc::internal;
+
+
+namespace
+{
+
+void PutU16Le(std::vector<uint8_t>& out, uint16_t value)
+{
+    out.push_back(static_cast<uint8_t>(value & 0xff));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xff));
+}
+
+void PutI16Le(std::vector<uint8_t>& out, int16_t value)
+{
+    PutU16Le(out, static_cast<uint16_t>(value));
+}
+
+void PutU32Le(std::vector<uint8_t>& out, uint32_t value)
+{
+    out.push_back(static_cast<uint8_t>(value & 0xff));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xff));
+    out.push_back(static_cast<uint8_t>((value >> 16) & 0xff));
+    out.push_back(static_cast<uint8_t>((value >> 24) & 0xff));
+}
+
+void PutU64Le(std::vector<uint8_t>& out, uint64_t value)
+{
+    for (int i = 0; i < 8; ++i)
+        out.push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xff));
+}
+
+void PutU16Be(std::vector<uint8_t>& out, uint16_t value)
+{
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xff));
+    out.push_back(static_cast<uint8_t>(value & 0xff));
+}
+
+void PutU32Be(std::vector<uint8_t>& out, uint32_t value)
+{
+    out.push_back(static_cast<uint8_t>((value >> 24) & 0xff));
+    out.push_back(static_cast<uint8_t>((value >> 16) & 0xff));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xff));
+    out.push_back(static_cast<uint8_t>(value & 0xff));
+}
+
+void PutU64Be(std::vector<uint8_t>& out, uint64_t value)
+{
+    for (int i = 7; i >= 0; --i)
+        out.push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xff));
+}
+
+std::vector<uint8_t> WrapSingleInput(int protocol_version, uint64_t timestamp_us,
+                                     const std::vector<uint8_t>& payload)
+{
+    if (protocol_version <= 2)
+        return payload;
+
+    std::vector<uint8_t> wrapped;
+    wrapped.reserve(10 + payload.size());
+    wrapped.push_back(0x23);
+    PutU64Be(wrapped, timestamp_us);
+    wrapped.push_back(0x22);
+    wrapped.insert(wrapped.end(), payload.begin(), payload.end());
+    return wrapped;
+}
+
+std::vector<uint8_t> WrapReliableGamepad(int protocol_version, uint64_t timestamp_us,
+                                         const std::vector<uint8_t>& payload)
+{
+    if (protocol_version <= 2)
+        return payload;
+
+    std::vector<uint8_t> wrapped;
+    wrapped.reserve(12 + payload.size());
+    wrapped.push_back(0x23);
+    PutU64Be(wrapped, timestamp_us);
+    wrapped.push_back(0x21);
+    PutU16Be(wrapped, static_cast<uint16_t>(payload.size()));
+    wrapped.insert(wrapped.end(), payload.begin(), payload.end());
+    return wrapped;
+}
+
+std::vector<uint8_t> WrapPartiallyReliableGamepad(int protocol_version, uint64_t timestamp_us,
+                                                  uint8_t controller_id, uint16_t sequence,
+                                                  const std::vector<uint8_t>& payload)
+{
+    if (protocol_version <= 2)
+        return payload;
+
+    std::vector<uint8_t> wrapped;
+    wrapped.reserve(16 + payload.size());
+    wrapped.push_back(0x23);
+    PutU64Be(wrapped, timestamp_us);
+    wrapped.push_back(0x26);
+    wrapped.push_back(controller_id);
+    PutU16Be(wrapped, sequence);
+    wrapped.push_back(0x21);
+    PutU16Be(wrapped, static_cast<uint16_t>(payload.size()));
+    wrapped.insert(wrapped.end(), payload.begin(), payload.end());
+    return wrapped;
+}
+
+int16_t AxisToI16(float value)
+{
+    value = std::max(-1.0f, std::min(1.0f, value));
+    return static_cast<int16_t>(value * 32767.0f);
+}
+
+std::vector<uint8_t> BuildGamepadPayload(uint64_t timestamp_us, uint8_t controller_id,
+                                         uint16_t controller_bitmap, uint16_t buttons,
+                                         uint8_t left_trigger, uint8_t right_trigger,
+                                         int16_t lx, int16_t ly, int16_t rx, int16_t ry)
+{
+    std::vector<uint8_t> payload;
+    payload.reserve(38);
+    PutU32Le(payload, 12);
+    PutU16Le(payload, 26);
+    PutU16Le(payload, controller_id);
+    PutU16Le(payload, controller_bitmap);
+    PutU16Le(payload, 20);
+    PutU16Le(payload, buttons);
+    PutU16Le(payload, static_cast<uint16_t>(left_trigger | (right_trigger << 8)));
+    PutI16Le(payload, lx);
+    PutI16Le(payload, ly);
+    PutI16Le(payload, rx);
+    PutI16Le(payload, ry);
+    PutU16Le(payload, 0);
+    PutU16Le(payload, 85);
+    PutU16Le(payload, 0);
+    PutU64Le(payload, timestamp_us);
+    return payload;
+}
+
+std::vector<uint8_t> BuildMouseButtonPayload(uint64_t timestamp_us, bool pressed)
+{
+    std::vector<uint8_t> payload;
+    payload.reserve(18);
+    PutU32Le(payload, pressed ? 8u : 9u);
+    payload.push_back(1);
+    payload.push_back(0);
+    PutU32Be(payload, 0);
+    PutU64Be(payload, timestamp_us);
+    return payload;
+}
+
+std::vector<uint8_t> BuildMouseMovePayload(uint64_t timestamp_us, int16_t dx, int16_t dy)
+{
+    std::vector<uint8_t> payload;
+    payload.reserve(22);
+    PutU32Le(payload, 7);
+    PutU16Be(payload, static_cast<uint16_t>(dx));
+    PutU16Be(payload, static_cast<uint16_t>(dy));
+    PutU16Be(payload, 0);
+    PutU32Be(payload, 0);
+    PutU64Be(payload, timestamp_us);
+    return payload;
+}
+
+std::vector<uint8_t> BuildKeyboardPayload(uint64_t timestamp_us, uint16_t keycode,
+                                          uint16_t scancode, uint16_t modifiers,
+                                          bool pressed)
+{
+    std::vector<uint8_t> payload;
+    payload.reserve(18);
+    PutU32Le(payload, pressed ? 3u : 4u);
+    PutU16Be(payload, keycode);
+    PutU16Be(payload, modifiers);
+    PutU16Be(payload, scancode);
+    PutU64Be(payload, timestamp_us);
+    return payload;
+}
+
+} // namespace
+
+namespace opennow::webrtc::internal
+{
+
+bool InputEncodingSelfTest()
+{
+    constexpr uint64_t timestamp = 0x0102030405060708ULL;
+    const auto raw = BuildGamepadPayload(
+        timestamp, 2, 0x0f0f, 0x1234, 0x56, 0x78, 1, -2, 3, -4);
+    if (raw.size() != 38 || raw[0] != 12 ||
+        raw[6] != 2 || raw[7] != 0 || raw[8] != 0x0f || raw[9] != 0x0f ||
+        raw[24] != 0 || raw[25] != 0 || raw[26] != 0x55 || raw[27] != 0 ||
+        raw[28] != 0 || raw[29] != 0 || raw[30] != 0x08 || raw[37] != 0x01) {
+        return false;
+    }
+
+    const auto reliable = WrapReliableGamepad(3, timestamp, raw);
+    if (reliable.size() != 50 || reliable[0] != 0x23 || reliable[9] != 0x21 ||
+        reliable[10] != 0 || reliable[11] != 38 || reliable[12] != 12) {
+        return false;
+    }
+
+    const auto partial = WrapPartiallyReliableGamepad(3, timestamp, 2, 1, raw);
+    if (partial.size() != 54 || partial[0] != 0x23 || partial[9] != 0x26 ||
+        partial[10] != 2 || partial[11] != 0 || partial[12] != 1 ||
+        partial[13] != 0x21 || partial[14] != 0 || partial[15] != 38 || partial[16] != 12) {
+        return false;
+    }
+
+    const auto mouse = BuildMouseButtonPayload(timestamp, true);
+    const auto wrapped_mouse = WrapSingleInput(3, timestamp, mouse);
+    const auto move = BuildMouseMovePayload(timestamp, 10, -5);
+    const auto wrapped_move = WrapReliableGamepad(3, timestamp, move);
+    const auto key = BuildKeyboardPayload(timestamp, 0x41, 0x1e, 0, true);
+    return mouse.size() == 18 && mouse[0] == 8 && mouse[4] == 1 && mouse[17] == 0x08 &&
+           wrapped_mouse.size() == 28 && wrapped_mouse[0] == 0x23 &&
+           wrapped_mouse[9] == 0x22 && wrapped_mouse[10] == 8 &&
+           move.size() == 22 && move[0] == 7 && move[4] == 0 && move[5] == 10 &&
+           move[6] == 0xff && move[7] == 0xfb && wrapped_move.size() == 34 &&
+           wrapped_move[9] == 0x21 && wrapped_move[10] == 0 && wrapped_move[11] == 22 &&
+           key.size() == 18 && key[0] == 3 && key[4] == 0 && key[5] == 0x41 &&
+           key[8] == 0 && key[9] == 0x1e;
+}
+
+} // namespace opennow::webrtc::internal
+
+bool WebRtcSession::send_gamepad_input(
+    uint8_t controller_id,
+    uint16_t controller_bitmap,
+    uint16_t buttons,
+    uint8_t left_trigger,
+    uint8_t right_trigger,
+    float lx,
+    float ly,
+    float rx,
+    float ry) {
+    if (controller_id >= gamepad_sequences_.size())
+        return false;
+
+    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    gamepad_input_attempt_count_++;
+    const PeerConnectionState peer_state = pc_ ? peer_connection_get_state(pc_) : PEER_CONNECTION_CLOSED;
+    if (!pc_ || peer_state != PEER_CONNECTION_COMPLETED || !input_ready_) {
+        gamepad_input_blocked_count_++;
+        if (opennow::StreamDiagnosticsEnabled() &&
+            (gamepad_input_blocked_count_ <= 8 || gamepad_input_blocked_count_ % 50 == 0)) {
+            AppendInputLog("PAD blocked attempt=" + std::to_string(gamepad_input_attempt_count_) +
+                           " pc=" + std::to_string(pc_ ? 1 : 0) +
+                           " peer=" + (pc_ ? std::string(peer_connection_state_to_string(peer_state)) : "none") +
+                           " sctpOpen=" + std::to_string(datachannel_opened_ ? 1 : 0) +
+                           " channelRequested=" + std::to_string(datachannel_open_requested_ ? 1 : 0) +
+                           " inputReady=" + std::to_string(input_ready_ ? 1 : 0) +
+                           " buttons=0x" + HexPreview(reinterpret_cast<const uint8_t*>(&buttons), sizeof(buttons), 2));
+        }
+        return false;
+    }
+
+    const int16_t lx_i16 = AxisToI16(lx);
+    const int16_t ly_i16 = AxisToI16(-ly);
+    const int16_t rx_i16 = AxisToI16(rx);
+    const int16_t ry_i16 = AxisToI16(-ry);
+    const auto now = std::chrono::steady_clock::now();
+    auto& last_report = last_gamepad_reports_[controller_id];
+    const bool state_unchanged =
+        last_report.valid &&
+        last_report.controller_bitmap == controller_bitmap &&
+        last_report.buttons == buttons &&
+        last_report.left_trigger == left_trigger &&
+        last_report.right_trigger == right_trigger &&
+        last_report.lx == lx_i16 &&
+        last_report.ly == ly_i16 &&
+        last_report.rx == rx_i16 &&
+        last_report.ry == ry_i16;
+    if (state_unchanged &&
+        (now - last_report.sent_at) < std::chrono::milliseconds(50)) {
+        return true;
+    }
+
+    const uint64_t timestamp_us = NowUs();
+    const std::vector<uint8_t> payload = BuildGamepadPayload(
+        timestamp_us, controller_id, controller_bitmap, buttons,
+        left_trigger, right_trigger,
+        lx_i16, ly_i16, rx_i16, ry_i16);
+
+    const bool use_partial = partial_input_channel_requested_ && input_protocol_version_ >= 3;
+    std::vector<uint8_t> wire_payload = use_partial
+        ? WrapPartiallyReliableGamepad(
+            input_protocol_version_, timestamp_us, controller_id,
+            gamepad_sequences_[controller_id]++, payload)
+        : WrapReliableGamepad(input_protocol_version_, timestamp_us, payload);
+    uint16_t sid = use_partial ? 2 : 0;
+    int sent = send_datachannel_binary(sid, "gamepad", wire_payload.data(), wire_payload.size());
+    if (sent < 0 && use_partial) {
+        // Fallback inmediato al canal fiable si el canal rapido PR-SCTP rechaza el envio.
+        wire_payload = WrapReliableGamepad(input_protocol_version_, timestamp_us, payload);
+        sid = 0;
+        sent = send_datachannel_binary(sid, "gamepad", wire_payload.data(), wire_payload.size());
+    }
+    if (sent < 0) {
+        gamepad_send_failure_count_++;
+    } else {
+        gamepad_tx_count_++;
+        last_report.valid = true;
+        last_report.controller_bitmap = controller_bitmap;
+        last_report.buttons = buttons;
+        last_report.left_trigger = left_trigger;
+        last_report.right_trigger = right_trigger;
+        last_report.lx = lx_i16;
+        last_report.ly = ly_i16;
+        last_report.rx = rx_i16;
+        last_report.ry = ry_i16;
+        last_report.sent_at = now;
+    }
+    if (opennow::StreamDiagnosticsEnabled() &&
+        (gamepad_input_attempt_count_ <= 12 || gamepad_tx_count_ <= 8 ||
+         gamepad_input_attempt_count_ % 100 == 0 || sent < 0)) {
+        AppendInputLog("PAD tx attempt=" + std::to_string(gamepad_input_attempt_count_) +
+                       " report=" + std::to_string(gamepad_tx_count_) +
+                       " sid=" + std::to_string(sid) +
+                       " protocol=" + std::to_string(input_protocol_version_) +
+                       " controller=" + std::to_string(controller_id) +
+                       " bitmap=" + std::to_string(controller_bitmap) +
+                       " buttons=" + std::to_string(buttons) +
+                       " lt=" + std::to_string(left_trigger) +
+                       " rt=" + std::to_string(right_trigger) +
+                       " axes=" + std::to_string(AxisToI16(lx)) + "/" +
+                       std::to_string(AxisToI16(-ly)) + "/" +
+                       std::to_string(AxisToI16(rx)) + "/" +
+                       std::to_string(AxisToI16(-ry)) +
+                       " wireBytes=" + std::to_string(wire_payload.size()) +
+                       " sent=" + std::to_string(sent) +
+                       " hex=" + HexPreview(wire_payload.data(), wire_payload.size(), 32));
+    }
+    return sent >= 0;
+}
+
+void WebRtcSession::send_mouse_left_button(bool pressed) {
+    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    if (!pc_ || !input_ready_ || peer_connection_get_state(pc_) != PEER_CONNECTION_COMPLETED) {
+        AppendInputLog("MOUSE blocked pressed=" + std::to_string(pressed ? 1 : 0) +
+                       " pc=" + std::to_string(pc_ ? 1 : 0) +
+                       " inputReady=" + std::to_string(input_ready_ ? 1 : 0));
+        return;
+    }
+
+    const uint64_t timestamp_us = NowUs();
+    const std::vector<uint8_t> payload = BuildMouseButtonPayload(timestamp_us, pressed);
+    std::vector<uint8_t> wire_payload = WrapSingleInput(input_protocol_version_, timestamp_us, payload);
+    const int sent = send_datachannel_binary(0, pressed ? "mouse_left_down" : "mouse_left_up",
+                                             wire_payload.data(), wire_payload.size());
+    if (sent >= 0)
+        mouse_tx_count_++;
+    AppendInputLog("MOUSE tx pressed=" + std::to_string(pressed ? 1 : 0) +
+                   " sent=" + std::to_string(sent) +
+                   " bytes=" + std::to_string(wire_payload.size()) +
+                   " hex=" + HexPreview(wire_payload.data(), wire_payload.size(), 32));
+}
+
+void WebRtcSession::send_mouse_move(int16_t dx, int16_t dy) {
+    constexpr int16_t kSafeMouseDelta = 4096;
+    const int16_t safe_dx = std::clamp(dx, static_cast<int16_t>(-kSafeMouseDelta), kSafeMouseDelta);
+    const int16_t safe_dy = std::clamp(dy, static_cast<int16_t>(-kSafeMouseDelta), kSafeMouseDelta);
+    if (safe_dx != dx || safe_dy != dy) {
+        AppendInputLog("MOUSE_MOVE clamped requested=" + std::to_string(dx) + "/" +
+                       std::to_string(dy) + " safe=" + std::to_string(safe_dx) + "/" +
+                       std::to_string(safe_dy));
+    }
+    dx = safe_dx;
+    dy = safe_dy;
+    if (dx == 0 && dy == 0)
+        return;
+
+    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    if (!pc_ || !input_ready_ || peer_connection_get_state(pc_) != PEER_CONNECTION_COMPLETED) {
+        AppendInputLog("MOUSE_MOVE blocked dx=" + std::to_string(dx) +
+                       " dy=" + std::to_string(dy));
+        return;
+    }
+
+    const uint64_t timestamp_us = NowUs();
+    const auto payload = BuildMouseMovePayload(timestamp_us, dx, dy);
+    const auto wire_payload = input_protocol_version_ <= 2
+        ? payload
+        : WrapReliableGamepad(input_protocol_version_, timestamp_us, payload);
+    const int sent = send_datachannel_binary(0, "mouse_move", wire_payload.data(), wire_payload.size());
+    AppendInputLog("MOUSE_MOVE tx dx=" + std::to_string(dx) +
+                   " dy=" + std::to_string(dy) + " sent=" + std::to_string(sent));
+}
+
+void WebRtcSession::send_keyboard_key(uint16_t keycode, uint16_t scancode,
+                                      uint16_t modifiers, bool pressed) {
+    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    if (!pc_ || !input_ready_ || peer_connection_get_state(pc_) != PEER_CONNECTION_COMPLETED) {
+        if (opennow::StreamDiagnosticsEnabled() && !opennow::SensitiveInputLoggingSuppressed())
+            AppendInputLog("KEY blocked vk=" + std::to_string(keycode) +
+                           " pressed=" + std::to_string(pressed ? 1 : 0));
+        return;
+    }
+
+    const uint64_t timestamp_us = NowUs();
+    const auto payload = BuildKeyboardPayload(timestamp_us, keycode, scancode, modifiers, pressed);
+    const auto wire_payload = WrapSingleInput(input_protocol_version_, timestamp_us, payload);
+    const int sent = send_datachannel_binary(0, pressed ? "key_down" : "key_up",
+                                             wire_payload.data(), wire_payload.size());
+    if (opennow::StreamDiagnosticsEnabled() && !opennow::SensitiveInputLoggingSuppressed())
+        AppendInputLog("KEY tx vk=" + std::to_string(keycode) +
+                       " scan=" + std::to_string(scancode) +
+                       " mods=" + std::to_string(modifiers) +
+                       " pressed=" + std::to_string(pressed ? 1 : 0) +
+                       " sent=" + std::to_string(sent));
+}
+
+
+void WebRtcSession::on_datachannel_message(const char* msg, size_t len, uint16_t sid) {
+    // The libpeer data-channel callback can arrive on its poll thread while
+    // the UI thread is already submitting gamepad reports. Keep handshake
+    // state and SID lookup under the same lock used by all input senders.
+    // peer_mutex_ is recursive because this callback may be dispatched from
+    // inside the peer poll that already owns it.
+    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    std::string preview;
+    if (msg && len > 0)
+        preview.assign(msg, msg + std::min<size_t>(len, 180));
+
+    const char* label_raw = pc_ ? peer_connection_lookup_sid_label(pc_, sid) : nullptr;
+    const std::string label = label_raw ? label_raw : "";
+    AppendStreamLog("DATA rx sid=" + std::to_string(sid) +
+                    " label=" + (label.empty() ? std::string("(unknown)") : label) +
+                    " bytes=" + std::to_string(len) +
+                    " hex=" + HexPreview(reinterpret_cast<const uint8_t*>(msg), len, 16) +
+                    " preview=" + PreviewText(preview, 120));
+    AppendInputLog("RX sid=" + std::to_string(sid) +
+                   " label=" + (label.empty() ? std::string("unknown") : label) +
+                   " bytes=" + std::to_string(len) +
+                   " hex=" + HexPreview(reinterpret_cast<const uint8_t*>(msg), len, 24));
+
+    if (msg && len >= 2 && (label.empty() || label == "input_channel_v1" || sid == 0)) {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(msg);
+        const uint16_t first_word = static_cast<uint16_t>(bytes[0] | (bytes[1] << 8));
+        int version = 2;
+        bool handshake = false;
+
+        if (first_word == 526) {
+            version = len >= 4 ? static_cast<int>(bytes[2] | (bytes[3] << 8)) : 2;
+            handshake = true;
+        } else if (bytes[0] == 0x0e) {
+            version = first_word;
+            handshake = true;
+        }
+
+        if (handshake) {
+            const int negotiated_version = std::max(2, version);
+            const bool duplicate = input_ready_ && input_protocol_version_ == negotiated_version;
+            input_ready_ = true;
+            input_protocol_version_ = negotiated_version;
+            AppendStreamLog("DATA input_handshake_" + std::string(duplicate ? "duplicate" : "complete") +
+                            " version=" + std::to_string(input_protocol_version_) +
+                            " firstWord=" + std::to_string(first_word));
+            AppendInputLog("HANDSHAKE " + std::string(duplicate ? "duplicate" : "complete") +
+                           " protocol=" + std::to_string(input_protocol_version_) +
+                           " firstWord=" + std::to_string(first_word));
+            // Heartbeats are sent by the regular peer-poll loop. Avoid calling
+            // back into SCTP while libpeer is dispatching this data callback.
+        }
+    }
+}
+
+void WebRtcSession::on_datachannel_open() {
+    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    datachannel_opened_ = true;
+    consecutive_input_send_failures_ = 0;
+    // v1.22.2: liberar el intervalo de espera de 750 ms para abrir sid=0 y sid=2 al instante.
+    last_datachannel_open_attempt_ = {};
+    AppendStreamLog("DATA sctp_open attempts=" + std::to_string(datachannel_open_attempts_) +
+                    " requested=" + std::to_string(datachannel_open_requested_ ? 1 : 0));
+    AppendInputLog("SCTP associationOpen=1 attempts=" + std::to_string(datachannel_open_attempts_));
+}
+
+void WebRtcSession::on_datachannel_close() {
+    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    AppendStreamLog("DATA sctp_close");
+    AppendInputLog("SCTP associationOpen=0 reason=callback_close");
+    reset_input_channel_for_retry("sctp_close");
+}
+
+int WebRtcSession::next_ack_id() {
+    ack_counter_ += 1;
+    return ack_counter_;
+}
+
+void WebRtcSession::send_peer_info() {
+    if (!signaling_client_)
+        return;
+
+    json_t* root = json_object();
+    json_object_set_new(root, "ackid", json_integer(next_ack_id()));
+
+    json_t* info = json_object();
+    json_object_set_new(info, "browser", json_string("Chrome"));
+    json_object_set_new(info, "browserVersion", json_string("131"));
+    json_object_set_new(info, "connected", json_true());
+    json_object_set_new(info, "id", json_integer(peer_id_));
+    json_object_set_new(info, "name", json_string(peer_name_.c_str()));
+    json_object_set_new(info, "peerRole", json_integer(0));
+    const std::string resolution = std::to_string(settings_.width) + "x" + std::to_string(settings_.height);
+    json_object_set_new(info, "resolution", json_string(resolution.c_str()));
+    json_object_set_new(info, "version", json_integer(2));
+    json_object_set_new(root, "peer_info", info);
+
+    char* dump = json_dumps(root, 0);
+    if (dump) {
+        AppendStreamLog("TX " + std::string(dump));
+        signaling_client_->send_message(std::string(dump));
+        free(dump);
+    }
+    last_peer_info_sent_ = std::chrono::steady_clock::now();
+    json_decref(root);
+}
+
+void WebRtcSession::send_peer_payload(json_t* payload) {
+    if (!signaling_client_ || !payload)
+        return;
+
+    char* payload_dump = json_dumps(payload, 0);
+    if (!payload_dump)
+        return;
+
+    json_t* root = json_object();
+    json_t* peer_msg = json_object();
+    json_object_set_new(peer_msg, "from", json_integer(peer_id_));
+    json_object_set_new(peer_msg, "to", json_integer(remote_peer_id_));
+    json_object_set_new(peer_msg, "msg", json_string(payload_dump));
+    json_object_set_new(root, "peer_msg", peer_msg);
+    json_object_set_new(root, "ackid", json_integer(next_ack_id()));
+
+    char* dump = json_dumps(root, 0);
+    if (dump) {
+        AppendStreamLog("TX peer_payload bytes=" + std::to_string(std::strlen(payload_dump)));
+        signaling_client_->send_message(std::string(dump));
+        free(dump);
+    }
+
+    free(payload_dump);
+    json_decref(root);
+}
+
+void WebRtcSession::send_heartbeat() {
+    if (!signaling_client_)
+        return;
+
+    json_t* heartbeat = json_object();
+    json_object_set_new(heartbeat, "hb", json_integer(1));
+    char* dump = json_dumps(heartbeat, 0);
+    if (dump) {
+        heartbeat_tx_count_++;
+        AppendStreamLog("TX " + std::string(dump));
+        signaling_client_->send_message(std::string(dump));
+        free(dump);
+    }
+    json_decref(heartbeat);
+    last_heartbeat_sent_ = std::chrono::steady_clock::now();
+}
+
+void WebRtcSession::maybe_send_keepalive() {
+    if (!signaling_ready_ || !signaling_client_)
+        return;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (last_heartbeat_sent_.time_since_epoch().count() == 0 ||
+        now - last_heartbeat_sent_ >= std::chrono::seconds(5)) {
+        send_heartbeat();
+    }
+
+    if (!offer_received_ &&
+        (last_peer_info_sent_.time_since_epoch().count() == 0 ||
+         now - last_peer_info_sent_ >= std::chrono::seconds(2))) {
+        send_peer_info();
+    }
+}
+
+
+void WebRtcSession::maybe_open_datachannel() {
+    if (!pc_ || datachannel_open_requested_)
+        return;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (last_datachannel_open_attempt_.time_since_epoch().count() != 0 &&
+        now - last_datachannel_open_attempt_ < std::chrono::milliseconds(750)) {
+        return;
+    }
+
+    if (datachannel_open_attempts_ >= 60)
+        return;
+
+    last_datachannel_open_attempt_ = now;
+    datachannel_open_attempts_++;
+
+    char protocol[] = "";
+
+    if (!reliable_input_channel_requested_) {
+        char reliable_label[] = "input_channel_v1";
+        const int ret = peer_connection_create_datachannel_sid(
+            pc_,
+            DATA_CHANNEL_RELIABLE,
+            0,
+            0,
+            reliable_label,
+            protocol,
+            0);
+
+        AppendStreamLog("DATA create_channel label=input_channel_v1 sid=0 type=reliable ret=" +
+                        std::to_string(ret) +
+                        " attempt=" + std::to_string(datachannel_open_attempts_));
+        AppendInputLog("DCEP create sid=0 label=input_channel_v1 attempt=" +
+                       std::to_string(datachannel_open_attempts_) +
+                       " result=" + std::to_string(ret) +
+                       " sctpOpen=" + std::to_string(datachannel_opened_ ? 1 : 0));
+
+        if (ret >= 0)
+            reliable_input_channel_requested_ = true;
+    }
+
+    if (reliable_input_channel_requested_ && !partial_input_channel_requested_ &&
+        partial_reliable_threshold_ms_ > 0) {
+        char partial_label[] = "input_channel_partially_reliable";
+        const uint32_t ttl_ms = static_cast<uint32_t>(
+            std::clamp(partial_reliable_threshold_ms_, 8, 100));
+        // RFC 8832: 0x82 = DATA_CHANNEL_PARTIAL_RELIABLE_TIMED_UNORDERED (PR-SCTP TTL)
+        const int partial_ret = peer_connection_create_datachannel_sid(
+            pc_,
+            static_cast<DecpChannelType>(0x82),
+            0,
+            ttl_ms,
+            partial_label,
+            protocol,
+            2);
+        AppendStreamLog("DATA create_channel label=input_channel_partially_reliable sid=2 type=pr_timed_unordered ttlMs=" +
+                        std::to_string(ttl_ms) +
+                        " ret=" + std::to_string(partial_ret) +
+                        " attempt=" + std::to_string(datachannel_open_attempts_));
+        AppendInputLog("DCEP create sid=2 label=input_channel_partially_reliable ttlMs=" +
+                       std::to_string(ttl_ms) +
+                       " attempt=" + std::to_string(datachannel_open_attempts_) +
+                       " result=" + std::to_string(partial_ret) +
+                       " sctpOpen=" + std::to_string(datachannel_opened_ ? 1 : 0));
+        if (partial_ret >= 0)
+            partial_input_channel_requested_ = true;
+    }
+
+    datachannel_open_requested_ = reliable_input_channel_requested_;
+    if (datachannel_open_requested_ && input_activation_due_.time_since_epoch().count() == 0) {
+        // Prefer the server handshake; use v2 only as a compatibility fallback.
+        input_activation_due_ = now + std::chrono::milliseconds(1500);
+        if (partial_input_channel_requested_) {
+            AppendStreamLog("DATA fast_channel enabled sid=2 ttlMs=" +
+                            std::to_string(std::clamp(partial_reliable_threshold_ms_, 8, 100)));
+            AppendInputLog("DCEP reliableChannelRequested=1 fastChannel=enabled sid=2 activationDelayMs=1500");
+        } else {
+            AppendStreamLog("DATA fast_channel fallback_reliable reason=partial_open_failed");
+            AppendInputLog("DCEP reliableChannelRequested=1 fastChannel=fallback_reliable activationDelayMs=1500");
+        }
+    }
+}
+
+void WebRtcSession::reset_input_channel_for_retry(const char* reason) {
+    datachannel_opened_ = false;
+    datachannel_open_requested_ = false;
+    reliable_input_channel_requested_ = false;
+    partial_input_channel_requested_ = false;
+    input_ready_ = false;
+    startup_control_sent_ = false;
+    input_activation_due_ = {};
+    last_datachannel_open_attempt_ = {};
+    last_input_heartbeat_sent_ = {};
+    consecutive_input_send_failures_ = 0;
+    for (auto& report : last_gamepad_reports_)
+        report = {};
+    AppendInputLog(std::string("RECOVERY input_channel_reset reason=") +
+                   (reason ? reason : "unknown") +
+                   " attempts=" + std::to_string(datachannel_open_attempts_));
+}
+
+void WebRtcSession::note_input_send_result(int sent, const char* label) {
+    if (sent >= 0) {
+        consecutive_input_send_failures_ = 0;
+        return;
+    }
+
+    consecutive_input_send_failures_++;
+    if (consecutive_input_send_failures_ < 3)
+        return;
+
+    // Do not keep acknowledging controller states locally while SCTP rejects
+    // them. Pause briefly, then reactivate the negotiated reliable channel.
+    input_ready_ = false;
+    input_activation_due_ = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(250);
+    AppendInputLog(std::string("RECOVERY input_send_failures label=") +
+                   (label ? label : "unknown") +
+                   " consecutive=" + std::to_string(consecutive_input_send_failures_) +
+                   " action=reactivate");
+    consecutive_input_send_failures_ = 0;
+}
+
+void WebRtcSession::maybe_activate_input() {
+    if (input_ready_ || !datachannel_open_requested_ || !datachannel_opened_ || !pc_)
+        return;
+
+    if (input_activation_due_.time_since_epoch().count() == 0 ||
+        std::chrono::steady_clock::now() < input_activation_due_)
+        return;
+
+    input_ready_ = true;
+    input_protocol_version_ = 2;
+    AppendStreamLog("DATA input_ready fallback=v2 controller=xbox sidReliable=0 sidFast=2");
+    AppendInputLog("HANDSHAKE fallback protocol=2 inputReady=1 controller=xbox sid=0");
+}
+
+void WebRtcSession::send_datachannel_text(const std::string& label, const std::string& payload) {
+    if (!pc_ || payload.empty())
+        return;
+
+    const int sent = peer_connection_datachannel_send(pc_, const_cast<char*>(payload.c_str()), payload.size());
+    AppendStreamLog("DATA tx label=" + label +
+                    " opened=" + std::to_string(datachannel_opened_ ? 1 : 0) +
+                    " sent=" + std::to_string(sent) +
+                    " bytes=" + std::to_string(payload.size()) +
+                    " payload=" + PreviewText(payload, 220));
+}
+
+int WebRtcSession::send_datachannel_binary(uint16_t sid, const std::string& label, const uint8_t* payload, size_t size) {
+    if (!pc_ || !payload || size == 0)
+        return -1;
+
+    const int sent = peer_connection_datachannel_send_binary_sid(
+        pc_,
+        const_cast<char*>(reinterpret_cast<const char*>(payload)),
+        size,
+        sid);
+    if (sid == 0 || sent >= 0)
+        note_input_send_result(sent, label.c_str());
+    // Controller reports are sent every frame; logging each one would create
+    // input latency and make the useful SCTP diagnostics unreadable.
+    const bool high_frequency_input = label == "gamepad" || label == "input_heartbeat";
+    if (opennow::StreamDiagnosticsEnabled() && !opennow::SensitiveInputLoggingSuppressed() &&
+        (!high_frequency_input || gamepad_tx_count_ < 5 || gamepad_tx_count_ % 120 == 0)) {
+        AppendStreamLog("DATA tx-binary label=" + label +
+                        " sid=" + std::to_string(sid) +
+                        " sent=" + std::to_string(sent) +
+                        " bytes=" + std::to_string(size) +
+                        " hex=" + HexPreview(payload, size, 16));
+    }
+    return sent;
+}
+
+void WebRtcSession::maybe_send_input_heartbeat() {
+    if (!pc_ || !input_ready_ || !reliable_input_channel_requested_)
+        return;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (last_input_heartbeat_sent_.time_since_epoch().count() != 0 &&
+        now - last_input_heartbeat_sent_ < std::chrono::seconds(2)) {
+        return;
+    }
+
+    last_input_heartbeat_sent_ = now;
+    input_heartbeat_tx_count_++;
+
+    uint8_t heartbeat[4] = {2, 0, 0, 0}; // INPUT_HEARTBEAT, little-endian.
+    const int sent = send_datachannel_binary(
+        0, "input_heartbeat", heartbeat, sizeof(heartbeat));
+
+    if (input_heartbeat_tx_count_ <= 5 || input_heartbeat_tx_count_ % 20 == 0) {
+        AppendStreamLog("DATA input_heartbeat sent=" + std::to_string(sent) +
+                        " count=" + std::to_string(input_heartbeat_tx_count_) +
+                        " protocol=" + std::to_string(input_protocol_version_));
+        AppendInputLog("HEARTBEAT tx count=" + std::to_string(input_heartbeat_tx_count_) +
+                       " sent=" + std::to_string(sent) +
+                       " protocol=" + std::to_string(input_protocol_version_));
+    }
+}
+
+void WebRtcSession::maybe_send_startup_control_messages() {
+    if (!pc_ || startup_control_sent_ || !datachannel_open_requested_)
+        return;
+
+    startup_control_sent_ = true;
+    AppendStreamLog("DATA startup_channels requested reliable=" +
+                    std::to_string(reliable_input_channel_requested_ ? 1 : 0) +
+                    " partial=" + std::to_string(partial_input_channel_requested_ ? 1 : 0) +
+                    " thresholdMs=" + std::to_string(partial_reliable_threshold_ms_));
+}
+
+===== FILE: src\opennow\webrtc\internal.hpp | SHA256: A219937A3765A0B3268C363BFBCC3610B9D3078CB53CDDB6E15055926A77EB64 =====
+#pragma once
+
+#include "peer.h"
+#include "peer_connection.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace opennow::webrtc::internal
+{
+
+bool StartsWith(const std::string& value, const char* prefix);
+void RecordLatency(std::array<std::atomic<uint64_t>, 10>& buckets, uint64_t latency_us);
+uint64_t LatencyPercentile95(const std::array<std::atomic<uint64_t>, 10>& buckets);
+
+template <typename T>
+void AtomicMax(std::atomic<T>& target, T value)
+{
+    T previous = target.load(std::memory_order_relaxed);
+    while (previous < value &&
+           !target.compare_exchange_weak(previous, value, std::memory_order_relaxed)) {
+    }
+}
+
+std::string HexPreview(const uint8_t* data, size_t size, size_t max_bytes = 12);
+bool ContainsH264Idr(const uint8_t* data, size_t size);
+uint64_t NowUs();
+
+void AppendInputLog(const std::string& line);
+void AppendStreamLog(const std::string& line);
+void ResetStreamTraceLog();
+void AppendTraceLog(const std::string& line);
+void AppendSdpSummary(const std::string& title, const std::string& body);
+std::string PreviewText(const std::string& value, size_t max_chars = 160);
+
+bool InputEncodingSelfTest();
+
+extern "C" {
+void on_ice_candidate_cb(char* sdp_text, void* userdata);
+void on_peer_state_change_cb(PeerConnectionState state, void* userdata);
+void on_datachannel_message_cb(char* msg, size_t len, void* userdata, uint16_t sid);
+void on_datachannel_open_cb(void* userdata);
+void on_datachannel_close_cb(void* userdata);
+void on_video_packet_cb(const PeerVideoPacket* packet, void* userdata);
+void on_audio_packet_cb(const PeerAudioPacket* packet, void* userdata);
+void on_rtp_sender_report_cb(uint32_t ssrc, uint64_t ntp_us,
+                             uint32_t rtp_timestamp, void* userdata);
+}
+
+} // namespace opennow::webrtc::internal
+
+===== FILE: src\opennow\stream\audio\AudioPipeline.hpp | SHA256: 0947A9DE0E32EC57FC3503C721497ACA27B19BF3D3614D6C28E2A14DA5C913AE =====
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+struct PeerAudioPacket;
+
+class AudioPipeline {
+public:
+    AudioPipeline();
+    ~AudioPipeline();
+
+    bool start();
+    void configure(int volume_percent, int target_buffer_ms);
+    void stop();
+    void submit(const PeerAudioPacket& packet);
+    void set_sender_report(uint32_t ssrc, uint64_t ntp_us, uint32_t rtp_timestamp);
+    std::string debug_info() const;
+    int64_t playback_ntp_us() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+===== FILE: src\opennow\stream\audio\AudioPipeline_ps4.cpp | SHA256: 5236322777B4C239E224107BBA906AFFDA04F2E0B895742F931712CBF5934B3C =====
+#define _POSIX_C_SOURCE 200809L
+#include "AudioPipeline.hpp"
+#include "AudioRtpUtils.hpp"
+#include "../../stream_startup_diagnostics.hpp"
+
+#include "peer_connection.h"
+
+#include <orbis/AudioOut.h>
+#include <orbis/Sysmodule.h>
+#include <orbis/UserService.h>
+#include <opus/opus.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <exception>
+#include <map>
+#include <mutex>
+#include <pthread.h>
+#include <thread>
+#include <vector>
+
+namespace {
+constexpr int kRate=48000;
+constexpr int kChannels=2;
+constexpr int kOutputFrames=256;
+constexpr int kMaxPcmFrames=kRate/2;
+uint64_t monotonic_us() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}
+
+struct AudioPipeline::Impl {
+    struct Packet {
+        std::vector<uint8_t> bytes;
+        uint16_t sequence=0;
+        uint32_t timestamp=0;
+        uint32_t ssrc=0;
+        uint8_t payload_type=0;
+    };
+    std::atomic<bool> running{false};
+    pthread_t worker_tid{};
+    bool worker_started=false;
+    // Buffer PCM decodificado en heap (23 KB) para no presionar la pila del hilo en PS4.
+    std::vector<int16_t> decoded_buf;
+    mutable std::mutex mutex;
+    std::deque<Packet> packets;
+    std::deque<int16_t> pcm;
+    OpusDecoder* decoder=nullptr;
+    int audio_handle=-1;
+    std::atomic<int> module_rc{0},audio_init_rc{0},opus_rc{0},audio_open_rc{0},output_rc{0},user_rc{0},audio_user_id{ORBIS_USER_SERVICE_USER_ID_SYSTEM};
+    int volume=100;
+    int buffer_target_ms=40;
+    bool have_expected=false;
+    uint16_t expected=0;
+    std::atomic<uint64_t> packets_received{0}, packets_decoded{0}, samples_output{0}, packet_drops{0};
+    std::atomic<bool> worker_failed{false};
+    uint64_t sr_ntp=0;
+    uint32_t sr_rtp=0, audio_ssrc=0;
+    uint64_t started_at=0;
+
+    bool initialize() {
+        module_rc.store(static_cast<int32_t>(sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_AUDIOOUT)));
+        audio_init_rc.store(sceAudioOutInit());
+        int error=0;
+        decoder=opus_decoder_create(kRate,kChannels,&error);
+        opus_rc.store(error);
+        if(!decoder || error!=OPUS_OK) return false;
+        int32_t userId=ORBIS_USER_SERVICE_USER_ID_SYSTEM;
+        (void)sceUserServiceInitialize(nullptr);
+        user_rc.store(sceUserServiceGetInitialUser(&userId));
+        if(user_rc.load()>=0) audio_user_id.store(userId);
+        audio_handle=sceAudioOutOpen(audio_user_id.load(),
+            ORBIS_AUDIO_OUT_PORT_TYPE_MAIN,0,kOutputFrames,kRate,
+            ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+        audio_open_rc.store(audio_handle);
+        if(audio_handle<0 && audio_user_id.load()!=ORBIS_USER_SERVICE_USER_ID_SYSTEM) {
+            audio_handle=sceAudioOutOpen(ORBIS_USER_SERVICE_USER_ID_SYSTEM,
+                ORBIS_AUDIO_OUT_PORT_TYPE_MAIN,0,kOutputFrames,kRate,
+                ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+            audio_open_rc.store(audio_handle);
+            if(audio_handle>=0) audio_user_id.store(ORBIS_USER_SERVICE_USER_ID_SYSTEM);
+        }
+        if(audio_handle<0) { opus_decoder_destroy(decoder); decoder=nullptr; return false; }
+        decoded_buf.assign(5760u * static_cast<size_t>(kChannels), 0);
+        started_at=monotonic_us();
+        return true;
+    }
+
+    void decode_packet(const Packet& packet, bool lost) {
+        if(decoded_buf.size() < 5760u * static_cast<size_t>(kChannels)) {
+            decoded_buf.assign(5760u * static_cast<size_t>(kChannels), 0);
+        }
+        auto& decoded = decoded_buf;
+        const uint8_t* payload=packet.bytes.data();
+        size_t payload_size=packet.bytes.size();
+        if(!lost) {
+            const auto parsed=opennow::audio::ParseRedPrimary(payload,payload_size,packet.payload_type);
+            if(!parsed.data || parsed.size==0) { ++packet_drops; return; }
+            payload=parsed.data; payload_size=parsed.size;
+        }
+        const int frames=opus_decode(decoder,lost?nullptr:payload,
+            lost?0:static_cast<opus_int32>(payload_size),decoded.data(),5760,0);
+        if(frames<0) { ++packet_drops; return; }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const int gain=volume;
+            for(int i=0;i<frames*kChannels;i++) {
+                const int scaled=(static_cast<int>(decoded[i])*gain)/100;
+                pcm.push_back(static_cast<int16_t>(std::max(-32768,std::min(32767,scaled))));
+            }
+            const int clamped_ms=std::max(20,std::min(120,buffer_target_ms));
+            const size_t target_max_frames=static_cast<size_t>(std::max(kRate/10,(kRate*clamped_ms*3)/1000));
+            const size_t max_samples=std::min(static_cast<size_t>(kMaxPcmFrames),target_max_frames)*static_cast<size_t>(kChannels);
+            while(pcm.size()>max_samples) pcm.pop_front();
+        }
+        ++packets_decoded;
+    }
+
+    void run() {
+        try {
+        std::array<int16_t,kOutputFrames*kChannels> output{};
+        uint64_t last_packet_us=monotonic_us();
+        while(running.load(std::memory_order_acquire)) {
+            Packet packet;
+            bool have_packet=false, lost=false;
+            {
+                // Orbis libc++ can surface a normal pthread-condvar timeout as
+                // std::system_error ("condition_variable timed_wait failed").
+                // On a worker thread that can invoke std::terminate. Poll with
+                // a short sleep instead; the stream already targets 30/60 Hz.
+                std::unique_lock<std::mutex> lock(mutex);
+                if(!running.load()) break;
+                if(!packets.empty()) {
+                    auto it=packets.begin();
+                    if(!have_expected) { expected=it->sequence; have_expected=true; }
+                    const int clamped_ms=std::max(20,std::min(120,buffer_target_ms));
+                    const size_t reorder_limit=static_cast<size_t>(std::max(2,std::min(8,(clamped_ms+9)/10)));
+                    const uint64_t wait_limit_us=static_cast<uint64_t>(clamped_ms)*1000ULL;
+                    const int16_t distance=static_cast<int16_t>(it->sequence-expected);
+                    if(distance<=0 || packets.size()>=reorder_limit || monotonic_us()-last_packet_us>wait_limit_us) {
+                        if(distance>0) lost=true;
+                        else { packet=std::move(*it); packets.erase(it); }
+                        expected=static_cast<uint16_t>(expected+1);
+                        have_packet=true;
+                        last_packet_us=monotonic_us();
+                    }
+                }
+            }
+            if(have_packet) decode_packet(packet,lost);
+
+            bool output_ready=false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if(pcm.size()>=output.size()) {
+                    for(auto& sample:output) { sample=pcm.front(); pcm.pop_front(); }
+                    output_ready=true;
+                }
+            }
+            if(!output_ready) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                continue;
+            }
+            const int rc=sceAudioOutOutput(audio_handle,output.data());
+            output_rc.store(rc);
+            if(rc>=0)
+                samples_output+=kOutputFrames;
+            else
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        } catch (const std::exception& error) {
+            worker_failed.store(true, std::memory_order_release);
+            running.store(false, std::memory_order_release);
+            try { opennow::LogAppLifecycleEvent("AUDIO_WORKER_EXCEPTION", error.what()); }
+            catch (...) {}
+        } catch (...) {
+            worker_failed.store(true, std::memory_order_release);
+            running.store(false, std::memory_order_release);
+            try { opennow::LogAppLifecycleEvent("AUDIO_WORKER_EXCEPTION", "unknown"); }
+            catch (...) {}
+        }
+    }
+
+    static void* worker_entry(void* arg) {
+        auto* self = static_cast<Impl*>(arg);
+        if(self) self->run();
+        return nullptr;
+    }
+
+    void stop() {
+        running.store(false, std::memory_order_release);
+        if(worker_started) {
+            pthread_join(worker_tid, nullptr);
+            worker_started = false;
+        }
+        if(audio_handle>=0) { sceAudioOutClose(audio_handle); audio_handle=-1; }
+        if(decoder) { opus_decoder_destroy(decoder); decoder=nullptr; }
+        std::lock_guard<std::mutex> lock(mutex);
+        packets.clear(); pcm.clear(); have_expected=false;
+    }
+};
+
+AudioPipeline::AudioPipeline():impl_(new Impl()){}
+AudioPipeline::~AudioPipeline(){stop();}
+
+bool AudioPipeline::start() {
+    if(!impl_ || impl_->running.load()) return impl_ && impl_->running.load();
+    if(!impl_->initialize()) return false;
+    impl_->running.store(true,std::memory_order_release);
+    constexpr size_t kAudioStackBytes = 1024u * 1024u; // 1 MiB stack en PS4 (como PSBox)
+    pthread_attr_t attr;
+    int rc = -1;
+    if(pthread_attr_init(&attr) == 0) {
+        (void)pthread_attr_setstacksize(&attr, kAudioStackBytes);
+        rc = pthread_create(&impl_->worker_tid, &attr, &Impl::worker_entry, impl_.get());
+        pthread_attr_destroy(&attr);
+    }
+    if(rc != 0) {
+        rc = pthread_create(&impl_->worker_tid, nullptr, &Impl::worker_entry, impl_.get());
+    }
+    if(rc != 0) {
+        impl_->running.store(false,std::memory_order_release);
+        impl_->worker_failed.store(true,std::memory_order_release);
+        opennow::LogAppLifecycleEvent("AUDIO_WORKER_START_FAIL", "rc=pthread_create_failed");
+        return false;
+    }
+    impl_->worker_started = true;
+    opennow::LogAppLifecycleEvent("AUDIO_WORKER_STARTED", "stack=1MiB decoded_heap=1");
+    return true;
+}
+
+void AudioPipeline::configure(int volume_percent,int target_buffer_ms) {
+    if(!impl_) return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->volume=std::max(0,std::min(200,volume_percent));
+    impl_->buffer_target_ms=std::max(20,std::min(250,target_buffer_ms));
+}
+
+void AudioPipeline::stop(){if(impl_) impl_->stop();}
+
+void AudioPipeline::submit(const PeerAudioPacket& packet) {
+    if(!impl_ || !impl_->running.load() || !packet.data || packet.size==0) return;
+    Impl::Packet item;
+    item.bytes.assign(packet.data,packet.data+packet.size);
+    item.sequence=packet.sequence; item.timestamp=packet.timestamp;
+    item.ssrc=packet.ssrc; item.payload_type=packet.payload_type;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        ++impl_->packets_received;
+        if(impl_->packets.size()>=128) { impl_->packets.pop_front(); ++impl_->packet_drops; }
+        impl_->packets.push_back(std::move(item));
+        impl_->audio_ssrc=packet.ssrc;
+    }
+}
+
+void AudioPipeline::set_sender_report(uint32_t ssrc,uint64_t ntp_us,uint32_t rtp_timestamp) {
+    if(!impl_) return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->audio_ssrc=ssrc; impl_->sr_ntp=ntp_us; impl_->sr_rtp=rtp_timestamp;
+}
+
+std::string AudioPipeline::debug_info() const {
+    if(!impl_) return "PS4 audio unavailable";
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return "PS4 SceAudioOut/Opus rx="+std::to_string(impl_->packets_received.load())+
+        " decoded="+std::to_string(impl_->packets_decoded.load())+
+        " samples="+std::to_string(impl_->samples_output.load())+
+        " drops="+std::to_string(impl_->packet_drops.load())+
+        " queue="+std::to_string(impl_->packets.size())+
+        " target_ms="+std::to_string(impl_->buffer_target_ms)+
+        " module_rc="+std::to_string(impl_->module_rc.load())+
+        " init_rc="+std::to_string(impl_->audio_init_rc.load())+
+        " opus_rc="+std::to_string(impl_->opus_rc.load())+
+        " user_rc="+std::to_string(impl_->user_rc.load())+
+        " user="+std::to_string(impl_->audio_user_id.load())+
+        " open_rc="+std::to_string(impl_->audio_open_rc.load())+
+        " output_rc="+std::to_string(impl_->output_rc.load())+
+        " worker_failed="+std::to_string(impl_->worker_failed.load() ? 1 : 0);
+}
+
+int64_t AudioPipeline::playback_ntp_us() const {
+    if(!impl_) return 0;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if(impl_->sr_ntp==0) return 0;
+    const uint64_t elapsed=impl_->samples_output.load()*1000000ULL/kRate;
+    return static_cast<int64_t>(impl_->sr_ntp+elapsed);
+}
+
+===== FILE: src\third_party\libpeer-orbis\src\sdp.c | SHA256: 84E9F40BFB2B9DC0276B571A775E02B26C2D301C63873966E932581060997EE8 =====
+#include <stdarg.h>
+#include <stdio.h>
+
+#include "sdp.h"
+
+int sdp_append(char* sdp, const char* format, ...) {
+  va_list argptr;
+
+  va_start(argptr, format);
+
+  if (sdp[0] == '\0') {
+    vsnprintf(sdp, CONFIG_SDP_BUFFER_SIZE, format, argptr);
+  } else {
+    vsnprintf(sdp + strlen(sdp), CONFIG_SDP_BUFFER_SIZE - strlen(sdp), format, argptr);
+  }
+
+  if (sdp[strlen(sdp) - 1] != '\n') {
+    strcat(sdp, "\r\n");
+  }
+
+  va_end(argptr);
+  return 0;
+}
+
+void sdp_reset(char* sdp) {
+  memset(sdp, 0, CONFIG_SDP_BUFFER_SIZE);
+}
+
+void sdp_append_h264(char* sdp) {
+  sdp_append(sdp, "m=video 9 UDP/TLS/RTP/SAVPF 96");
+  sdp_append(sdp, "c=IN IP4 0.0.0.0");
+  sdp_append(sdp, "a=rtcp-fb:96 nack");
+  sdp_append(sdp, "a=rtcp-fb:96 nack pli");
+  sdp_append(sdp, "a=fmtp:96 profile-level-id=42e01f;level-asymmetry-allowed=1");
+  sdp_append(sdp, "a=rtpmap:96 H264/90000");
+  sdp_append(sdp, "a=ssrc:1 cname:webrtc-h264");
+  sdp_append(sdp, "a=sendrecv");
+  sdp_append(sdp, "a=mid:video");
+  sdp_append(sdp, "a=rtcp-mux");
+}
+
+void sdp_append_pcma(char* sdp) {
+  sdp_append(sdp, "m=audio 9 UDP/TLS/RTP/SAVP 8");
+  sdp_append(sdp, "c=IN IP4 0.0.0.0");
+  sdp_append(sdp, "a=rtpmap:8 PCMA/8000");
+  sdp_append(sdp, "a=ssrc:4 cname:webrtc-pcma");
+  sdp_append(sdp, "a=sendrecv");
+  sdp_append(sdp, "a=mid:audio");
+  sdp_append(sdp, "a=rtcp-mux");
+}
+
+void sdp_append_pcmu(char* sdp) {
+  sdp_append(sdp, "m=audio 9 UDP/TLS/RTP/SAVP 0");
+  sdp_append(sdp, "c=IN IP4 0.0.0.0");
+  sdp_append(sdp, "a=rtpmap:0 PCMU/8000");
+  sdp_append(sdp, "a=ssrc:5 cname:webrtc-pcmu");
+  sdp_append(sdp, "a=sendrecv");
+  sdp_append(sdp, "a=mid:audio");
+  sdp_append(sdp, "a=rtcp-mux");
+}
+
+void sdp_append_opus(char* sdp) {
+  sdp_append(sdp, "m=audio 9 UDP/TLS/RTP/SAVP 111");
+  sdp_append(sdp, "c=IN IP4 0.0.0.0");
+  sdp_append(sdp, "a=rtpmap:111 opus/48000/2");
+  sdp_append(sdp, "a=ssrc:6 cname:webrtc-opus");
+  sdp_append(sdp, "a=sendrecv");
+  sdp_append(sdp, "a=mid:audio");
+  sdp_append(sdp, "a=rtcp-mux");
+}
+
+void sdp_append_datachannel(char* sdp) {
+  sdp_append(sdp, "m=application 50712 UDP/DTLS/SCTP webrtc-datachannel");
+  sdp_append(sdp, "c=IN IP4 0.0.0.0");
+  sdp_append(sdp, "a=mid:datachannel");
+  sdp_append(sdp, "a=sctp-port:5000");
+  sdp_append(sdp, "a=max-message-size:262144");
+}
+
+void sdp_create(char* sdp, int b_video, int b_audio, int b_datachannel) {
+  char bundle[64];
+  sdp_append(sdp, "v=0");
+  sdp_append(sdp, "o=- 1495799811084970 1495799811084970 IN IP4 0.0.0.0");
+  sdp_append(sdp, "s=-");
+  sdp_append(sdp, "t=0 0");
+  sdp_append(sdp, "a=msid-semantic: iot");
+#if ICE_LITE
+  sdp_append(sdp, "a=ice-lite");
+#endif
+  memset(bundle, 0, sizeof(bundle));
+
+  strcat(bundle, "a=group:BUNDLE");
+
+  if (b_video) {
+    strcat(bundle, " video");
+  }
+
+  if (b_audio) {
+    strcat(bundle, " audio");
+  }
+
+  if (b_datachannel) {
+    strcat(bundle, " datachannel");
+  }
+
+  sdp_append(sdp, bundle);
+}
+
+===== FILE: src\third_party\libpeer-orbis\src\rtp.c | SHA256: 812551F3633500589B363D6766258EC86E43A5C342B89CB015646BE6078EDC6C =====
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "address.h"
+#include "config.h"
+#include "peer_connection.h"
+#include "ports.h"
+#include "rtp.h"
+#include "utils.h"
+
+typedef enum RtpH264Type {
+
+  NALU = 23,
+  STAP_A = 24,
+  FU_A = 28,
+
+} RtpH264Type;
+
+typedef struct RtpPayloadView {
+  uint8_t* payload;
+  size_t payload_size;
+  uint8_t marker;
+  uint8_t payload_type;
+  uint16_t seq_number;
+  uint32_t timestamp;
+  uint32_t ssrc;
+} RtpPayloadView;
+
+typedef struct NaluHeader {
+  uint8_t type : 5;
+  uint8_t nri : 2;
+  uint8_t f : 1;
+} NaluHeader;
+
+typedef struct FuHeader {
+  uint8_t type : 5;
+  uint8_t r : 1;
+  uint8_t e : 1;
+  uint8_t s : 1;
+} FuHeader;
+
+#define RTP_PAYLOAD_SIZE (CONFIG_MTU - sizeof(RtpHeader))
+#define FU_PAYLOAD_SIZE (CONFIG_MTU - sizeof(RtpHeader) - sizeof(FuHeader) - sizeof(NaluHeader))
+
+static uint16_t read_be16(const uint8_t* data) {
+  return (uint16_t)((data[0] << 8) | data[1]);
+}
+
+static uint32_t read_be32(const uint8_t* data) {
+  return ((uint32_t)data[0] << 24) |
+         ((uint32_t)data[1] << 16) |
+         ((uint32_t)data[2] << 8) |
+         (uint32_t)data[3];
+}
+
+static int rtp_parse_payload(uint8_t* packet, size_t size, RtpPayloadView* view) {
+  if (!packet || !view || size < 12)
+    return -1;
+
+  if ((packet[0] >> 6) != 2)
+    return -1;
+
+  const uint8_t padding = (packet[0] & 0x20) != 0;
+  const uint8_t extension = (packet[0] & 0x10) != 0;
+  const uint8_t csrc_count = packet[0] & 0x0f;
+  size_t offset = 12 + ((size_t)csrc_count * 4);
+  size_t payload_end = size;
+
+  if (offset > size)
+    return -1;
+
+  if (extension) {
+    if (offset + 4 > size)
+      return -1;
+
+    const size_t extension_size = (size_t)read_be16(packet + offset + 2) * 4;
+    offset += 4;
+    if (offset + extension_size > size)
+      return -1;
+    offset += extension_size;
+  }
+
+  if (padding) {
+    const uint8_t padding_size = packet[size - 1];
+    if (padding_size == 0 || padding_size > payload_end - offset)
+      return -1;
+    payload_end -= padding_size;
+  }
+
+  if (offset >= payload_end)
+    return -1;
+
+  view->payload = packet + offset;
+  view->payload_size = payload_end - offset;
+  view->marker = (packet[1] & 0x80) != 0;
+  view->payload_type = packet[1] & 0x7f;
+  view->seq_number = read_be16(packet + 2);
+  view->timestamp = read_be32(packet + 4);
+  view->ssrc = read_be32(packet + 8);
+  return 0;
+}
+
+int rtp_packet_validate(uint8_t* packet, size_t size) {
+  if (size < 12)
+    return 0;
+
+  if ((packet[0] >> 6) != 2)
+    return 0;
+
+  const uint8_t payload_type = packet[1] & 0x7f;
+  return ((payload_type < 64) || (payload_type >= 96));
+}
+
+uint32_t rtp_get_ssrc(uint8_t* packet) {
+  return read_be32(packet + 8);
+}
+
+static int rtp_encoder_encode_h264_single(RtpEncoder* rtp_encoder, uint8_t* buf, size_t size) {
+  RtpPacket* rtp_packet = (RtpPacket*)rtp_encoder->buf;
+
+  rtp_packet->header.version = 2;
+  rtp_packet->header.padding = 0;
+  rtp_packet->header.extension = 0;
+  rtp_packet->header.csrccount = 0;
+  rtp_packet->header.markerbit = 0;
+  rtp_packet->header.type = rtp_encoder->type;
+  rtp_packet->header.seq_number = htons(rtp_encoder->seq_number++);
+  rtp_packet->header.timestamp = htonl(rtp_encoder->timestamp);
+  rtp_packet->header.ssrc = htonl(rtp_encoder->ssrc);
+
+  // I frame and P frame
+  if ((*buf & 0x1f) == 0x05 || (*buf & 0x1f) == 0x01) {
+    rtp_packet->header.markerbit = 1;
+    rtp_encoder->timestamp += rtp_encoder->timestamp_increment;
+  }
+#if 0
+  LOGI("markbit: %d, timestamp: %d, nalu type: %d", rtp_packet->header.markerbit, rtp_encoder->timestamp, buf[0] & 0x1f);
+#endif
+
+  memcpy(rtp_packet->payload, buf, size);
+  rtp_encoder->on_packet(rtp_encoder->buf, size + sizeof(RtpHeader), rtp_encoder->user_data);
+  return 0;
+}
+
+static int rtp_encoder_encode_h264_fu_a(RtpEncoder* rtp_encoder, uint8_t* buf, size_t size) {
+  RtpPacket* rtp_packet = (RtpPacket*)rtp_encoder->buf;
+
+  rtp_packet->header.version = 2;
+  rtp_packet->header.padding = 0;
+  rtp_packet->header.extension = 0;
+  rtp_packet->header.csrccount = 0;
+  rtp_packet->header.markerbit = 0;
+  rtp_packet->header.type = rtp_encoder->type;
+  rtp_packet->header.timestamp = htonl(rtp_encoder->timestamp);
+  rtp_packet->header.ssrc = htonl(rtp_encoder->ssrc);
+  uint8_t type = buf[0] & 0x1f;
+  uint8_t nri = (buf[0] & 0x60) >> 5;
+  buf = buf + 1;
+  size = size - 1;
+
+  // increase timestamp if I, P frame
+  if (type == 0x05 || type == 0x01) {
+    rtp_encoder->timestamp += rtp_encoder->timestamp_increment;
+  }
+
+  NaluHeader* fu_indicator = (NaluHeader*)rtp_packet->payload;
+  FuHeader* fu_header = (FuHeader*)rtp_packet->payload + sizeof(NaluHeader);
+  fu_header->s = 1;
+
+  while (size > 0) {
+    fu_indicator->type = FU_A;
+    fu_indicator->nri = nri;
+    fu_indicator->f = 0;
+    fu_header->type = type;
+    fu_header->r = 0;
+    rtp_packet->header.seq_number = htons(rtp_encoder->seq_number++);
+
+    if (size <= FU_PAYLOAD_SIZE) {
+      fu_header->e = 1;
+      rtp_packet->header.markerbit = 1;
+      memcpy(rtp_packet->payload + sizeof(NaluHeader) + sizeof(FuHeader), buf, size);
+      rtp_encoder->on_packet(rtp_encoder->buf, size + sizeof(RtpHeader) + sizeof(NaluHeader) + sizeof(FuHeader), rtp_encoder->user_data);
+      break;
+    }
+
+    fu_header->e = 0;
+
+    memcpy(rtp_packet->payload + sizeof(NaluHeader) + sizeof(FuHeader), buf, FU_PAYLOAD_SIZE);
+    rtp_encoder->on_packet(rtp_encoder->buf, CONFIG_MTU, rtp_encoder->user_data);
+    size -= FU_PAYLOAD_SIZE;
+    buf += FU_PAYLOAD_SIZE;
+
+    fu_header->s = 0;
+  }
+  return 0;
+}
+
+static uint8_t* h264_find_nalu(uint8_t* buf_start, uint8_t* buf_end) {
+  uint8_t* p = buf_start + 2;
+
+  while (p < buf_end) {
+    if (*(p - 2) == 0x00 && *(p - 1) == 0x00 && *p == 0x01)
+      return p + 1;
+    p++;
+  }
+
+  return buf_end;
+}
+
+static int rtp_encoder_encode_h264(RtpEncoder* rtp_encoder, uint8_t* buf, size_t size) {
+  uint8_t* buf_end = buf + size;
+  uint8_t *pstart, *pend;
+  size_t nalu_size;
+
+  for (pstart = h264_find_nalu(buf, buf_end); pstart < buf_end; pstart = pend) {
+    pend = h264_find_nalu(pstart, buf_end);
+    nalu_size = pend - pstart;
+
+    if (pend != buf_end)
+      nalu_size--;
+
+    while (pstart[nalu_size - 1] == 0x00)
+      nalu_size--;
+
+    if (nalu_size <= RTP_PAYLOAD_SIZE) {
+      rtp_encoder_encode_h264_single(rtp_encoder, pstart, nalu_size);
+
+    } else {
+      rtp_encoder_encode_h264_fu_a(rtp_encoder, pstart, nalu_size);
+    }
+  }
+
+  return 0;
+}
+
+static int rtp_encoder_encode_generic(RtpEncoder* rtp_encoder, uint8_t* buf, size_t size) {
+  RtpHeader* rtp_header = (RtpHeader*)rtp_encoder->buf;
+  rtp_header->version = 2;
+  rtp_header->padding = 0;
+  rtp_header->extension = 0;
+  rtp_header->csrccount = 0;
+  rtp_header->markerbit = 0;
+  rtp_header->type = rtp_encoder->type;
+  rtp_header->seq_number = htons(rtp_encoder->seq_number++);
+  rtp_header->timestamp = htonl(rtp_encoder->timestamp);
+  rtp_encoder->timestamp += rtp_encoder->timestamp_increment;
+  rtp_header->ssrc = htonl(rtp_encoder->ssrc);
+  memcpy(rtp_encoder->buf + sizeof(RtpHeader), buf, size);
+
+  rtp_encoder->on_packet(rtp_encoder->buf, size + sizeof(RtpHeader), rtp_encoder->user_data);
+
+  return 0;
+}
+
+void rtp_encoder_init(RtpEncoder* rtp_encoder, MediaCodec codec, RtpOnPacket on_packet, void* user_data) {
+  rtp_encoder->on_packet = on_packet;
+  rtp_encoder->user_data = user_data;
+  rtp_encoder->timestamp = 0;
+  rtp_encoder->seq_number = 0;
+
+  switch (codec) {
+    case CODEC_H264:
+      rtp_encoder->type = PT_H264;
+      rtp_encoder->ssrc = SSRC_H264;
+      rtp_encoder->timestamp_increment = 90000 / 30;  // 30 FPS.
+      rtp_encoder->encode_func = rtp_encoder_encode_h264;
+      break;
+    case CODEC_PCMA:
+      rtp_encoder->type = PT_PCMA;
+      rtp_encoder->ssrc = SSRC_PCMA;
+      rtp_encoder->timestamp_increment = CONFIG_AUDIO_DURATION * 8000 / 1000;
+      rtp_encoder->encode_func = rtp_encoder_encode_generic;
+      break;
+    case CODEC_PCMU:
+      rtp_encoder->type = PT_PCMU;
+      rtp_encoder->ssrc = SSRC_PCMU;
+      rtp_encoder->timestamp_increment = CONFIG_AUDIO_DURATION * 8000 / 1000;
+      rtp_encoder->encode_func = rtp_encoder_encode_generic;
+      break;
+    case CODEC_OPUS:
+      rtp_encoder->type = PT_OPUS;
+      rtp_encoder->ssrc = SSRC_OPUS;
+      rtp_encoder->timestamp_increment = CONFIG_AUDIO_DURATION * 48000 / 1000;
+      rtp_encoder->encode_func = rtp_encoder_encode_generic;
+      break;
+    default:
+      break;
+  }
+}
+
+int rtp_encoder_encode(RtpEncoder* rtp_encoder, const uint8_t* buf, size_t size) {
+  return rtp_encoder->encode_func(rtp_encoder, (uint8_t*)buf, size);
+}
+
+static void rtp_decoder_reset_fragment(RtpDecoder* rtp_decoder) {
+  rtp_decoder->nalu_offset = 0;
+  rtp_decoder->fragment_started = 0;
+  rtp_decoder->fragment_damaged = 0;
+}
+
+static int rtp_decoder_append(RtpDecoder* rtp_decoder, const uint8_t* data, size_t size) {
+  if (!rtp_decoder->nalu_buf || rtp_decoder->nalu_offset + size > rtp_decoder->nalu_capacity) {
+    rtp_decoder->fragment_damaged = 1;
+    LOGW("RTP H264: dropping oversized NALU, partial size=%zu add=%zu capacity=%zu",
+         rtp_decoder->nalu_offset, size, rtp_decoder->nalu_capacity);
+    return -1;
+  }
+
+  memcpy(rtp_decoder->nalu_buf + rtp_decoder->nalu_offset, data, size);
+  rtp_decoder->nalu_offset += size;
+  return 0;
+}
+
+static void rtp_decoder_reset_access_unit(RtpDecoder* rtp_decoder) {
+  rtp_decoder->au_offset = 0;
+  rtp_decoder->au_timestamp = 0;
+  rtp_decoder->au_ssrc = 0;
+  rtp_decoder->au_started = 0;
+  rtp_decoder->au_has_vcl = 0;
+  rtp_decoder->au_has_sps = 0;
+  rtp_decoder->au_has_pps = 0;
+  rtp_decoder->au_damaged = 0;
+}
+
+static int rtp_decoder_append_access_unit_bytes(RtpDecoder* rtp_decoder, const uint8_t* data, size_t size) {
+  if (!rtp_decoder->au_buf || rtp_decoder->au_offset + size > rtp_decoder->au_capacity) {
+    rtp_decoder->au_damaged = 1;
+    LOGW("RTP H264: access unit overflow offset=%zu add=%zu capacity=%zu",
+         rtp_decoder->au_offset, size, rtp_decoder->au_capacity);
+    return -1;
+  }
+
+  memcpy(rtp_decoder->au_buf + rtp_decoder->au_offset, data, size);
+  rtp_decoder->au_offset += size;
+  return 0;
+}
+
+static int rtp_decoder_append_access_unit_nalu(RtpDecoder* rtp_decoder, const uint8_t* data, size_t size) {
+  static const uint8_t nalu_start_4bytecode[] = {0x00, 0x00, 0x00, 0x01};
+
+  if (!data || size == 0)
+    return -1;
+
+  const uint8_t type = data[0] & 0x1f;
+  if (type == 7 && size <= sizeof(rtp_decoder->cached_sps)) {
+    memcpy(rtp_decoder->cached_sps, data, size);
+    rtp_decoder->cached_sps_size = size;
+    rtp_decoder->au_has_sps = 1;
+  } else if (type == 8 && size <= sizeof(rtp_decoder->cached_pps)) {
+    memcpy(rtp_decoder->cached_pps, data, size);
+    rtp_decoder->cached_pps_size = size;
+    rtp_decoder->au_has_pps = 1;
+  }
+
+  if (type == 5) {
+    if (!rtp_decoder->au_has_sps && rtp_decoder->cached_sps_size > 0) {
+      if (rtp_decoder_append_access_unit_bytes(rtp_decoder, nalu_start_4bytecode, sizeof(nalu_start_4bytecode)) != 0 ||
+          rtp_decoder_append_access_unit_bytes(rtp_decoder, rtp_decoder->cached_sps, rtp_decoder->cached_sps_size) != 0)
+        return -1;
+      rtp_decoder->au_has_sps = 1;
+    }
+    if (!rtp_decoder->au_has_pps && rtp_decoder->cached_pps_size > 0) {
+      if (rtp_decoder_append_access_unit_bytes(rtp_decoder, nalu_start_4bytecode, sizeof(nalu_start_4bytecode)) != 0 ||
+          rtp_decoder_append_access_unit_bytes(rtp_decoder, rtp_decoder->cached_pps, rtp_decoder->cached_pps_size) != 0)
+        return -1;
+      rtp_decoder->au_has_pps = 1;
+    }
+  }
+
+  if (rtp_decoder_append_access_unit_bytes(rtp_decoder, nalu_start_4bytecode, sizeof(nalu_start_4bytecode)) != 0 ||
+      rtp_decoder_append_access_unit_bytes(rtp_decoder, data, size) != 0)
+    return -1;
+
+  if (type >= 1 && type <= 5)
+    rtp_decoder->au_has_vcl = 1;
+  rtp_decoder->nal_units_completed++;
+
+  return 0;
+}
+
+static void rtp_decoder_flush_access_unit(RtpDecoder* rtp_decoder) {
+  if (!rtp_decoder->au_started)
+    return;
+
+  if (!rtp_decoder->au_damaged && rtp_decoder->au_has_vcl && rtp_decoder->au_offset > 0) {
+    if (rtp_decoder->on_video_packet != NULL) {
+      PeerVideoPacket packet = {
+        .data = rtp_decoder->au_buf,
+        .size = rtp_decoder->au_offset,
+        .timestamp = rtp_decoder->au_timestamp,
+        .ssrc = rtp_decoder->au_ssrc,
+      };
+      rtp_decoder->on_video_packet(&packet, rtp_decoder->user_data);
+    } else if (rtp_decoder->on_packet != NULL)
+      rtp_decoder->on_packet(rtp_decoder->au_buf, rtp_decoder->au_offset, rtp_decoder->user_data);
+    rtp_decoder->access_units_completed++;
+  } else if (rtp_decoder->au_damaged) {
+    rtp_decoder->access_units_dropped++;
+  }
+
+  rtp_decoder_reset_access_unit(rtp_decoder);
+}
+
+static void rtp_decoder_begin_access_unit(RtpDecoder* rtp_decoder, uint32_t timestamp) {
+  if (rtp_decoder->au_started && rtp_decoder->au_timestamp != timestamp) {
+    if (rtp_decoder->fragment_started)
+      rtp_decoder->au_damaged = 1;
+    rtp_decoder_reset_fragment(rtp_decoder);
+    rtp_decoder_flush_access_unit(rtp_decoder);
+  }
+
+  if (!rtp_decoder->au_started) {
+    rtp_decoder->au_started = 1;
+    rtp_decoder->au_timestamp = timestamp;
+  }
+}
+
+static int rtp_decode_h264_stap_a(
+    RtpDecoder* rtp_decoder,
+    uint8_t* payload,
+    size_t payload_size,
+    uint32_t timestamp) {
+  size_t offset = 1;
+  int appended = 0;
+
+  while (offset + 2 <= payload_size) {
+    const uint16_t nalu_size = read_be16(payload + offset);
+    offset += 2;
+
+    if (nalu_size == 0)
+      return -1;
+
+    if (offset + nalu_size > payload_size) {
+      LOGW("RTP H264: invalid STAP-A packet");
+      return -1;
+    }
+
+    const uint8_t nalu_type = payload[offset] & 0x1f;
+    if (nalu_type == 0 || nalu_type >= STAP_A)
+      return -1;
+
+    (void)timestamp;
+    if (rtp_decoder_append_access_unit_nalu(rtp_decoder, payload + offset, nalu_size) == 0)
+      appended++;
+
+    offset += nalu_size;
+  }
+
+  return appended > 0 && offset == payload_size ? (int)payload_size : -1;
+}
+
+static int rtp_decode_h264_fu_a(
+    RtpDecoder* rtp_decoder,
+    uint8_t* payload,
+    size_t payload_size,
+    uint32_t timestamp,
+    uint8_t marker) {
+  static const uint8_t nalu_start_4bytecode[] = {0x00, 0x00, 0x00, 0x01};
+
+  if (payload_size < 3)
+    return -1;
+
+  const uint8_t fu_indicator = payload[0];
+  const uint8_t fu_header = payload[1];
+  const uint8_t start = (fu_header & 0x80) != 0;
+  const uint8_t end = (fu_header & 0x40) != 0;
+  const uint8_t nal_type = fu_header & 0x1f;
+  const uint8_t reconstructed_header = (fu_indicator & 0xe0) | nal_type;
+
+  if ((start && end) || nal_type == 0 || nal_type >= STAP_A)
+    return -1;
+
+  if (start) {
+    if (rtp_decoder->fragment_started)
+      rtp_decoder->au_damaged = 1;
+    rtp_decoder->nalu_offset = 0;
+    rtp_decoder->fragment_started = 1;
+    rtp_decoder->fragment_damaged = 0;
+
+    if (rtp_decoder_append(rtp_decoder, nalu_start_4bytecode, sizeof(nalu_start_4bytecode)) != 0 ||
+        rtp_decoder_append(rtp_decoder, &reconstructed_header, 1) != 0 ||
+        rtp_decoder_append(rtp_decoder, payload + 2, payload_size - 2) != 0) {
+      rtp_decoder_reset_fragment(rtp_decoder);
+      return -1;
+    }
+  } else {
+    if (!rtp_decoder->fragment_started ||
+        rtp_decoder->nalu_buf[sizeof(nalu_start_4bytecode)] != reconstructed_header)
+      return -1;
+
+    if (rtp_decoder_append(rtp_decoder, payload + 2, payload_size - 2) != 0) {
+      rtp_decoder_reset_fragment(rtp_decoder);
+      return -1;
+    }
+  }
+
+  if (end) {
+    if (!rtp_decoder->fragment_damaged && rtp_decoder->nalu_offset > sizeof(nalu_start_4bytecode)) {
+      if (rtp_decoder_append_access_unit_nalu(
+              rtp_decoder,
+              rtp_decoder->nalu_buf + sizeof(nalu_start_4bytecode),
+              rtp_decoder->nalu_offset - sizeof(nalu_start_4bytecode)) != 0)
+        rtp_decoder->au_damaged = 1;
+    } else {
+      rtp_decoder->au_damaged = 1;
+    }
+    rtp_decoder_reset_fragment(rtp_decoder);
+  }
+
+  (void)timestamp;
+  (void)marker;
+
+  return (int)payload_size;
+}
+
+static int rtp_decode_h264(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
+  RtpPayloadView view;
+  if (rtp_parse_payload(buf, size, &view) != 0)
+    return -1;
+
+  rtp_decoder->packets_received++;
+
+  if (rtp_decoder->packets_received % 600 == 0) {
+    LOGD("RTP H264 stats packets=%u gaps=%u reordered=%u late=%u forced=%u nalus=%u auOk=%u auDrop=%u",
+         rtp_decoder->packets_received,
+         rtp_decoder->sequence_gaps,
+         rtp_decoder->reordered_packets,
+         rtp_decoder->late_packets_dropped,
+         rtp_decoder->forced_sequence_skips,
+         rtp_decoder->nal_units_completed,
+         rtp_decoder->access_units_completed,
+         rtp_decoder->access_units_dropped);
+  }
+
+  const int sequence_gap = rtp_decoder->has_last_seq_number &&
+      (uint16_t)(rtp_decoder->last_seq_number + 1) != view.seq_number;
+  if (sequence_gap) {
+    rtp_decoder->sequence_gaps++;
+    rtp_decoder->au_damaged = 1;
+    if (rtp_decoder->fragment_started) {
+      LOGW("RTP H264: sequence gap inside fragmented NALU (%u -> %u)",
+           rtp_decoder->last_seq_number, view.seq_number);
+      rtp_decoder_reset_fragment(rtp_decoder);
+    }
+  }
+
+  rtp_decoder->last_seq_number = view.seq_number;
+  rtp_decoder->has_last_seq_number = 1;
+  rtp_decoder_begin_access_unit(rtp_decoder, view.timestamp);
+  rtp_decoder->au_ssrc = view.ssrc;
+  if (sequence_gap)
+    rtp_decoder->au_damaged = 1;
+
+  const uint8_t nalu_type = view.payload[0] & 0x1f;
+
+  if (nalu_type > 0 && nalu_type < STAP_A) {
+    rtp_decoder->single_packets++;
+    if (rtp_decoder->fragment_started)
+      rtp_decoder->au_damaged = 1;
+    rtp_decoder_reset_fragment(rtp_decoder);
+    if (rtp_decoder_append_access_unit_nalu(rtp_decoder, view.payload, view.payload_size) != 0)
+      return -1;
+    if (view.marker)
+      rtp_decoder_flush_access_unit(rtp_decoder);
+    return (int)size;
+  }
+
+  switch (nalu_type) {
+    case STAP_A:
+      rtp_decoder->stap_packets++;
+      if (rtp_decoder->fragment_started)
+        rtp_decoder->au_damaged = 1;
+      rtp_decoder_reset_fragment(rtp_decoder);
+      if (rtp_decode_h264_stap_a(rtp_decoder, view.payload, view.payload_size, view.timestamp) < 0) {
+        rtp_decoder->au_damaged = 1;
+        if (view.marker)
+          rtp_decoder_flush_access_unit(rtp_decoder);
+        return -1;
+      }
+      if (view.marker)
+        rtp_decoder_flush_access_unit(rtp_decoder);
+      return (int)size;
+    case FU_A: {
+      rtp_decoder->fu_packets++;
+      const int result = rtp_decode_h264_fu_a(
+          rtp_decoder, view.payload, view.payload_size, view.timestamp, view.marker);
+      if (result < 0 || (view.marker && rtp_decoder->fragment_started)) {
+        rtp_decoder->au_damaged = 1;
+        rtp_decoder_reset_fragment(rtp_decoder);
+      }
+      if (view.marker)
+        rtp_decoder_flush_access_unit(rtp_decoder);
+      return result;
+    }
+    default:
+      LOGD("RTP H264: unsupported packetization type %u", nalu_type);
+      rtp_decoder->au_damaged = 1;
+      rtp_decoder_reset_fragment(rtp_decoder);
+      return 0;
+  }
+}
+
+static int rtp_decode_generic(RtpDecoder* rtp_decoder, uint8_t* buf, size_t size) {
+  RtpPayloadView view;
+  if (rtp_parse_payload(buf, size, &view) != 0)
+    return -1;
+
+  if (rtp_decoder->on_audio_packet != NULL) {
+    PeerAudioPacket packet = {
+      .data = view.payload,
+      .size = view.payload_size,
+      .timestamp = view.timestamp,
+      .ssrc = rtp_get_ssrc(buf),
+      .sequence = read_be16(buf + 2),
+      .payload_type = ((RtpHeader*)buf)->type,
+      .marker = view.marker,
+    };
+    rtp_decoder->on_audio_packet(&packet, rtp_decoder->user_data);
+  } else if (rtp_decoder->on_packet != NULL)
+    rtp_decoder->on_packet(view.payload, view.payload_size, rtp_decoder->user_data);
+  // even if there is no callback set, assume everything is ok for caller and do not return an error
+  return (int)size;
+}
+
+void rtp_decoder_set_audio_callback(RtpDecoder* rtp_decoder, RtpOnAudioPacket on_packet) {
+  if (rtp_decoder)
+    rtp_decoder->on_audio_packet = on_packet;
+}
+
+void rtp_decoder_set_video_callback(RtpDecoder* rtp_decoder, RtpOnVideoPacket on_packet) {
+  if (rtp_decoder)
+    rtp_decoder->on_video_packet = on_packet;
+}
+
+void rtp_decoder_init(RtpDecoder* rtp_decoder, MediaCodec codec, RtpOnPacket on_packet, void* user_data) {
+  memset(rtp_decoder, 0, sizeof(*rtp_decoder));
+  rtp_decoder->on_packet = on_packet;
+  rtp_decoder->user_data = user_data;
+
+  switch (codec) {
+    case CODEC_H264:
+      rtp_decoder->type = PT_H264;
+      rtp_decoder->nalu_capacity = CONFIG_MAX_NALU_SIZE;
+      rtp_decoder->nalu_buf = malloc(rtp_decoder->nalu_capacity);
+      rtp_decoder->au_capacity = CONFIG_MAX_NALU_SIZE;
+      rtp_decoder->au_buf = malloc(rtp_decoder->au_capacity);
+      rtp_decoder->reorder_buf = malloc(RTP_REORDER_WINDOW * RTP_REORDER_PACKET_CAPACITY);
+      if (!rtp_decoder->nalu_buf || !rtp_decoder->au_buf || !rtp_decoder->reorder_buf) {
+        LOGE("RTP H264: failed to allocate decoder buffers");
+        free(rtp_decoder->nalu_buf);
+        free(rtp_decoder->au_buf);
+        free(rtp_decoder->reorder_buf);
+        rtp_decoder->nalu_buf = NULL;
+        rtp_decoder->au_buf = NULL;
+        rtp_decoder->reorder_buf = NULL;
+        rtp_decoder->nalu_capacity = 0;
+        rtp_decoder->au_capacity = 0;
+        break;
+      }
+      rtp_decoder->reorder_max_hold_ms = RTP_REORDER_MAX_HOLD_MS;
+      rtp_decoder->decode_func = rtp_decode_h264;
+      break;
+    case CODEC_PCMA:
+      rtp_decoder->type = PT_PCMA;
+      rtp_decoder->decode_func = rtp_decode_generic;
+      break;
+    case CODEC_PCMU:
+      rtp_decoder->type = PT_PCMU;
+      rtp_decoder->decode_func = rtp_decode_generic;
+      break;
+    case CODEC_OPUS:
+      rtp_decoder->type = PT_OPUS;
+      rtp_decoder->decode_func = rtp_decode_generic;
+      break;
+    default:
+      break;
+  }
+}
+
+void rtp_decoder_cleanup(RtpDecoder* rtp_decoder) {
+  if (!rtp_decoder)
+    return;
+
+  free(rtp_decoder->nalu_buf);
+  free(rtp_decoder->au_buf);
+  free(rtp_decoder->reorder_buf);
+  rtp_decoder->nalu_buf = NULL;
+  rtp_decoder->au_buf = NULL;
+  rtp_decoder->reorder_buf = NULL;
+  rtp_decoder->nalu_capacity = 0;
+  rtp_decoder->nalu_offset = 0;
+  rtp_decoder->au_capacity = 0;
+  rtp_decoder_reset_access_unit(rtp_decoder);
+  rtp_decoder->fragment_started = 0;
+  rtp_decoder->fragment_damaged = 0;
+}
+
+static int rtp_decoder_drain_reorder_buffer(RtpDecoder* rtp_decoder) {
+  int result = 0;
+
+  while (rtp_decoder->reorder_has_expected_sequence) {
+    const size_t slot = rtp_decoder->reorder_expected_sequence % RTP_REORDER_WINDOW;
+    if (!rtp_decoder->reorder_used[slot] ||
+        rtp_decoder->reorder_sequences[slot] != rtp_decoder->reorder_expected_sequence) {
+      break;
+    }
+
+    uint8_t* packet = rtp_decoder->reorder_buf + (slot * RTP_REORDER_PACKET_CAPACITY);
+    result = rtp_decoder->decode_func(rtp_decoder, packet, rtp_decoder->reorder_sizes[slot]);
+    rtp_decoder->reorder_used[slot] = 0;
+    if (rtp_decoder->reorder_buffered_packets > 0)
+      rtp_decoder->reorder_buffered_packets--;
+    rtp_decoder->reorder_expected_sequence++;
+  }
+
+  return result;
+}
+
+static int rtp_decoder_expected_packet_buffered(const RtpDecoder* rtp_decoder) {
+  const size_t slot = rtp_decoder->reorder_expected_sequence % RTP_REORDER_WINDOW;
+  return rtp_decoder->reorder_used[slot] &&
+         rtp_decoder->reorder_sequences[slot] == rtp_decoder->reorder_expected_sequence;
+}
+
+static void rtp_decoder_update_gap_timer(RtpDecoder* rtp_decoder, uint32_t now_ms) {
+  if (rtp_decoder->reorder_buffered_packets == 0 ||
+      rtp_decoder_expected_packet_buffered(rtp_decoder)) {
+    rtp_decoder->reorder_gap_active = 0;
+    if (rtp_decoder->reorder_buffered_packets == 0)
+      rtp_decoder->reorder_highest_sequence = rtp_decoder->reorder_expected_sequence;
+    return;
+  }
+  if (!rtp_decoder->reorder_gap_active) {
+    rtp_decoder->reorder_gap_active = 1;
+    rtp_decoder->reorder_gap_started_ms = now_ms;
+  }
+}
+
+void rtp_decoder_set_max_hold_ms(RtpDecoder* rtp_decoder, uint32_t max_hold_ms) {
+  if (!rtp_decoder)
+    return;
+  if (max_hold_ms < 60u)
+    max_hold_ms = 60u;
+  else if (max_hold_ms > 260u)
+    max_hold_ms = 260u;
+  rtp_decoder->reorder_max_hold_ms = max_hold_ms;
+}
+
+static void rtp_decoder_expire_gap(RtpDecoder* rtp_decoder, uint32_t now_ms) {
+  const uint32_t max_hold_ms =
+      rtp_decoder->reorder_max_hold_ms > 0 ? rtp_decoder->reorder_max_hold_ms : RTP_REORDER_MAX_HOLD_MS;
+  if (!rtp_decoder->reorder_gap_active ||
+      (uint32_t)(now_ms - rtp_decoder->reorder_gap_started_ms) < max_hold_ms) {
+    return;
+  }
+
+  // v1.15: saltar SOLO el hueco vencido actual hasta el siguiente paquete ya presente
+  // en el buffer y drenar la racha contigua. No barrer huecos mas recientes que aun
+  // pueden recuperarse por NACK.
+  size_t skipped = 0;
+  while (rtp_decoder->reorder_buffered_packets > 0 &&
+         !rtp_decoder_expected_packet_buffered(rtp_decoder) &&
+         skipped < RTP_REORDER_WINDOW) {
+    rtp_decoder->reorder_expected_sequence++;
+    rtp_decoder->forced_sequence_skips++;
+    skipped++;
+  }
+  rtp_decoder_drain_reorder_buffer(rtp_decoder);
+  rtp_decoder->reorder_gap_active = 0;
+  rtp_decoder_update_gap_timer(rtp_decoder, now_ms);
+}
+
+void rtp_decoder_poll(RtpDecoder* rtp_decoder) {
+  if (rtp_decoder && rtp_decoder->type == PT_H264)
+    rtp_decoder_expire_gap(rtp_decoder, ports_get_epoch_time());
+}
+
+static int rtp_decoder_decode_reordered(RtpDecoder* rtp_decoder, const uint8_t* buf, size_t size) {
+  RtpPayloadView view;
+  if (!rtp_decoder->reorder_buf || size > RTP_REORDER_PACKET_CAPACITY ||
+      rtp_parse_payload((uint8_t*)buf, size, &view) != 0)
+    return -1;
+
+  const uint16_t sequence = view.seq_number;
+  const uint32_t now_ms = ports_get_epoch_time();
+  if (!rtp_decoder->reorder_has_expected_sequence) {
+    rtp_decoder->reorder_has_expected_sequence = 1;
+    rtp_decoder->reorder_expected_sequence = sequence;
+    rtp_decoder->reorder_highest_sequence = sequence;
+  } else if ((int16_t)(sequence - rtp_decoder->reorder_highest_sequence) > 0) {
+    rtp_decoder->reorder_highest_sequence = sequence;
+  }
+
+  int16_t distance = (int16_t)(sequence - rtp_decoder->reorder_expected_sequence);
+  if (distance < 0) {
+    rtp_decoder->late_packets_dropped++;
+    return 0;
+  }
+
+  // Leave roughly one network RTT for retransmission, but do not block the
+  // decoder behind the full allocation window after permanent packet loss.
+  while (distance >= RTP_REORDER_MAX_HOLD_PACKETS) {
+    rtp_decoder->reorder_expected_sequence++;
+    rtp_decoder->forced_sequence_skips++;
+    rtp_decoder_drain_reorder_buffer(rtp_decoder);
+    distance = (int16_t)(sequence - rtp_decoder->reorder_expected_sequence);
+  }
+
+  if (distance == 0) {
+    const int result = rtp_decoder->decode_func(rtp_decoder, (uint8_t*)buf, size);
+    rtp_decoder->reorder_expected_sequence++;
+    rtp_decoder_drain_reorder_buffer(rtp_decoder);
+    rtp_decoder_update_gap_timer(rtp_decoder, now_ms);
+    return result;
+  }
+
+  const size_t slot = sequence % RTP_REORDER_WINDOW;
+  if (rtp_decoder->reorder_used[slot]) {
+    if (rtp_decoder->reorder_sequences[slot] == sequence)
+      return 0;
+    rtp_decoder->late_packets_dropped++;
+    return 0;
+  }
+
+  memcpy(rtp_decoder->reorder_buf + (slot * RTP_REORDER_PACKET_CAPACITY), buf, size);
+  rtp_decoder->reorder_sizes[slot] = size;
+  rtp_decoder->reorder_sequences[slot] = sequence;
+  rtp_decoder->reorder_used[slot] = 1;
+  rtp_decoder->reorder_buffered_packets++;
+  rtp_decoder->reordered_packets++;
+  rtp_decoder_update_gap_timer(rtp_decoder, now_ms);
+  rtp_decoder_expire_gap(rtp_decoder, now_ms);
+  return 0;
+}
+
+int rtp_decoder_decode(RtpDecoder* rtp_decoder, const uint8_t* buf, size_t size) {
+  if (rtp_decoder->decode_func == NULL)
+    return -1;
+
+  if (rtp_decoder->type == PT_H264)
+    return rtp_decoder_decode_reordered(rtp_decoder, buf, size);
+
+  return rtp_decoder->decode_func(rtp_decoder, (uint8_t*)buf, size);
+}
+
+===== FILE: src\third_party\libpeer-orbis\src\rtp.h | SHA256: 20D2795291811BDEA73E4B56636CA6FEC4D1F22FB71A9FA0A15D100539A68A6D =====
+#ifndef RTP_H_
+#define RTP_H_
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __BYTE_ORDER
+#define __BIG_ENDIAN 4321
+#define __LITTLE_ENDIAN 1234
+#elif defined(__SWITCH__)
+#define __BIG_ENDIAN 4321
+#define __LITTLE_ENDIAN 1234
+#define __BYTE_ORDER __LITTLE_ENDIAN
+#elif __APPLE__
+#include <machine/endian.h>
+#else
+#include <endian.h>
+#endif
+
+#include "config.h"
+#include "peer_connection.h"
+
+typedef enum RtpPayloadType {
+
+  PT_PCMU = 0,
+  PT_PCMA = 8,
+  PT_G722 = 9,
+  PT_H264 = 96,
+  PT_OPUS = 111
+
+} RtpPayloadType;
+
+typedef enum RtpSsrc {
+
+  SSRC_H264 = 1,
+  SSRC_PCMA = 4,
+  SSRC_PCMU = 5,
+  SSRC_OPUS = 6,
+
+} RtpSsrc;
+
+typedef struct RtpHeader {
+#if __BYTE_ORDER == __BIG_ENDIAN
+  uint16_t version : 2;
+  uint16_t padding : 1;
+  uint16_t extension : 1;
+  uint16_t csrccount : 4;
+  uint16_t markerbit : 1;
+  uint16_t type : 7;
+#elif __BYTE_ORDER == __LITTLE_ENDIAN
+  uint16_t csrccount : 4;
+  uint16_t extension : 1;
+  uint16_t padding : 1;
+  uint16_t version : 2;
+  uint16_t type : 7;
+  uint16_t markerbit : 1;
+#endif
+  uint16_t seq_number;
+  uint32_t timestamp;
+  uint32_t ssrc;
+  uint32_t csrc[0];
+
+} RtpHeader;
+
+typedef struct RtpPacket {
+  RtpHeader header;
+  uint8_t payload[0];
+
+} RtpPacket;
+
+typedef struct RtpMap {
+  int pt_h264;
+  int pt_opus;
+  int pt_pcma;
+
+} RtpMap;
+
+typedef struct RtpEncoder RtpEncoder;
+typedef struct RtpDecoder RtpDecoder;
+typedef void (*RtpOnPacket)(uint8_t* packet, size_t bytes, void* user_data);
+typedef void (*RtpOnAudioPacket)(const PeerAudioPacket* packet, void* user_data);
+typedef void (*RtpOnVideoPacket)(const PeerVideoPacket* packet, void* user_data);
+
+// v1.15 (estilo PSBox / XCloud4): en 1080p60 un keyframe ocupa 50-120 paquetes RTP
+// y una retransmision NACK requiere al menos 1 RTT completo (ej. 66-80 ms).
+// Con 30 ms y 64 paquetes, el 100% de los NACK llegaban tarde.
+#define RTP_REORDER_WINDOW 512
+#define RTP_REORDER_MAX_HOLD_PACKETS 256
+#define RTP_REORDER_MAX_HOLD_MS 150
+#define RTP_NACK_REORDER_DELAY_MS 12u
+#define RTP_REORDER_PACKET_CAPACITY (CONFIG_MTU + 256)
+
+struct RtpDecoder {
+  RtpPayloadType type;
+  RtpOnPacket on_packet;
+  RtpOnAudioPacket on_audio_packet;
+  RtpOnVideoPacket on_video_packet;
+  int (*decode_func)(RtpDecoder* rtp_decoder, uint8_t* data, size_t size);
+  void* user_data;
+  uint8_t* nalu_buf;
+  size_t nalu_capacity;
+  size_t nalu_offset;
+  uint8_t* au_buf;
+  size_t au_capacity;
+  size_t au_offset;
+  uint32_t au_timestamp;
+  uint32_t au_ssrc;
+  uint8_t au_started;
+  uint8_t au_has_vcl;
+  uint8_t au_has_sps;
+  uint8_t au_has_pps;
+  uint8_t au_damaged;
+  uint8_t cached_sps[512];
+  size_t cached_sps_size;
+  uint8_t cached_pps[256];
+  size_t cached_pps_size;
+  uint16_t last_seq_number;
+  uint8_t has_last_seq_number;
+  uint8_t fragment_started;
+  uint8_t fragment_damaged;
+  uint32_t packets_received;
+  uint32_t sequence_gaps;
+  uint32_t nal_units_completed;
+  uint32_t access_units_completed;
+  uint32_t access_units_dropped;
+  uint32_t single_packets;
+  uint32_t stap_packets;
+  uint32_t fu_packets;
+  uint8_t* reorder_buf;
+  size_t reorder_sizes[RTP_REORDER_WINDOW];
+  uint16_t reorder_sequences[RTP_REORDER_WINDOW];
+  uint8_t reorder_used[RTP_REORDER_WINDOW];
+  uint16_t reorder_expected_sequence;
+  uint16_t reorder_highest_sequence;
+  uint8_t reorder_has_expected_sequence;
+  uint8_t reorder_gap_active;
+  uint32_t reorder_gap_started_ms;
+  uint32_t reorder_max_hold_ms;
+  uint32_t reorder_buffered_packets;
+  uint32_t reordered_packets;
+  uint32_t late_packets_dropped;
+  uint32_t forced_sequence_skips;
+};
+
+struct RtpEncoder {
+  RtpPayloadType type;
+  RtpOnPacket on_packet;
+  int (*encode_func)(RtpEncoder* rtp_encoder, uint8_t* data, size_t size);
+  void* user_data;
+  uint16_t seq_number;
+  uint32_t ssrc;
+  uint32_t timestamp;
+  uint32_t timestamp_increment;
+  uint8_t buf[CONFIG_MTU + 128];
+};
+
+int rtp_packet_validate(uint8_t* packet, size_t size);
+
+void rtp_encoder_init(RtpEncoder* rtp_encoder, MediaCodec codec, RtpOnPacket on_packet, void* user_data);
+
+int rtp_encoder_encode(RtpEncoder* rtp_encoder, const uint8_t* data, size_t size);
+
+void rtp_decoder_init(RtpDecoder* rtp_decoder, MediaCodec codec, RtpOnPacket on_packet, void* user_data);
+
+void rtp_decoder_set_audio_callback(RtpDecoder* rtp_decoder, RtpOnAudioPacket on_packet);
+void rtp_decoder_set_video_callback(RtpDecoder* rtp_decoder, RtpOnVideoPacket on_packet);
+
+void rtp_decoder_cleanup(RtpDecoder* rtp_decoder);
+
+int rtp_decoder_decode(RtpDecoder* rtp_decoder, const uint8_t* data, size_t size);
+
+void rtp_decoder_poll(RtpDecoder* rtp_decoder);
+void rtp_decoder_set_max_hold_ms(RtpDecoder* rtp_decoder, uint32_t max_hold_ms);
+
+uint32_t rtp_get_ssrc(uint8_t* packet);
+
+#endif  // RTP_H_
+
+===== SDK_HEADER: orbis\Pad.h =====
+/*-
+ * OpenOrbis PS4 Toolchain - SCE Pad (Controller)
+ * -
+ * This file contains objects and functions for interfacing with the DualShock 4 (DS4) controller.
+ *
+ * Special thanks to bigboss (psxdev) for reversing some of these.
+ */
+
+#ifndef _SCE_PAD_H_
+#define _SCE_PAD_H_
+
+#include <stdint.h>
+#include <orbis/_types/pad.h>
+#include <orbis/_types/errors.h>
+
+
+#ifdef __cplusplus 
+extern "C" {
+#endif
+
+
+int32_t scePadInit(void);
+int32_t scePadOpen(int32_t userID, int32_t type, int32_t index, void *param);
+int32_t scePadOpenExt(int32_t userID, int32_t type, int32_t index, OrbisPadExtParam *param);
+int32_t scePadClose(int32_t handle);
+int32_t scePadRead(int32_t handle, OrbisPadData *data, int32_t count);
+int32_t scePadReadState(int32_t handle, OrbisPadData *data);
+int32_t scePadResetLightBar(int32_t handle);
+int32_t scePadSetLightBar(int32_t handle, OrbisPadColor *inputColor);
+int32_t scePadGetControllerInformation(int32_t handle, OrbisPadInformation *info);
+int32_t scePadGetExtControllerInformation(int32_t handle, OrbisPadInformation *info);
+int32_t scePadGetHandle(int32_t userID, uint32_t controller_type, uint32_t controller_index);
+int32_t scePadResetOrientation(int32_t handle);
+int32_t scePadSetVibration(int32_t handle, const OrbisPadVibeParam *param);
+int32_t scePadOutputReport(int32_t handle, int32_t type, uint8_t *report, int32_t length);
+
+// The below functions are currently not reversed
+void scePadConnectPort();
+void scePadDeviceClassGetExtendedInformation();
+void scePadDeviceClassParseData();
+void scePadDeviceOpen();
+void scePadDisableVibration();
+void scePadDisconnectDevice();
+void scePadDisconnectPort();
+void scePadEnableAutoDetect();
+void scePadEnableExtensionPort();
+void scePadEnableSpecificDeviceClass();
+void scePadEnableUsbConnection();
+void scePadGetBluetoothAddress();
+void scePadGetCapability();
+void scePadGetDataInternal();
+void scePadGetDeviceId();
+void scePadGetDeviceInfo();
+void scePadGetExtensionUnitInfo();
+void scePadGetFeatureReport();
+void scePadGetIdleCount();
+void scePadGetInfo();
+void scePadGetInfoByPortType();
+void scePadGetLicenseControllerInformation();
+void scePadGetMotionSensorPosition();
+void scePadGetMotionTimerUnit();
+void scePadGetSphereRadius();
+void scePadGetVersionInfo();
+void scePadIsBlasterConnected();
+void scePadIsDS4Connected();
+void scePadIsLightBarBaseBrightnessControllable();
+void scePadIsMoveConnected();
+void scePadIsMoveReproductionModel();
+void scePadIsValidHandle();
+void scePadMbusInit();
+void scePadMbusTerm();
+void scePadOpenExt2();
+void scePadReadBlasterForTracker();
+int scePadReadExt(int handle, OrbisPadData* data, int count);
+void scePadReadForTracker();
+void scePadReadHistory();
+int scePadReadStateExt(int handle, OrbisPadData* data);
+void scePadResetLightBarAll();
+void scePadResetLightBarAllByPortType();
+void scePadResetOrientationForTracker();
+void scePadSetAngularVelocityDeadbandState();
+void scePadSetAutoPowerOffCount();
+void scePadSetButtonRemappingInfo();
+void scePadSetConnection();
+void scePadSetExtensionReport();
+void scePadSetFeatureReport();
+void scePadSetForceIntercepted();
+void scePadSetLightBarBaseBrightness();
+void scePadSetLightBarBlinking();
+void scePadSetLightBarForTracker();
+void scePadSetLoginUserNumber();
+void scePadSetMotionSensorState();
+void scePadSetProcessFocus();
+void scePadSetProcessPrivilege();
+void scePadSetProcessPrivilegeOfButtonRemapping();
+void scePadSetTiltCorrectionState();
+void scePadSetUserColor();
+void scePadSetVibrationForce();
+void scePadSetVrTrackingMode();
+void scePadShareOutputData();
+void scePadStartRecording();
+void scePadStopRecording();
+void scePadSwitchConnection();
+void scePadVertualDeviceAddDevice();
+void scePadVirtualDeviceAddDevice();
+void scePadVirtualDeviceDeleteDevice();
+void scePadVirtualDeviceGetRemoteSetting();
+void scePadVirtualDeviceInsertData();
+
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+===== SDK_HEADER: orbis\_types\pad.h =====
+#pragma once 
+
+#include <stdint.h>
+
+#define ORBIS_PAD_PORT_TYPE_STANDARD 0
+#define ORBIS_PAD_PORT_TYPE_SPECIAL  2
+
+#define ORBIS_PAD_DEVICE_CLASS_PAD    0
+#define ORBIS_PAD_DEVICE_CLASS_GUITAR 1
+#define ORBIS_PAD_DEVICE_CLASS_DRUMS  2
+
+#define ORBIS_PAD_CONNECTION_TYPE_STANDARD 0
+#define ORBIS_PAD_CONNECTION_TYPE_REMOTE   2
+
+enum OrbisPadButton
+{
+    ORBIS_PAD_BUTTON_L3 = 0x0002,
+    ORBIS_PAD_BUTTON_R3 = 0x0004,
+    ORBIS_PAD_BUTTON_OPTIONS = 0x0008,
+    ORBIS_PAD_BUTTON_UP = 0x0010,
+    ORBIS_PAD_BUTTON_RIGHT = 0x0020,
+    ORBIS_PAD_BUTTON_DOWN = 0x0040,
+    ORBIS_PAD_BUTTON_LEFT = 0x0080,
+
+    ORBIS_PAD_BUTTON_L2 = 0x0100,
+    ORBIS_PAD_BUTTON_R2 = 0x0200,
+    ORBIS_PAD_BUTTON_L1 = 0x0400,
+    ORBIS_PAD_BUTTON_R1 = 0x0800,
+
+    ORBIS_PAD_BUTTON_TRIANGLE = 0x1000,
+    ORBIS_PAD_BUTTON_CIRCLE = 0x2000,
+    ORBIS_PAD_BUTTON_CROSS = 0x4000,
+    ORBIS_PAD_BUTTON_SQUARE = 0x8000,
+
+    ORBIS_PAD_BUTTON_TOUCH_PAD = 0x100000
+};
+
+#define ORBIS_PAD_MAX_TOUCH_NUM       2
+#define ORBIS_PAD_MAX_DATA_NUM        0x40
+
+typedef struct vec_float3
+{
+    float x;
+    float y;
+    float z;
+} vec_float3;
+
+typedef struct vec_float4
+{
+    float x;
+    float y;
+    float z;
+    float w;
+} vec_float4;
+
+typedef struct stick
+{
+	uint8_t x;
+	uint8_t y;
+} stick;
+
+typedef struct analog
+{
+	uint8_t l2;
+	uint8_t r2;
+} analog;
+
+typedef struct OrbisPadTouch {
+	uint16_t x, y;
+	uint8_t finger;
+	uint8_t pad[3];
+} OrbisPadTouch;
+
+typedef struct OrbisPadTouchData {
+	uint8_t fingers;
+	uint8_t pad1[3];
+	uint32_t pad2;
+	OrbisPadTouch touch[ORBIS_PAD_MAX_TOUCH_NUM];
+} OrbisPadTouchData;
+
+// The ScePadData Structure contains data polled from the DS4 controller. This includes button states, analogue
+// positional data, and touchpad related data.
+typedef struct OrbisPadData {
+	uint32_t buttons;
+	stick leftStick;
+	stick rightStick;
+	analog analogButtons;
+	uint16_t padding;
+	vec_float4 quat;
+	vec_float3 vel;
+	vec_float3 acell;
+	OrbisPadTouchData touch;
+	uint8_t connected;
+	uint64_t timestamp;
+	uint8_t ext[16];
+	uint8_t count;
+	uint8_t unknown[15];
+} OrbisPadData;
+
+// The PadColor structure contains RGBA for the DS4 controller lightbar.
+typedef struct OrbisPadColor {
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+  uint8_t a;
+} OrbisPadColor;
+
+typedef struct OrbisPadVibeParam {
+	uint8_t lgMotor;
+	uint8_t smMotor;
+} OrbisPadVibeParam;
+
+// Vendor information about which controller to open for scePadOpenExt
+typedef struct _OrbisPadExtParam {
+    uint16_t vendorId;
+    uint16_t productId;
+    uint16_t productId_2; // this is in here twice?
+    uint8_t unknown[10];
+} OrbisPadExtParam;
+
+typedef struct _OrbisPadInformation {
+	float touchpadDensity;
+	uint16_t touchResolutionX;
+	uint16_t touchResolutionY;
+	uint8_t stickDeadzoneL;
+	uint8_t stickDeadzoneR;
+	uint8_t connectionType;
+	uint8_t count;
+	int32_t connected;
+	int32_t deviceClass;
+	uint8_t unknown[8];
+} OrbisPadInformation;
+
+===== SDK_HEADER: orbis\AudioIn.h =====
+#ifndef _SCE_AUDIO_IN_H_
+#define _SCE_AUDIO_IN_H_
+
+#include <stdint.h>
+
+#ifdef __cplusplus 
+extern "C" {
+#endif
+
+
+// Empty Comment
+void sceAudioInChangeAppModuleState();
+// Empty Comment
+void sceAudioInClose();
+// Empty Comment
+void sceAudioInGetRerouteCount();
+// Empty Comment
+void sceAudioInGetSilentState();
+// Empty Comment
+void sceAudioInHqOpen();
+// Empty Comment
+void sceAudioInHqOpenEx();
+// Empty Comment
+void sceAudioInInit();
+// Empty Comment
+void sceAudioInInput();
+// Empty Comment
+void sceAudioInOpen();
+// Empty Comment
+void sceAudioInOpenEx();
+// Empty Comment
+void sceAudioInSetConnections();
+// Empty Comment
+void sceAudioInSetDevConnection();
+// Empty Comment
+void sceAudioInSetPortConnections();
+// Empty Comment
+void sceAudioInSetPortStatuses();
+// Empty Comment
+void sceAudioInSetSparkParam();
+// Empty Comment
+void sceAudioInSetSparkSideTone();
+// Empty Comment
+void sceAudioInSetUserMute();
+
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+
+===== SDK_LIBS_AUDIOIN =====
+libSceAudioIn.so

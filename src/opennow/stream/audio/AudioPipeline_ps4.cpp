@@ -19,6 +19,7 @@
 #include <exception>
 #include <map>
 #include <mutex>
+#include <pthread.h>
 #include <thread>
 #include <vector>
 
@@ -42,7 +43,10 @@ struct AudioPipeline::Impl {
         uint8_t payload_type=0;
     };
     std::atomic<bool> running{false};
-    std::thread worker;
+    pthread_t worker_tid{};
+    bool worker_started=false;
+    // Buffer PCM decodificado en heap (23 KB) para no presionar la pila del hilo en PS4.
+    std::vector<int16_t> decoded_buf;
     mutable std::mutex mutex;
     std::deque<Packet> packets;
     std::deque<int16_t> pcm;
@@ -50,7 +54,7 @@ struct AudioPipeline::Impl {
     int audio_handle=-1;
     std::atomic<int> module_rc{0},audio_init_rc{0},opus_rc{0},audio_open_rc{0},output_rc{0},user_rc{0},audio_user_id{ORBIS_USER_SERVICE_USER_ID_SYSTEM};
     int volume=100;
-    int buffer_target_ms=60;
+    int buffer_target_ms=40;
     bool have_expected=false;
     uint16_t expected=0;
     std::atomic<uint64_t> packets_received{0}, packets_decoded{0}, samples_output{0}, packet_drops{0};
@@ -82,12 +86,16 @@ struct AudioPipeline::Impl {
             if(audio_handle>=0) audio_user_id.store(ORBIS_USER_SERVICE_USER_ID_SYSTEM);
         }
         if(audio_handle<0) { opus_decoder_destroy(decoder); decoder=nullptr; return false; }
+        decoded_buf.assign(5760u * static_cast<size_t>(kChannels), 0);
         started_at=monotonic_us();
         return true;
     }
 
     void decode_packet(const Packet& packet, bool lost) {
-        std::array<int16_t,5760*kChannels> decoded{};
+        if(decoded_buf.size() < 5760u * static_cast<size_t>(kChannels)) {
+            decoded_buf.assign(5760u * static_cast<size_t>(kChannels), 0);
+        }
+        auto& decoded = decoded_buf;
         const uint8_t* payload=packet.bytes.data();
         size_t payload_size=packet.bytes.size();
         if(!lost) {
@@ -105,7 +113,9 @@ struct AudioPipeline::Impl {
                 const int scaled=(static_cast<int>(decoded[i])*gain)/100;
                 pcm.push_back(static_cast<int16_t>(std::max(-32768,std::min(32767,scaled))));
             }
-            const size_t max_samples=static_cast<size_t>(kMaxPcmFrames*kChannels);
+            const int clamped_ms=std::max(20,std::min(120,buffer_target_ms));
+            const size_t target_max_frames=static_cast<size_t>(std::max(kRate/10,(kRate*clamped_ms*3)/1000));
+            const size_t max_samples=std::min(static_cast<size_t>(kMaxPcmFrames),target_max_frames)*static_cast<size_t>(kChannels);
             while(pcm.size()>max_samples) pcm.pop_front();
         }
         ++packets_decoded;
@@ -128,8 +138,11 @@ struct AudioPipeline::Impl {
                 if(!packets.empty()) {
                     auto it=packets.begin();
                     if(!have_expected) { expected=it->sequence; have_expected=true; }
+                    const int clamped_ms=std::max(20,std::min(120,buffer_target_ms));
+                    const size_t reorder_limit=static_cast<size_t>(std::max(2,std::min(8,(clamped_ms+9)/10)));
+                    const uint64_t wait_limit_us=static_cast<uint64_t>(clamped_ms)*1000ULL;
                     const int16_t distance=static_cast<int16_t>(it->sequence-expected);
-                    if(distance<=0 || packets.size()>=4 || monotonic_us()-last_packet_us>40000) {
+                    if(distance<=0 || packets.size()>=reorder_limit || monotonic_us()-last_packet_us>wait_limit_us) {
                         if(distance>0) lost=true;
                         else { packet=std::move(*it); packets.erase(it); }
                         expected=static_cast<uint16_t>(expected+1);
@@ -172,9 +185,18 @@ struct AudioPipeline::Impl {
         }
     }
 
+    static void* worker_entry(void* arg) {
+        auto* self = static_cast<Impl*>(arg);
+        if(self) self->run();
+        return nullptr;
+    }
+
     void stop() {
         running.store(false, std::memory_order_release);
-        if(worker.joinable()) worker.join();
+        if(worker_started) {
+            pthread_join(worker_tid, nullptr);
+            worker_started = false;
+        }
         if(audio_handle>=0) { sceAudioOutClose(audio_handle); audio_handle=-1; }
         if(decoder) { opus_decoder_destroy(decoder); decoder=nullptr; }
         std::lock_guard<std::mutex> lock(mutex);
@@ -189,7 +211,25 @@ bool AudioPipeline::start() {
     if(!impl_ || impl_->running.load()) return impl_ && impl_->running.load();
     if(!impl_->initialize()) return false;
     impl_->running.store(true,std::memory_order_release);
-    impl_->worker=std::thread(&Impl::run,impl_.get());
+    constexpr size_t kAudioStackBytes = 1024u * 1024u; // 1 MiB stack en PS4 (como PSBox)
+    pthread_attr_t attr;
+    int rc = -1;
+    if(pthread_attr_init(&attr) == 0) {
+        (void)pthread_attr_setstacksize(&attr, kAudioStackBytes);
+        rc = pthread_create(&impl_->worker_tid, &attr, &Impl::worker_entry, impl_.get());
+        pthread_attr_destroy(&attr);
+    }
+    if(rc != 0) {
+        rc = pthread_create(&impl_->worker_tid, nullptr, &Impl::worker_entry, impl_.get());
+    }
+    if(rc != 0) {
+        impl_->running.store(false,std::memory_order_release);
+        impl_->worker_failed.store(true,std::memory_order_release);
+        opennow::LogAppLifecycleEvent("AUDIO_WORKER_START_FAIL", "rc=pthread_create_failed");
+        return false;
+    }
+    impl_->worker_started = true;
+    opennow::LogAppLifecycleEvent("AUDIO_WORKER_STARTED", "stack=1MiB decoded_heap=1");
     return true;
 }
 
@@ -231,6 +271,7 @@ std::string AudioPipeline::debug_info() const {
         " samples="+std::to_string(impl_->samples_output.load())+
         " drops="+std::to_string(impl_->packet_drops.load())+
         " queue="+std::to_string(impl_->packets.size())+
+        " target_ms="+std::to_string(impl_->buffer_target_ms)+
         " module_rc="+std::to_string(impl_->module_rc.load())+
         " init_rc="+std::to_string(impl_->audio_init_rc.load())+
         " opus_rc="+std::to_string(impl_->opus_rc.load())+
