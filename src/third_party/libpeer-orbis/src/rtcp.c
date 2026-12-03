@@ -129,13 +129,15 @@ int rtcp_receiver_record_rtp(RtcpReceiverStats* stats, const uint8_t* packet,
   const uint32_t timestamp = rtcp_read_u32(packet + 4);
   if (stats->ssrc != ssrc)
     memset(stats, 0, sizeof(*stats));
+  int in_order = 0;
   if (stats->initialized) {
     const uint16_t delta = sequence - stats->max_sequence;
-    if (delta < 3000) {
+    if (delta > 0 && delta < 3000) {
       if (sequence < stats->max_sequence)
         stats->cycles += 65536;
       stats->max_sequence = sequence;
-    } else if (delta <= 65536 - 100) {
+      in_order = 1;
+    } else if (delta > 0 && delta <= 65536 - 100) {
       if (sequence != stats->bad_sequence) {
         stats->bad_sequence = (sequence + 1u) & 0xffff;
         return 0;
@@ -150,17 +152,23 @@ int rtcp_receiver_record_rtp(RtcpReceiverStats* stats, const uint8_t* packet,
     stats->bad_sequence = 65536;
     stats->last_report_ms = now_ms;
     stats->initialized = 1;
-  } else {
+    stats->last_arrival_ms = now_ms;
+    stats->last_rtp_timestamp = timestamp;
+  } else if (in_order) {
+    // v1.25.2: solo actualizar el jitter RFC 3550 con paquetes en orden para que el
+    // reordenamiento UDP del ISP no infle el jitter del RTCP RR y dispare DRC en NVIDIA.
     const int32_t difference = (int32_t)((now_ms - stats->last_arrival_ms) * 90u -
                                         (timestamp - stats->last_rtp_timestamp));
-    const uint64_t absolute = difference < 0 ? -(int64_t)difference : difference;
-    const uint64_t decay = (stats->jitter_q4 + 8) >> 4;
-    stats->jitter_q4 += absolute;
-    stats->jitter_q4 -= decay;
+    const uint64_t absolute = difference < 0 ? (uint64_t)(-(int64_t)difference) : (uint64_t)difference;
+    if (absolute < 90000u) {
+      const uint64_t decay = (stats->jitter_q4 + 8) >> 4;
+      stats->jitter_q4 += absolute;
+      stats->jitter_q4 -= decay;
+    }
+    stats->last_arrival_ms = now_ms;
+    stats->last_rtp_timestamp = timestamp;
   }
   stats->received++;
-  stats->last_arrival_ms = now_ms;
-  stats->last_rtp_timestamp = timestamp;
   return 1;
 }
 
@@ -327,46 +335,48 @@ int rtcp_get_fir(uint8_t* packet, int len, int* seqnr) {
 // de 18 bits (segun el formato REMB).
 int rtcp_get_remb(uint8_t* packet, int len, uint32_t sender_ssrc, uint32_t media_ssrc,
                   uint32_t bitrate_bps) {
-  if (!packet || len < 24)
+  if (!packet || len < 24 || media_ssrc == 0)
     return -1;
 
-  // Estructura de un PSFB REMB:
-  //   [0] header: V=2 P=0 FMT=15 PT=206 length=(4 + 4 + (ssrcs*4)) / 4 - 1
-  //   [1] sender_ssrc
-  //   [2] media_ssrc
-  //   [3] unique_id ("REMB")
-  //   [4] ssrc_count(1B)=0, 3B reservados, 18 bits mantisa, 6 bits exponente
-  memset(packet, 0, (size_t)len);
+  // Estructura RFC 4585 / draft-alvestrand-rmcat-remb-03 (24 bytes = 6 palabras de 32 bits):
+  //   [0..3]   V=2, P=0, FMT=15, PT=206 (PSFB), length=5 ((24 / 4) - 1)
+  //   [4..7]   SSRC of packet sender
+  //   [8..11]  SSRC of media source (siempre 0 segun la especificacion REMB)
+  //   [12..15] Unique identifier "REMB"
+  //   [16]     Num SSRC = 1
+  //   [17..19] BR Exp (6 bits MSB) | BR Mantissa (18 bits LSB)
+  //   [20..23] SSRC feedback 0 = media_ssrc (big-endian)
+  memset(packet, 0, 24);
 
-  const uint32_t length_words = (4 + 4 + 4) / 4 - 1;   // sender + media + FCI (4 words) -> length=3
-  packet[0] = (uint8_t)((2u << 6) | (15u & 0x1F));      // V=2, FMT=15
+  const uint32_t length_words = 5u;                     // 24 bytes -> (24 / 4) - 1 = 5
+  packet[0] = (uint8_t)((2u << 6) | (15u & 0x1Fu));     // V=2, FMT=15
   packet[1] = (uint8_t)RTCP_PSFB;                       // 206
   packet[2] = (uint8_t)(length_words >> 8);
-  packet[3] = (uint8_t)(length_words & 0xFF);
+  packet[3] = (uint8_t)(length_words & 0xFFu);
 
   const uint32_t ssrc_be = htonl(sender_ssrc);
   memcpy(packet + 4, &ssrc_be, 4);
-  const uint32_t media_be = htonl(media_ssrc);
-  memcpy(packet + 8, &media_be, 4);
+  // Bytes 8..11 deben ser 0 en REMB (media source SSRC va en el bloque feedback 20..23).
   memcpy(packet + 12, "REMB", 4);
 
-  // Codificar el bitrate en mantisa/exponente de 18 bits (mantisa 0..0x3FFFF, exponente 0..63).
-  // Se busca el exponente minimo para el que mantisa <= 0x3FFFF.
+  // Codificar el bitrate en 6 bits de exponente (MSB) + 18 bits de mantisa (LSB).
   uint64_t br = bitrate_bps;
   uint32_t exponent = 0;
-  while (br > 0x3FFFFu && exponent < 63) {
+  while (br > 0x3FFFFu && exponent < 63u) {
     br >>= 1;
     ++exponent;
   }
   if (br > 0x3FFFFu)
     br = 0x3FFFFu;
   const uint32_t mantissa = (uint32_t)br;
-  const uint32_t b1 = (uint8_t)0;                       // num_ssrc = 0
-  const uint32_t br_bits = (mantissa << 6) | exponent;  // 24 bits
-  packet[16] = 0;
-  packet[17] = (uint8_t)(br_bits >> 16);
-  packet[18] = (uint8_t)(br_bits >> 8);
-  packet[19] = (uint8_t)(br_bits & 0xFF);
+  const uint32_t br_bits = ((exponent & 0x3Fu) << 18) | (mantissa & 0x3FFFFu);
+  packet[16] = 1u;                                      // num_ssrc = 1
+  packet[17] = (uint8_t)((br_bits >> 16) & 0xFFu);
+  packet[18] = (uint8_t)((br_bits >> 8) & 0xFFu);
+  packet[19] = (uint8_t)(br_bits & 0xFFu);
+
+  const uint32_t media_be = htonl(media_ssrc);
+  memcpy(packet + 20, &media_be, 4);
 
   return 24;
 }

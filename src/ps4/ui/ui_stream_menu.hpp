@@ -17,6 +17,7 @@
 #include "ui_canvas.hpp"
 #include "ui_font.hpp"
 #include "ui_pad_icons.hpp"
+#include "../gyro_aim.hpp"
 
 #include <array>
 #include <cstdint>
@@ -46,33 +47,24 @@ enum class TouchpadGestureMode : int {
     Count       = 4,
 };
 
-enum class SessionLimitPreset : int {
-    Auto  = 0,  // 1h Free / 6h Performance-Priority / 8h Ultimate
-    Min30 = 1,
-    Hour1 = 2,
-    Hour2 = 3,
-    Hour4 = 4,
-    Hour6 = 5,
-    Hour8 = 6,
-    Count = 7,
-};
-
 enum class StreamMenuItemId : int {
     // Pestaña General
     ResumeGame = 0,
     OpenKeyboard,
+    ToggleMic,
     ToggleHud,
     Sharpness,
-    RequestKeyframe,
-    SessionLimit,
     BackToCatalog,
     EndSession,
 
-    // Pestaña Controles
+    // Pestaña Controles (v1.26.9: + 3 controles rápidos de giroscopio)
     TouchpadMode,
     TouchpadGesture,
-    InputDevice,
-    InputChannelInfo,
+    RumbleEnabled,
+    StickDeadzone,
+    GyroEnabled,
+    GyroSensitivity,
+    GyroOutputMode,
 
     // Pestaña Atajos (v1.23.1: combinaciones especiales para Steam y Ubisoft Connect)
     ShortcutSteamKeyboard,
@@ -88,15 +80,24 @@ enum class StreamMenuCommandKind : int {
     None = 0,
     ResumeGame,
     OpenKeyboard,
+    ToggleMic,
     ToggleHud,
     AdjustSharpness,
-    RequestKeyframe,
-    AdjustSessionLimit,
     BackToCatalog,
     EndSession,
     AdjustTouchpadMode,
     AdjustTouchpadGesture,
-    AdjustInputDevice,
+    ToggleRumble,
+    AdjustStickDeadzone,
+    SetSharpness,
+    SetTouchpadMode,
+    SetTouchpadGesture,
+    SetStickDeadzone,
+    ToggleGyro,
+    AdjustGyroSensitivity,
+    SetGyroSensitivity,
+    AdjustGyroOutputMode,
+    SetGyroOutputMode,
     TriggerSteamKeyboard,
     TriggerSteamGuide,
     TriggerSteamOverlay,
@@ -106,7 +107,8 @@ enum class StreamMenuCommandKind : int {
 
 struct StreamMenuCommand {
     StreamMenuCommandKind kind = StreamMenuCommandKind::None;
-    int direction = 0;  // -1 o +1 para ajustes
+    int direction = 0;  // -1 o +1 para ajustes rapidos
+    int value = 0;      // Valor exacto elegido en menu de seleccion (v1.26.8)
 };
 
 struct StreamTelemetrySnapshot {
@@ -137,16 +139,27 @@ struct StreamMenuState {
     StreamMenuTab activeTab = StreamMenuTab::General;
     int selectedItem = 0;
 
+    bool micEnabled = false;
+    bool micDeviceOpen = false;
+    int micLevelPct = 0;        // 0..100 % nivel de voz en vivo para vúmetro
+    uint32_t micRateHz = 0;     // 16000 / 48000 Hz si hardware abierto
     bool hudEnabled = false;
     int sharpnessLevel = 0;  // 0..3
-    SessionLimitPreset sessionLimitPreset = SessionLimitPreset::Auto;
     TouchpadMode touchpadMode = TouchpadMode::Gestures;
     TouchpadGestureMode touchpadGestureMode = TouchpadGestureMode::DownAndLeft;
+    bool rumbleEnabled = true;
+    int stickDeadzonePct = 12;  // 0, 5, 10, 12, 15, 20 (%)
+    bool gyroEnabled = false;
+    p4n::gyro::GyroButtonId gyroButton = p4n::gyro::GyroButtonId::L2;
+    int gyroSensitivityPct = 100;
+    p4n::gyro::GyroOutputMode gyroOutputMode = p4n::gyro::GyroOutputMode::RightStick;
     int inputDevice = 2;  // 0 = Mando, 1 = Teclado/ratón, 2 = Ambos
 
     bool keyboardOpen = false;
     bool confirmEndSession = false;  // Confirmación de doble pulsación para finalizar sesión GFN (v1.23.2)
-    std::string inputChannelLabel;  // ej. "PR-SCTP (sid=2) · DS4"
+    bool pickerOpen = false;         // Menú de selección flotante para opciones múltiples (v1.26.8)
+    StreamMenuItemId pickerItem = StreamMenuItemId::TouchpadMode;
+    int pickerSelection = 0;
     std::string appVersion;
 };
 
@@ -155,6 +168,9 @@ struct StreamMenuLayout {
     std::array<Rect, static_cast<size_t>(StreamMenuTab::Count)> tabRects{};
     std::vector<Rect> itemRects;
     std::vector<StreamMenuItemId> itemIds;
+    std::vector<Rect> pillRects;
+    Rect pickerModalRect{};
+    std::vector<Rect> pickerOptionRects;
     Rect footerRect{};
 };
 
@@ -190,17 +206,18 @@ struct TouchpadGestureTracker {
 };
 
 int InferSessionLimitMinutes(const std::string& membershipTier,
-                             bool adsRequired,
-                             SessionLimitPreset preset);
+                             bool adsRequired);
 
 std::vector<StreamMenuItemId> BuildStreamMenuTabItems(StreamMenuTab tab);
 bool StreamMenuItemIsAdjustable(StreamMenuItemId id);
+bool StreamMenuItemUsesPicker(StreamMenuItemId id);
 
 void ClampStreamMenuState(StreamMenuState& st);
 void StreamMenuMoveVertical(StreamMenuState& st, int dir);
 void StreamMenuSwitchTab(StreamMenuState& st, int dir);
 StreamMenuCommand StreamMenuMoveHorizontal(StreamMenuState& st, int dir);
 StreamMenuCommand StreamMenuActivate(StreamMenuState& st);
+bool StreamMenuCancel(StreamMenuState& st);
 
 // Calcula las dimensiones ideales del lienzo del panel lateral para el framebuffer destino.
 void ComputeStreamMenuDimensions(int fbWidth, int fbHeight,

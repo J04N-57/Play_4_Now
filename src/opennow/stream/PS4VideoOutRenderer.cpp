@@ -16,9 +16,11 @@ extern "C" int32_t sceGnmSubmitDone(void);
 
 #include <libavutil/frame.h>
 #include <libavutil/pixfmt.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <chrono>
+#include <mutex>
 #include <vector>
 
 namespace opennow {
@@ -46,9 +48,10 @@ namespace {
 // supposed to provide but cannot here because the present rate tracks the display
 // rate. Memory is not a constraint: BOOT_MEMORY reports 4608 MB of direct memory
 // and each 1080p BGRA buffer costs 7.91 MB (3.52 MB at 720p).
-// v1.14 (estilo PSBox / XCloud4): 3 buffers lineales (24 MB en 1080p) con flip HSYNC
-// no bloqueante y conversion SSE2 en 3 franjas (~4-5 ms en 1080p).
-constexpr int kNumBuffers = 3;
+// v1.25.3: 4 buffers lineales (~31,6 MB en 1080p, 32 MB alineados) con flip VSYNC
+// (mode=1) y barrera _mm_sfence() global. Con conversion SSE2 en ~1,9 ms a 1080p,
+// 4 buffers + VSYNC eliminan el parpadeo/tearing de HSYNC sin bloquear los 60 FPS.
+constexpr int kNumBuffers = 4;
 constexpr size_t kDmemAlign = 0x200000; // 2MB superpage align
 
 #ifdef __ORBIS__
@@ -59,6 +62,7 @@ static void* s_dmem_cpu_addr = nullptr;
 static void* s_framebuffers[kNumBuffers] = {};
 static int s_current_buffer_idx = 0;
 static int s_last_flip_idx = -1;
+static int s_prev_flip_idx = -1;
 static uint32_t s_consecutive_flip_fails = 0;
 static uint32_t s_presented_frames = 0;
 static uint32_t s_dropped_frames = 0;
@@ -295,6 +299,13 @@ struct HudSnapshot {
 };
 
 static std::vector<uint8_t> s_hud_overlay_pixels(260 * 90 * 4, 0);
+static std::mutex s_custom_hud_mutex;
+static std::vector<uint8_t> s_custom_hud_pixels;
+static int s_custom_hud_w = 0;
+static int s_custom_hud_h = 0;
+static int s_custom_hud_pitch = 0;
+static int s_custom_hud_pos_x = -1;
+static int s_custom_hud_pos_y = 20;
 static bool s_hud_blit_logged = false;
 static uint64_t s_hud_refresh_ms = 0;
 
@@ -348,6 +359,34 @@ static void PreRenderStatsHudBuffer(bool logEvent = false) {
 }
 
 static void DrawStatsHudOverlay(uint8_t* dst, int pitch, int width, int height) {
+    if (!dst) return;
+    // v1.25: Preferir el HUD flotante moderno pre-renderizado con Gontserrat (ui_stats_hud)
+    {
+        std::lock_guard<std::mutex> lock(s_custom_hud_mutex);
+        if (!s_custom_hud_pixels.empty() && s_custom_hud_w > 0 && s_custom_hud_h > 0 && s_custom_hud_pitch >= s_custom_hud_w * 4) {
+            const int hud_x = (s_custom_hud_pos_x >= 0) ? s_custom_hud_pos_x : std::max(0, width - s_custom_hud_w - 20);
+            const int hud_y = std::max(0, s_custom_hud_pos_y);
+            const int copy_w = std::min(s_custom_hud_w, std::max(0, width - hud_x));
+            const int copy_h = std::min(s_custom_hud_h, std::max(0, height - hud_y));
+            if (copy_w > 0 && copy_h > 0) {
+                if (!s_hud_blit_logged) {
+                    s_hud_blit_logged = true;
+                    char blitDetail[96];
+                    std::snprintf(blitDetail, sizeof(blitDetail), "custom=1 w=%d h=%d offset_x=%d offset_y=%d",
+                                  copy_w, copy_h, hud_x, hud_y);
+                    LogAppLifecycleEvent("VIDEOOUT_HUD_BLIT_OK", blitDetail);
+                }
+                const size_t copy_bytes = static_cast<size_t>(copy_w) * 4u;
+                for (int y = 0; y < copy_h; ++y) {
+                    uint8_t* dst_row = dst + static_cast<size_t>(hud_y + y) * static_cast<size_t>(pitch) + static_cast<size_t>(hud_x) * 4u;
+                    const uint8_t* src_row = s_custom_hud_pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(s_custom_hud_pitch);
+                    std::memcpy(dst_row, src_row, copy_bytes);
+                }
+                return;
+            }
+        }
+    }
+
     constexpr int hud_w = 260;
     constexpr int hud_h = 90;
     const int hud_x = width - hud_w - 20;
@@ -434,6 +473,14 @@ uint32_t PS4VideoOutRenderer::GetConsecutiveFlipFails() {
 uint32_t PS4VideoOutRenderer::GetPresentedFrames() {
 #ifdef __ORBIS__
     return s_presented_frames;
+#else
+    return 0;
+#endif
+}
+
+uint32_t PS4VideoOutRenderer::GetDroppedFrames() {
+#ifdef __ORBIS__
+    return s_dropped_frames;
 #else
     return 0;
 #endif
@@ -545,8 +592,10 @@ bool PS4VideoOutRenderer::BlitExitCardAndFlip() {
     }
 
     const uint64_t t_submit = now_us();
+    _mm_sfence();
     int rc = sceVideoOutSubmitFlip(s_video_handle, s_current_buffer_idx, 1 /* VSYNC */, NextFlipArg());
     if (rc >= 0) {
+        s_prev_flip_idx = s_last_flip_idx;
         s_last_flip_idx = s_current_buffer_idx;
         // Poll flip status to guarantee hardware scanout completion before shutdown
         OrbisVideoOutFlipStatus st{};
@@ -609,6 +658,29 @@ void PS4VideoOutRenderer::UpdateLiveStats(int fps, int decodeFps, int kbps, int 
     g_net_res_h.store(resH, std::memory_order_relaxed);
 }
 
+void PS4VideoOutRenderer::SetStatsHudBuffer(const uint8_t* bgra_pixels, int width, int height, int pitch) {
+    std::lock_guard<std::mutex> lock(s_custom_hud_mutex);
+    if (!bgra_pixels || width <= 0 || height <= 0 || pitch < width * 4) {
+        s_custom_hud_pixels.clear();
+        s_custom_hud_w = 0;
+        s_custom_hud_h = 0;
+        s_custom_hud_pitch = 0;
+        return;
+    }
+    const size_t total_bytes = static_cast<size_t>(pitch) * static_cast<size_t>(height);
+    s_custom_hud_pixels.resize(total_bytes);
+    std::memcpy(s_custom_hud_pixels.data(), bgra_pixels, total_bytes);
+    s_custom_hud_w = width;
+    s_custom_hud_h = height;
+    s_custom_hud_pitch = pitch;
+}
+
+void PS4VideoOutRenderer::SetStatsHudPosition(int offset_x, int offset_y) {
+    std::lock_guard<std::mutex> lock(s_custom_hud_mutex);
+    s_custom_hud_pos_x = offset_x;
+    s_custom_hud_pos_y = offset_y;
+}
+
 int PS4VideoOutRenderer::PickFreeBuffer() {
 #ifdef __ORBIS__
     if (s_video_handle < 0) return -1;
@@ -641,10 +713,13 @@ int PS4VideoOutRenderer::PickFreeBuffer() {
     // So two buffers remain free while pending <= 2, which is the headroom that was
     // missing with three buffers. Above 2 the accounting is no longer provable and
     // the pick is refused rather than guessed.
+    // v1.25.3: con 4 buffers y VSYNC, hasta 2 flips pendientes son demostrablemente seguros
+    // excluyendo {currently_shown, s_last_flip_idx, s_prev_flip_idx}.
     auto skip = [&](int candidate) {
         if (candidate == currently_shown) return true;
         if (candidate == s_last_flip_idx && st.numFlipPending > 0) return true;
-        if (st.numFlipPending > 1) return true; // con 3 buffers solo 1 flip pendiente
+        if (candidate == s_prev_flip_idx && st.numFlipPending > 1) return true;
+        if (st.numFlipPending > 2) return true; // con 4 buffers maximo 2 flips pendientes
         return false;
     };
 
@@ -1097,6 +1172,7 @@ void PS4VideoOutRenderer::PresentTestPattern() {
     // Pass a unique flip argument so the completion event can be identified.
     // (The previous code passed 0 here, which is why the event queue could not be
     // used to synchronise: every event looked identical.)
+    _mm_sfence();
     int rc = sceVideoOutSubmitFlip(s_video_handle, s_current_buffer_idx, 1 /* VSYNC */, NextFlipArg());
     if (rc < 0) {
         char detail[64];
@@ -1109,6 +1185,7 @@ void PS4VideoOutRenderer::PresentTestPattern() {
         LogAppLifecycleEvent("VIDEOOUT_READY", "test_pattern_visible");
     }
 
+    s_prev_flip_idx = s_last_flip_idx;
     s_last_flip_idx = s_current_buffer_idx;
     s_current_buffer_idx = (s_current_buffer_idx + 1) % kNumBuffers;
 #endif
@@ -1236,11 +1313,13 @@ bool PS4VideoOutRenderer::Present(AVFrame* frame) {
     //
     // Timeout is 20 ms, roughly one 60 Hz period: enough to catch a real flip, small
     // enough that a missed event cannot dominate the frame.
-    // v1.14: solo esperar equeue brevemente si ya hay un flip pendiente, para no anadir latencia.
+    // v1.25.3: con 4 buffers y VSYNC, 1 flip pendiente es normal entre VBLANKs y no requiere
+    // bloqueo (quedan 2 buffers libres). Solo esperamos equeue si ya hay >=2 flips en cola
+    // para drenar uno antes de escribir y limitar la latencia de visualizacion.
     if (s_flip_equeue_ready && s_last_flip_idx >= 0) {
         OrbisVideoOutFlipStatus pre_st{};
-        if (sceVideoOutGetFlipStatus(s_video_handle, &pre_st) == 0 && pre_st.numFlipPending > 0) {
-            WaitForAnyFlip(4000, "before_write");
+        if (sceVideoOutGetFlipStatus(s_video_handle, &pre_st) == 0 && pre_st.numFlipPending >= 2) {
+            WaitForAnyFlip(16000, "before_write");
         }
     }
 
@@ -1451,9 +1530,16 @@ bool PS4VideoOutRenderer::Present(AVFrame* frame) {
     // once per second so the figures reflect the current session instead of a
     // snapshot frozen at activation time.
     if (s_stats_hud_active.load(std::memory_order_acquire)) {
-        const uint64_t hud_now_ms = now_ms();
-        if (hud_now_ms - s_hud_refresh_ms >= 1000) {
-            PreRenderStatsHudBuffer(false);
+        bool hasCustomHud = false;
+        {
+            std::lock_guard<std::mutex> lock(s_custom_hud_mutex);
+            hasCustomHud = !s_custom_hud_pixels.empty() && s_custom_hud_w > 0 && s_custom_hud_h > 0;
+        }
+        if (!hasCustomHud) {
+            const uint64_t hud_now_ms = now_ms();
+            if (hud_now_ms - s_hud_refresh_ms >= 1000) {
+                PreRenderStatsHudBuffer(false);
+            }
         }
         DrawStatsHudOverlay(dst, static_cast<int>(s_pitch), s_width, s_height);
     }
@@ -1502,14 +1588,14 @@ bool PS4VideoOutRenderer::Present(AVFrame* frame) {
         s_perf_dropped_in_sample++;
         return false;
     }
-    if (s_stats_hud_active.load(std::memory_order_acquire) || s_in_game_menu_active.load(std::memory_order_acquire)) {
-        _mm_sfence();
-    }
+    // v1.25.3: barrera de escritura global (WC_GARLIC + STORE_STREAMING) antes de cada flip,
+    // garantizando que todas las escrituras SSE2 y overlays lleguen a RAM antes del VSYNC.
+    _mm_sfence();
     opennow::SetCurrentStage(10 /* STAGE_VIDEO_FLIP */);
     const uint64_t stage_flip_t0 = now_us();
-    // v1.14 (XCloud4 / PSBox): flip HSYNC (mode=2) reduce latencia de presentacion de
-    // 43->27 ms en 1080p y 33->17 ms en 720p, + sceGnmSubmitDone() para estabilidad del kernel.
-    int rc = sceVideoOutSubmitFlip(s_video_handle, s_current_buffer_idx, 2 /* HSYNC */, NextFlipArg());
+    // v1.25.3: flip VSYNC (mode=1) con 4 buffers. La conversion SSE2 en 1080p toma ~1,9 ms
+    // (holgura >14 ms en 60 Hz), eliminando el parpadeo/tearing de HSYNC sin perder 60 FPS.
+    int rc = sceVideoOutSubmitFlip(s_video_handle, s_current_buffer_idx, 1 /* VSYNC */, NextFlipArg());
     (void)sceGnmSubmitDone();
     s_stage_flip_us += now_us() - stage_flip_t0;
     const uint64_t elapsed_us = now_us() - t0_us;
@@ -1549,6 +1635,7 @@ bool PS4VideoOutRenderer::Present(AVFrame* frame) {
         }
     } else {
         s_consecutive_flip_fails = 0;
+        s_prev_flip_idx = s_last_flip_idx;
         s_last_flip_idx = s_current_buffer_idx;
         s_presented_frames++;
         s_perf_frames_in_sample++;
@@ -1750,7 +1837,9 @@ void PS4VideoOutRenderer::Shutdown() {
         s_flip_equeue = 0;
     }
     s_flip_equeue_ready = false;
+    s_current_buffer_idx = 0;
     s_last_flip_idx = -1;
+    s_prev_flip_idx = -1;
     s_in_game_menu_active.store(false, std::memory_order_release);
     s_stats_hud_active.store(false, std::memory_order_release);
     FreeDirectMemory();

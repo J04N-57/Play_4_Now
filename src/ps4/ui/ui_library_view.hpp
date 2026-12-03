@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * Play 4 Now — Vista principal de Biblioteca + Banner dinamico + Perfil (Fase 2, v1.19)
+ * Play 4 Now — Vista principal de Biblioteca estilo PSBox limpio (v1.25)
+ *
+ * Sin banner superior ni filtros invasivos:
+ *   - Fila "Seguir jugando" (ordenados por ultima partida)
+ *   - Cuadricula "Tu Biblioteca" (6 columnas con scroll vertical fluido)
+ *   - Al pulsar X sobre cualquier caratula se abre la vista dedicada de detalle.
  */
 #pragma once
 
@@ -11,28 +16,16 @@
 #include "ui_profile_menu.hpp"
 #include "ui_topbar.hpp"
 
-#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace p4n::ui {
 
-enum class LibraryFilter : int {
-    All = 0,
-    Recent = 1,
-    Favorites = 2,
-    Steam = 3,
-    Epic = 4,
-    Ubisoft = 5,
-    Other = 6,
-    Count = 7,
-};
-
 enum class LibraryFocusZone : int {
     TopBar = 0,
-    Filters = 1,
-    Cards = 2,
+    RecentRow = 1,
+    LibraryGrid = 2,
     ProfileMenu = 3,
 };
 
@@ -62,13 +55,14 @@ struct LibraryViewState {
     std::string recoverableTitle;
     std::string appVersion;
 
-    LibraryFocusZone focusZone = LibraryFocusZone::Cards;
+    LibraryFocusZone focusZone = LibraryFocusZone::LibraryGrid;
     int topBarSelection = 0;
-    LibraryFilter activeFilter = LibraryFilter::All;
-    int filterCursor = 0;
 
-    int selectedCard = 0;
-    int scrollOffset = 0;
+    int recentSelected = 0;
+    int recentScroll = 0;
+
+    int gridSelected = 0;
+    int gridScrollRow = 0;
 
     bool profileMenuOpen = false;
     int profileSelection = 0;
@@ -76,13 +70,12 @@ struct LibraryViewState {
 
 struct LibraryLayout {
     TopBarLayout topBar{};
-    Rect heroRect{};
-    Rect playButtonRect{};
     Rect resumePillRect{};
-    std::array<Rect, static_cast<size_t>(LibraryFilter::Count)> filterRects{};
-    Rect cardsRowRect{};
-    std::vector<Rect> visibleCardRects;
-    std::vector<int> visibleCardIndices;
+    std::vector<Rect> recentCardRects;
+    std::vector<int> recentCardIndices;
+    std::vector<Rect> gridCardRects;
+    std::vector<int> gridCardIndices;
+    Rect emptyCtaRect{};
     Rect profilePanelRect{};
     std::vector<Rect> profileItemRects;
     std::vector<ProfileAction> profileItemActions;
@@ -92,6 +85,7 @@ struct LibraryLayout {
 enum class LibraryCommandKind : int {
     None = 0,
     OpenTab,
+    OpenGameDetail,
     LaunchGame,
     ResumeActiveSession,
     OpenLogin,
@@ -99,7 +93,6 @@ enum class LibraryCommandKind : int {
     ToggleFavorite,
     OpenSearch,
     ProfileMenuAction,
-    FilterChanged,
 };
 
 struct LibraryCommand {
@@ -110,28 +103,35 @@ struct LibraryCommand {
 };
 
 inline constexpr int kLibraryVisibleCards = 7;
+inline constexpr int kLibraryGridCols = 7;
+inline constexpr int kLibraryGridVisibleRows = 2;
 
-void ClampLibraryState(LibraryViewState& st, int gameCount);
-const char* LibraryFilterLabel(LibraryFilter filter, int language);
+void ClampLibraryState(LibraryViewState& st, int recentCount, int allCount);
+int LibraryFocusedCatalogIndex(const LibraryViewState& st,
+                               const std::vector<LibraryGameItem>& recentGames,
+                               const std::vector<LibraryGameItem>& allGames);
 
-LibraryCommand LibraryMoveHorizontal(LibraryViewState& st, int gameCount, int dir);
-LibraryCommand LibraryMoveVertical(LibraryViewState& st, int gameCount, int dir);
-LibraryCommand LibraryActivate(LibraryViewState& st, const std::vector<LibraryGameItem>& games);
+LibraryCommand LibraryMoveHorizontal(LibraryViewState& st, int recentCount, int allCount, int dir);
+LibraryCommand LibraryMoveVertical(LibraryViewState& st, int recentCount, int allCount, int dir);
+LibraryCommand LibraryActivate(LibraryViewState& st,
+                               const std::vector<LibraryGameItem>& recentGames,
+                               const std::vector<LibraryGameItem>& allGames);
 bool LibraryCancel(LibraryViewState& st);
-LibraryCommand LibraryCycleFilter(LibraryViewState& st, int gameCount, int dir);
 void LibraryToggleProfileMenu(LibraryViewState& st);
 
 LibraryLayout DrawLibraryView(Canvas& canvas,
                               const FontRenderer& font,
                               const LibraryViewState& st,
-                              const std::vector<LibraryGameItem>& games,
+                              const std::vector<LibraryGameItem>& recentGames,
+                              const std::vector<LibraryGameItem>& allGames,
                               UiImageCache* imageCache,
                               const RgbaImage* brandLogo,
                               uint32_t nowMs);
 
 LibraryCommand LibraryHandleClick(LibraryViewState& st,
                                   const LibraryLayout& layout,
-                                  const std::vector<LibraryGameItem>& games,
+                                  const std::vector<LibraryGameItem>& recentGames,
+                                  const std::vector<LibraryGameItem>& allGames,
                                   int x, int y);
 
 }  // namespace p4n::ui

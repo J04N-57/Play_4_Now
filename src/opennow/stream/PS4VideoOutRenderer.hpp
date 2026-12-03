@@ -36,6 +36,7 @@ public:
     static void ClearFullRecreate();
     static uint32_t GetConsecutiveFlipFails();
     static uint32_t GetPresentedFrames();
+    static uint32_t GetDroppedFrames();
     // Tamano REAL del framebuffer registrado en VideoOut (v4.25).
     //
     // Existe para la traza detallada: sin esto, la fila por frame no puede decir si hubo escalado en
@@ -56,6 +57,8 @@ public:
     static bool IsStatsHudActive();
     static void ToggleStatsHud();
     static void UpdateLiveStats(int fps, int decodeFps, int kbps, int rtt, int resW, int resH);
+    static void SetStatsHudBuffer(const uint8_t* bgra_pixels, int width, int height, int pitch);
+    static void SetStatsHudPosition(int offset_x, int offset_y);
 
     ~PS4VideoOutRenderer() override;
     void draw(NVGcontext*, int, int, AVFrame*, int) override;

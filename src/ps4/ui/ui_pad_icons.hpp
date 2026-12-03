@@ -9,6 +9,7 @@
 #include "ui_font.hpp"
 
 #include <cstddef>
+#include <string>
 
 namespace p4n::ui {
 
@@ -38,6 +39,17 @@ enum class NavIcon {
     Keyboard,
 };
 
+enum class StoreLogo {
+    Unknown = 0,
+    Steam,
+    Epic,
+    Ubisoft,
+    Xbox,
+    Gog,
+    Ea,
+    BattleNet,
+};
+
 inline constexpr uint8_t kUiControlGamepad       = 0x01u;
 inline constexpr uint8_t kUiControlKeyboardMouse = 0x02u;
 
@@ -50,6 +62,9 @@ int DrawPadGlyph(Canvas& canvas, const FontRenderer& font, int x, int centerY,
                  int size, PadGlyph glyph);
 
 void DrawNavIcon(Canvas& canvas, Rect bounds, NavIcon icon, Rgba color);
+
+StoreLogo ParseStoreLogo(const std::string& store);
+void DrawStoreLogo(Canvas& canvas, Rect bounds, StoreLogo logo, Rgba color);
 
 void DrawFooterHints(Canvas& canvas, const FontRenderer& font, Rect barRect,
                      const FooterHint* hints, size_t count, const char* rightStatus = nullptr);

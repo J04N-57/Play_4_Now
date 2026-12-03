@@ -57,6 +57,7 @@ add_library(gfn_client_ps4 STATIC
     "${OPENNOW_DIR}/WebSocketClient_ps4.cpp"
     "${OPENNOW_DIR}/signaling_client.cpp"
     "${OPENNOW_DIR}/stream/audio/AudioPipeline_ps4.cpp"
+    "${OPENNOW_DIR}/stream/audio/AudioInputPipeline_ps4.cpp"
     "${OPENNOW_DIR}/stream/ffmpeg/FFmpegVideoDecoder.cpp"
     "${OPENNOW_DIR}/stream/ffmpeg/AVFrameHolder.cpp"
     "${OPENNOW_DIR}/stream/SDLVideoRenderer.cpp"
@@ -85,3 +86,4 @@ target_include_directories(gfn_client_ps4 PUBLIC
     "${NATIVE_DEPS}/include"
 )
 target_compile_definitions(gfn_client_ps4 PRIVATE __ORBIS__=1)
+

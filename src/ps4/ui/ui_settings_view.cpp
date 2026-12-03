@@ -25,7 +25,14 @@ const char* SettingItemTitle(SettingItemId id, int language) {
     case SettingItemId::InputDevice:    return en ? "Input Device" : "Dispositivo de entrada";
     case SettingItemId::RememberLogin:  return en ? "Keep Me Signed In" : "Mantener sesión iniciada";
     case SettingItemId::AccountLogin:   return en ? "GeForce NOW Account" : "Cuenta de GeForce NOW";
-    case SettingItemId::AboutApp:       return en ? "About Play 4 Now" : "Información de Play 4 Now";
+    case SettingItemId::AboutApp:             return en ? "About Play 4 Now" : "Información de Play 4 Now";
+    case SettingItemId::GyroEnabled:          return en ? "DualShock 4 Gyro Aim" : "Apuntado por giroscopio";
+    case SettingItemId::GyroActivationButton: return en ? "Hold Button to Aim" : "Botón de activación (mantener)";
+    case SettingItemId::GyroOutputMode:       return en ? "Gyro Output Mode" : "Modo de salida";
+    case SettingItemId::GyroSensitivity:      return en ? "Gyro Sensitivity" : "Sensibilidad del giroscopio";
+    case SettingItemId::GyroAcceleration:     return en ? "Stick Response Curve" : "Curva de respuesta (stick)";
+    case SettingItemId::GyroAxisMode:         return en ? "Horizontal Axis & Y Invert" : "Eje horizontal / Eje Y";
+    case SettingItemId::GyroCalibrate:        return en ? "Calibrate Gyro Sensor" : "Calibrar giroscopio";
     default: return "";
     }
 }
@@ -43,8 +50,8 @@ const char* SettingItemDescription(SettingItemId id, int language) {
         return en ? "Safe 25–35 Mbps window tuned for GeForce NOW congestion control."
                   : "Ventana segura 25–35 Mbps ajustada al control de congestión de GFN.";
     case SettingItemId::ImageQuality:
-        return en ? "Original prioritizes sharpness; Adaptive balances motion and packet loss."
-                  : "Original prioriza nitidez; Adaptive equilibra movimiento y pérdida de red.";
+        return en ? "Original locks resolution (DRC off); Clarity/Adaptive allow dynamic network scaling."
+                  : "Original bloquea resolución fija (sin DRC); Clarity/Adaptive permiten ajuste por red.";
     case SettingItemId::Decoder:
         return en ? "Auto selects PS4 hardware Videodec2 and falls back to FFmpeg if needed."
                   : "Auto elige Videodec2 por hardware de PS4 con respaldo automático a FFmpeg.";
@@ -78,6 +85,27 @@ const char* SettingItemDescription(SettingItemId id, int language) {
     case SettingItemId::AboutApp:
         return en ? "Play 4 Now architecture, version and open-source credits."
                   : "Información técnica de Play 4 Now, versión y créditos.";
+    case SettingItemId::GyroEnabled:
+        return en ? "Uses the DualShock 4 motion sensor for fine aiming while holding the trigger."
+                  : "Usa el sensor de movimiento del DualShock 4 para afinar la mira al apuntar.";
+    case SettingItemId::GyroActivationButton:
+        return en ? "Press X to listen and bind any DS4 button/trigger (hold-only, default L2)."
+                  : "Pulsa X para escuchar y asignar cualquier botón/gatillo (solo mantener, L2 defecto).";
+    case SettingItemId::GyroOutputMode:
+        return en ? "Right Stick works in 100% of games (keeps aim assist); Mouse gives raw 1:1."
+                  : "Joystick derecho funciona en todos los juegos; Ratón ofrece respuesta directa 1:1.";
+    case SettingItemId::GyroSensitivity:
+        return en ? "Base angular speed multiplier (20% to 300%, default 100%)."
+                  : "Multiplicador base de velocidad de giro (20% a 300%, por defecto 100%).";
+    case SettingItemId::GyroAcceleration:
+        return en ? "Matches the game's stick deadzone & curve (Smooth/ADS feel fluid like PSBox)."
+                  : "Compensa la zona muerta y curva del juego (Suave/ADS ofrece respuesta fluida).";
+    case SettingItemId::GyroAxisMode:
+        return en ? "Choose Yaw+Roll natural aiming, flat Yaw, wheel Roll, and optional Y inversion."
+                  : "Elige Combinado (natural), Yaw plano o Roll tipo volante, con inversión Y opcional.";
+    case SettingItemId::GyroCalibrate:
+        return en ? "Place the DualShock 4 still on a flat surface for 1.5 s to cancel sensor drift."
+                  : "Deja el DualShock 4 quieto sobre una mesa 1,5 s para anular la deriva del sensor.";
     default: return "";
     }
 }
@@ -100,8 +128,8 @@ std::string FormatSettingValue(SettingItemId id, const SettingsValues& v, bool s
         std::snprintf(buf, sizeof(buf), "%d Mbps", v.bitrate);
         return buf;
     case SettingItemId::ImageQuality: {
-        static const char* const kEs[3] = {"Original (Máx. nitidez)", "Clarity (Suavizado)", "Adaptive (Equilibrio)"};
-        static const char* const kEn[3] = {"Original (Max Sharpness)", "Clarity (Balanced)", "Adaptive (Smoothness)"};
+        static const char* const kEs[3] = {"Original (Fijo, sin DRC)", "Clarity (DRC suave)", "Adaptive (DRC red)"};
+        static const char* const kEn[3] = {"Original (Fixed, No DRC)", "Clarity (Soft DRC)", "Adaptive (Net DRC)"};
         const int q = std::clamp(v.imageQualityMode, 0, 2);
         return en ? kEn[q] : kEs[q];
     }
@@ -156,6 +184,29 @@ std::string FormatSettingValue(SettingItemId id, const SettingsValues& v, bool s
         return en ? "Sign In (QR) [X]" : "Iniciar sesión [X]";
     case SettingItemId::AboutApp:
         return en ? "Open Info [X]" : "Ver información [X]";
+    case SettingItemId::GyroEnabled:
+        return v.gyroEnabled ? (en ? "Enabled" : "Activado") : (en ? "Disabled" : "Desactivado");
+    case SettingItemId::GyroActivationButton:
+        if (v.gyroListeningButton) return en ? "Press button... [O cancel]" : "Pulsa botón... [O cancelar]";
+        return std::string(p4n::gyro::GyroButtonLabel(v.gyroButton, v.language)) + (en ? " [X]" : " [X]");
+    case SettingItemId::GyroOutputMode:
+        return p4n::gyro::GyroOutputModeLabel(v.gyroOutputMode, v.language);
+    case SettingItemId::GyroSensitivity:
+        std::snprintf(buf, sizeof(buf), "%d%%", std::clamp(v.gyroSensitivityPct, 20, 300));
+        return buf;
+    case SettingItemId::GyroAcceleration:
+        return p4n::gyro::GyroAccelModeLabel(v.gyroAccelMode, v.language);
+    case SettingItemId::GyroAxisMode:
+        return p4n::gyro::GyroAxisModeLabel(v.gyroAxisMode, v.language);
+    case SettingItemId::GyroCalibrate:
+        if (v.gyroCalibrating) {
+            std::snprintf(buf, sizeof(buf), en ? "Hold still %d%%" : "Quieto %d%%",
+                          std::clamp(v.gyroCalibProgressPct, 0, 100));
+            return buf;
+        }
+        if (v.gyroCalibResult < 0) return en ? "Moved — Retry [X]" : "Se movió — Reintentar [X]";
+        if (v.gyroCalibResult > 0 || v.gyroHasBias) return en ? "Calibrated ✓ [X]" : "Calibrado ✓ [X]";
+        return en ? "Calibrate 1.5s [X]" : "Calibrar 1,5 s [X]";
     default:
         return "";
     }
@@ -167,6 +218,7 @@ NavIcon BlockIcon(SettingsBlock b) {
     case SettingsBlock::AudioLang:       return NavIcon::Settings;
     case SettingsBlock::Network:         return NavIcon::Check;
     case SettingsBlock::ControlsAccount: return NavIcon::Profile;
+    case SettingsBlock::Gyro:            return NavIcon::Gamepad;
     default:                             return NavIcon::Settings;
     }
 }
@@ -174,28 +226,30 @@ NavIcon BlockIcon(SettingsBlock b) {
 }  // namespace
 
 const char* SettingsBlockLabel(SettingsBlock block, int language) {
-    static const char* const kEs[4] = {
-        "Vídeo y rendimiento", "Audio e idioma", "Red y región", "Controles y cuenta"
+    static const char* const kEs[5] = {
+        "Vídeo y rendimiento", "Audio e idioma", "Red y región", "Controles y cuenta", "Giroscopio (DS4)"
     };
-    static const char* const kEn[4] = {
-        "Video & Performance", "Audio & Language", "Network & Region", "Controls & Account"
+    static const char* const kEn[5] = {
+        "Video & Performance", "Audio & Language", "Network & Region", "Controls & Account", "Gyro Aiming (DS4)"
     };
     const int idx = std::clamp(static_cast<int>(block), 0, static_cast<int>(SettingsBlock::Count) - 1);
     return (language == 1) ? kEn[idx] : kEs[idx];
 }
 
 const char* SettingsBlockSubtitle(SettingsBlock block, int language) {
-    static const char* const kEs[4] = {
+    static const char* const kEs[5] = {
         "Resolución, FPS, bitrate y decodificador",
         "Idioma de menús, juegos y buffer de audio",
         "Servidores NVIDIA, RTT y velocidad",
-        "DualShock 4, sesión guardada e info"
+        "Sesión guardada, cuenta e información",
+        "Botón mantener (L2), calibración y curva"
     };
-    static const char* const kEn[4] = {
+    static const char* const kEn[5] = {
         "Resolution, FPS, bitrate & decoder",
         "Interface, game locale & audio buffer",
         "NVIDIA servers, RTT & speed test",
-        "DualShock 4, saved login & app info"
+        "Saved login, account & app info",
+        "Hold button (L2), calibration & accel"
     };
     const int idx = std::clamp(static_cast<int>(block), 0, static_cast<int>(SettingsBlock::Count) - 1);
     return (language == 1) ? kEn[idx] : kEs[idx];
@@ -230,6 +284,16 @@ std::vector<SettingItemId> BuildSettingsBlockItems(SettingsBlock block) {
             SettingItemId::AccountLogin,
             SettingItemId::AboutApp,
         };
+    case SettingsBlock::Gyro:
+        return {
+            SettingItemId::GyroEnabled,
+            SettingItemId::GyroActivationButton,
+            SettingItemId::GyroOutputMode,
+            SettingItemId::GyroSensitivity,
+            SettingItemId::GyroAcceleration,
+            SettingItemId::GyroAxisMode,
+            SettingItemId::GyroCalibrate,
+        };
     default:
         return {};
     }
@@ -248,6 +312,11 @@ bool SettingItemIsAdjustable(SettingItemId id) {
     case SettingItemId::AudioBufferMs:
     case SettingItemId::InputDevice:
     case SettingItemId::RememberLogin:
+    case SettingItemId::GyroEnabled:
+    case SettingItemId::GyroOutputMode:
+    case SettingItemId::GyroSensitivity:
+    case SettingItemId::GyroAcceleration:
+    case SettingItemId::GyroAxisMode:
         return true;
     default:
         return false;
@@ -461,8 +530,10 @@ SettingsCommand SettingsActivate(SettingsViewState& st, int regionCount) {
     switch (id) {
     case SettingItemId::Region:         cmd.kind = SettingsCommandKind::OpenRegionPicker; break;
     case SettingItemId::SpeedTest:      cmd.kind = SettingsCommandKind::StartSpeedTest; break;
-    case SettingItemId::AccountLogin:   cmd.kind = SettingsCommandKind::OpenAccountLogin; break;
-    case SettingItemId::AboutApp:       cmd.kind = SettingsCommandKind::OpenAbout; break;
+    case SettingItemId::AccountLogin:         cmd.kind = SettingsCommandKind::OpenAccountLogin; break;
+    case SettingItemId::AboutApp:             cmd.kind = SettingsCommandKind::OpenAbout; break;
+    case SettingItemId::GyroActivationButton: cmd.kind = SettingsCommandKind::StartGyroButtonListen; break;
+    case SettingItemId::GyroCalibrate:        cmd.kind = SettingsCommandKind::StartGyroCalibration; break;
     default: break;
     }
     return cmd;
@@ -550,12 +621,16 @@ SettingsLayout DrawSettingsView(Canvas& canvas,
                              : "Elige un bloque para ajustar vídeo, audio, red o cuenta.",
                           std::max(12, sy(15)), theme::kTextMuted);
 
-    const int blockStartY = sideTitleY + sy(78);
-    const int blockH = sy(94);
-    const int blockGap = sy(14);
+    const int saveH = sy(64);
+    const int saveTopY = layout.sidebarRect.bottom() - saveH - sy(20);
+    const int blockStartY = sideTitleY + sy(74);
+    const int blockGap = sy(11);
+    constexpr int kBlockCount = static_cast<int>(SettingsBlock::Count);
+    const int availBlocksH = std::max(200, saveTopY - blockStartY - sy(14));
+    const int blockH = std::min(sy(90), std::max(sy(60), (availBlocksH - blockGap * (kBlockCount - 1)) / kBlockCount));
     const int blockRad = std::max(8, sy(12));
-    const int blkTitlePx = std::max(15, sy(20));
-    const int blkSubPx = std::max(11, sy(14));
+    const int blkTitlePx = std::max(14, sy(19));
+    const int blkSubPx = std::max(11, sy(13));
     const int blkIconS = std::max(18, sy(24));
 
     for (int i = 0; i < static_cast<int>(SettingsBlock::Count); ++i) {
@@ -593,18 +668,18 @@ SettingsLayout DrawSettingsView(Canvas& canvas,
 
         const int tx = icX + blkIconS + sx(16);
         const int tw = br.right() - tx - sx(16);
-        font.DrawTextEllipsis(canvas, tx, br.y + sy(18), tw,
+        const int btY = br.y + std::max(sy(10), (br.h - blkTitlePx - blkSubPx - sy(8)) / 2);
+        font.DrawTextEllipsis(canvas, tx, btY, tw,
                               SettingsBlockLabel(blk, st.language), blkTitlePx,
                               isActive ? theme::kTextPrimary : theme::kTextSecondary);
-        font.DrawTextEllipsis(canvas, tx, br.y + sy(50), tw,
+        font.DrawTextEllipsis(canvas, tx, btY + blkTitlePx + sy(6), tw,
                               SettingsBlockSubtitle(blk, st.language), blkSubPx,
                               isActive ? theme::kTextSecondary : theme::kTextMuted);
     }
 
     // Tarjeta de estado / botón Guardar cambios al pie de la barra lateral
-    const int saveH = sy(64);
     layout.saveBtnRect = Rect{layout.sidebarRect.x + sidePadX,
-                              layout.sidebarRect.bottom() - saveH - sy(20),
+                              saveTopY,
                               sidebarW - sidePadX * 2,
                               saveH};
     const int saveRad = std::max(10, sy(14));
@@ -670,16 +745,16 @@ SettingsLayout DrawSettingsView(Canvas& canvas,
     layout.itemIds = items;
     layout.itemRects.resize(items.size());
 
-    const int rowsTop = divY + sy(18);
-    const int rowsAvailH = layout.contentRect.bottom() - rowsTop - sy(22);
-    const int rowGap = sy(14);
+    const int rowsTop = divY + sy(16);
+    const int rowsAvailH = layout.contentRect.bottom() - rowsTop - sy(18);
     const int maxRows = std::max(1, static_cast<int>(items.size()));
-    const int rowH = std::min(sy(104), std::max(sy(68), (rowsAvailH - rowGap * (maxRows - 1)) / maxRows));
+    const int rowGap = (maxRows >= 7) ? sy(10) : sy(14);
+    const int rowH = std::min(sy(104), std::max(sy(60), (rowsAvailH - rowGap * (maxRows - 1)) / maxRows));
     const int rowRad = std::max(8, sy(12));
     const int rowW = layout.contentRect.w - cPadX * 2;
-    const int titlePx = std::max(15, sy(21));
-    const int descPx = std::max(12, sy(15));
-    const int valPx = std::max(14, sy(18));
+    const int titlePx = (maxRows >= 7) ? std::max(14, sy(19)) : std::max(15, sy(21));
+    const int descPx = (maxRows >= 7) ? std::max(11, sy(14)) : std::max(12, sy(15));
+    const int valPx = (maxRows >= 7) ? std::max(13, sy(17)) : std::max(14, sy(18));
 
     for (size_t i = 0; i < items.size(); ++i) {
         const SettingItemId id = items[i];
@@ -717,9 +792,18 @@ SettingsLayout DrawSettingsView(Canvas& canvas,
                               SettingItemDescription(id, st.language), descPx,
                               focused ? theme::kTextSecondary : theme::kTextMuted);
 
+        const bool isListeningRow = (id == SettingItemId::GyroActivationButton && vals.gyroListeningButton);
+        const bool isCalibRow = (id == SettingItemId::GyroCalibrate && vals.gyroCalibrating);
         const bool adjustable = SettingItemIsAdjustable(id);
-        canvas.FillRoundedRect(pillR, pillH / 2, focused ? theme::kBgBase : Rgba{14, 18, 24, 255});
-        canvas.DrawRoundedRectOutline(pillR, pillH / 2, 1, focused ? theme::kLime : theme::kBorderStrong);
+        const Rgba pillBg = isListeningRow ? theme::kLimeSoftFill : (focused ? theme::kBgBase : Rgba{14, 18, 24, 255});
+        const Rgba pillBrd = (isListeningRow || isCalibRow || focused) ? theme::kLime : theme::kBorderStrong;
+        canvas.FillRoundedRect(pillR, pillH / 2, pillBg);
+        if (isCalibRow) {
+            const int pct = std::clamp(vals.gyroCalibProgressPct, 0, 100);
+            const int fillW = std::max(pillH, (pillR.w * pct) / 100);
+            canvas.FillRoundedRect(Rect{pillR.x, pillR.y, std::min(pillR.w, fillW), pillR.h}, pillH / 2, theme::kLimeSoftFill);
+        }
+        canvas.DrawRoundedRectOutline(pillR, pillH / 2, (isListeningRow || isCalibRow) ? 2 : 1, pillBrd);
 
         const std::string valStr = FormatSettingValue(id, vals, st.signedIn, st.userName);
         if (adjustable) {
@@ -731,9 +815,23 @@ SettingsLayout DrawSettingsView(Canvas& canvas,
                                   pillR.w - sx(56), valStr.c_str(), valPx,
                                   focused ? theme::kLimeBright : theme::kTextPrimary, TextAlign::Center);
         } else {
+            const Rgba vCol = isListeningRow ? theme::kLimeBright : (focused ? theme::kLime : theme::kTextSecondary);
             font.DrawTextEllipsis(canvas, pillR.x + pillR.w / 2, pillR.y + (pillH - valPx) / 2,
-                                  pillR.w - sx(28), valStr.c_str(), valPx,
-                                  focused ? theme::kLime : theme::kTextSecondary, TextAlign::Center);
+                                  pillR.w - sx(28), valStr.c_str(), valPx, vCol, TextAlign::Center);
+        }
+        // Barra en vivo de estabilidad del sensor durante la calibracion (v1.26.9)
+        if (isCalibRow) {
+            const int barW = sx(180);
+            const int barH = std::max(6, sy(8));
+            const Rect mTrack{pillR.x - barW - sx(18), rr.y + (rr.h - barH) / 2, barW, barH};
+            if (mTrack.x > labelX + sx(180)) {
+                canvas.FillRoundedRect(mTrack, barH / 2, Rgba{14, 19, 25, 235});
+                canvas.DrawRoundedRectOutline(mTrack, barH / 2, 1, theme::kDivider);
+                const int mPct = std::clamp(vals.gyroLiveMotionPct, 0, 100);
+                const int mFill = std::max(barH, (mTrack.w * mPct) / 100);
+                const Rgba mCol = (mPct <= 18) ? theme::kLime : ((mPct <= 55) ? theme::kWarning : theme::kDanger);
+                canvas.FillRoundedRect(Rect{mTrack.x, mTrack.y, std::min(mTrack.w, mFill), barH}, barH / 2, mCol);
+            }
         }
     }
 

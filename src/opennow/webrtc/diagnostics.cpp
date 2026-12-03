@@ -290,6 +290,7 @@ VideoPerformanceCounters WebRtcSession::get_video_performance() const {
     result.render_us_p95 = LatencyPercentile95(render_latency_buckets_);
     result.render_us_max = render_us_max_.load(std::memory_order_relaxed);
     result.decode_queue_high_water = decoder_queue_high_water_.load(std::memory_order_relaxed);
+    result.decode_queue_drops = static_cast<uint64_t>(std::max(0, decoder_queue_drops_.load(std::memory_order_relaxed)));
     {
         std::lock_guard<std::mutex> queue_lock(decoder_queue_mutex_);
         result.decode_queue_size = decoder_queue_.size();

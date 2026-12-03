@@ -515,7 +515,10 @@ std::string BuildSessionBody(
     json_object_set_new(req, "clientVersion", json_string("30.0"));
     json_object_set_new(req, "clientPlatformName", json_string("browser"));
 
-    json_object_set_new(req, "availableSupportedControllers", json_array());
+    // v1.26.5: Declarar mando estandar conectado para habilitar soporte haptico remoto en CloudMatch.
+    json_t* supported_controllers = json_array();
+    json_array_append_new(supported_controllers, json_integer(1));
+    json_object_set_new(req, "availableSupportedControllers", supported_controllers);
     json_object_set_new(req, "sdkVersion", json_string("1.0"));
     json_object_set_new(req, "streamerVersion", json_integer(1));
     json_object_set_new(req, "useOps", json_true());
@@ -565,7 +568,8 @@ std::string BuildSessionBody(
     json_object_set_new(features, "enabledL4S", json_false());
     json_object_set_new(features, "mouseMovementFlags", json_integer(0));
     json_object_set_new(features, "trueHdr", json_false());
-    json_object_set_new(features, "supportedHidDevices", json_integer(0));
+    // v1.26.5: Anunciar mascara HID compatible con a=ri.hidDeviceMask:4 de la oferta NVST.
+    json_object_set_new(features, "supportedHidDevices", json_integer(4));
     json_object_set_new(features, "profile", json_integer(0));
     json_object_set_new(features, "fallbackToLogicalResolution", json_false());
     json_object_set_new(features, "hidDevices", json_null());
@@ -582,7 +586,12 @@ std::string BuildSessionBody(
     json_object_set_new(features, "maxBitrateKbps", json_integer(effectiveBitrateKbps));
     json_object_set_new(features, "codec", json_integer(1));
     json_object_set_new(features, "vsync", json_false());
-    json_object_set_new(features, "dynamicStreamingMode", json_integer(1));
+    const bool is_original_quality =
+        stream_settings.image_quality_mode.empty() ||
+        stream_settings.image_quality_mode == "Original" ||
+        stream_settings.image_quality_mode == "original";
+    json_object_set_new(features, "dynamicStreamingMode",
+                        json_integer(is_original_quality ? 0 : 1));
     json_object_set_new(features, "audioChannelCount", json_integer(2));
     json_object_set_new(req, "requestedStreamingFeatures", features);
 
@@ -685,3 +694,4 @@ int ParseSessionStatus(json_t* status)
 
 } // namespace gfn::cloud_session
 } // namespace opennow
+

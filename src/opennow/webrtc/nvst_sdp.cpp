@@ -39,7 +39,7 @@ std::string BuildNvstSdp(
     const StreamSettings& settings,
     const RiInputCapabilities& ri_caps)
 {
-    constexpr int kOfficialMinimumBitrateKbps = 4000;
+    constexpr int kOfficialMinimumBitrateKbps = 3000;
       // Capacidad REAL de presentacion de la consola (panel 1080p). Se declara al servidor para que
       // no elija 540p como tamano de referencia. Ver el comentario en la linea del viewport.
       constexpr int kClientViewportWidth = 1920;
@@ -66,16 +66,41 @@ std::string BuildNvstSdp(
         settings.bitrate_kbps > 0 ? settings.bitrate_kbps : kDefaultMaxBitrateKbps;
     const int max_bitrate = std::max(kOfficialMinimumBitrateKbps, requested_bitrate);
     const bool is_1080p = (settings.width >= 1920 || settings.height >= 1080);
-    const int target_min_bitrate = is_1080p ? 12000 : 8000;
-    const int min_bitrate = std::min(max_bitrate, std::max(kOfficialMinimumBitrateKbps, target_min_bitrate));
-    const int initial_bitrate = std::min(
-        max_bitrate, std::max(min_bitrate, std::clamp((max_bitrate * 2) / 3, 12000, 18000)));
-    const int initial_peak_bitrate = std::min(max_bitrate, initial_bitrate + 6000);
     const bool is_original_mode =
         settings.image_quality_mode.empty() ||
         settings.image_quality_mode == "Original" ||
         settings.image_quality_mode == "original";
+    // v1.26.1: separar el piso de bitrate segun el modo elegido por el usuario.
+    // - En modo Original (sin DRC): elevar el piso a 12-15 Mbps (1080p) / 8-11 Mbps (720p)
+    //   para evitar que NVIDIA caiga a ~3,9 Mbps (pixelacion H.264) sin perdida de paquetes
+    //   cuando libpeer no envia feedback TWCC.
+    // - En Clarity / Adaptive (con DRC): mantener piso flexible de 3,5 / 3,0 Mbps para
+    //   atravesar enlaces inestables o con congestion UDP sin romper keyframes.
+    const int target_min_bitrate = is_original_mode
+        ? (is_1080p
+            ? std::clamp((max_bitrate * 2) / 5, 12000, 15000)
+            : std::clamp((max_bitrate * 2) / 5, 8000, 11000))
+        : (is_1080p ? 3500 : 3000);
+    const int min_bitrate = std::min(max_bitrate, std::max(kOfficialMinimumBitrateKbps, target_min_bitrate));
+    const int target_initial = is_original_mode
+        ? (is_1080p
+            ? std::clamp((max_bitrate * 3) / 5, 14000, 18000)
+            : std::clamp((max_bitrate * 3) / 5, 10000, 14000))
+        : (is_1080p
+            ? std::clamp(max_bitrate / 2, 10000, 14000)
+            : std::clamp(max_bitrate / 2, 6000, 10000));
+    const int initial_bitrate = std::min(max_bitrate, std::max(min_bitrate, target_initial));
+    const int initial_peak_bitrate = std::min(max_bitrate, initial_bitrate + 6000);
+    // v1.25.2: En modo Original se desactiva DRC y dynamicStreamingMode (equivalente a
+    // desactivar "Ajustar a malas condiciones de red" en GFN) para evitar bajones a 720p/540p.
+    // En Clarity y Adaptive se mantiene habilitado para redes inestables.
+    const int drc_enable = is_original_mode ? 0 : 1;
     const int drc_min_bitrate_check = is_original_mode ? 0 : 1;
+    const int dynamic_streaming_mode = is_original_mode ? 0 : 3;
+    // v1.26.0: En modo Original desactivar prefilter/sharpness (0) para no acentuar bordes
+    // de compresion H.264; en Clarity/Adaptive se mantiene prefilterMode=1, sharpnessLevel=1.
+    const int prefilter_mode = is_original_mode ? 0 : 1;
+    const int sharpness_level = is_original_mode ? 0 : 1;
 
     // Registro de los parametros de CALIDAD que se envian al servidor. Sin esto no se puede saber
     // despues que se pidio ni correlacionarlo con la calidad observada en la sesion.
@@ -83,10 +108,12 @@ std::string BuildNvstSdp(
         char q[256];
         std::snprintf(q, sizeof(q),
                       "viewport=%dx%d requested=%dx%d fps=%d max_kbps=%d min_kbps=%d initial_kbps=%d "
-                      "owd=0 drc_min_chk=%d prefilter_mode=1 sharpness=1 denoise=0 quality=%s",
+                      "initial_peak_kbps=%d owd=0 drc=%d drc_min_chk=%d dsm=%d prefilter_mode=%d sharpness=%d denoise=0 quality=%s",
                       kClientViewportWidth, kClientViewportHeight,
                       settings.width, settings.height, settings.fps,
-                      max_bitrate, min_bitrate, initial_bitrate, drc_min_bitrate_check,
+                      max_bitrate, min_bitrate, initial_bitrate, initial_peak_bitrate,
+                      drc_enable, drc_min_bitrate_check, dynamic_streaming_mode,
+                      prefilter_mode, sharpness_level,
                       settings.image_quality_mode.c_str());
         opennow::LogAppLifecycleEvent("STREAM_QUALITY_PARAMS", q);
     }
@@ -99,6 +126,9 @@ std::string BuildNvstSdp(
         "a=general.icePassword:" + ice_pwd,
         "a=general.iceUserNameFragment:" + ice_ufrag,
         "a=general.dtlsFingerprint:" + fingerprint,
+        "a=general.rtcMicOnNativeBundle:1",
+        "a=runtime.hapticsState:1",
+        "a=runtime.micSrtp:1",
         "m=video 0 RTP/AVP",
         "a=msid:fbc-video-0",
         "a=vqos.fec.rateDropWindow:10",
@@ -107,9 +137,9 @@ std::string BuildNvstSdp(
         "a=vqos.fec.repairMinPercent:" + std::to_string(tuning.fec_repair_min_percent),
         "a=vqos.fec.repairPercent:" + std::to_string(tuning.fec_repair_percent),
         "a=vqos.fec.repairMaxPercent:" + std::to_string(tuning.fec_repair_max_percent),
-        "a=vqos.dynamicStreamingMode:3",
+        "a=vqos.dynamicStreamingMode:" + std::to_string(dynamic_streaming_mode),
         "a=vqos.bllFec.enable:0",
-        "a=vqos.drc.enable:1",
+        "a=vqos.drc.enable:" + std::to_string(drc_enable),
         "a=video.dx9EnableNv12:1",
         "a=video.dx9EnableHdr:1",
         "a=vqos.qpg.enable:1",
@@ -167,17 +197,35 @@ std::string BuildNvstSdp(
           // (textos, texturas), justo lo contrario de lo que buscamos.
           //
           // Si el servidor no reconoce el parametro, lo ignora sin cortar la sesion.
-          "a=video.prefilterParams.prefilterMode:1",
+          "a=video.prefilterParams.prefilterMode:" + std::to_string(prefilter_mode),
         "a=video.prefilterParams.prefilterModel:0",
         "a=video.prefilterParams.denoiseLevel:0",
-        "a=video.prefilterParams.sharpnessLevel:1",
+        "a=video.prefilterParams.sharpnessLevel:" + std::to_string(sharpness_level),
         "m=audio 0 RTP/AVP",
         "a=msid:audio",
         "m=mic 0 RTP/AVP",
         "a=msid:mic",
-        "a=rtpmap:0 PCMU/8000",
-        "m=application 0 RTP/AVP",
+        "a=mic.numChannels:1",
+        "a=mic.samplesPerSecond:48000",
+        "a=mic.channelMask:4",
+        "a=mic.version:0",
+        "a=mic.micSetupResultSuccess:1",
+        "a=mic.frameSize:" + std::to_string(ri_caps.mic_frame_size_ms),
+        "a=mic.bitrate:" + std::to_string(ri_caps.mic_bitrate),
+        "a=mic.enablePacketizer:0",
+        "a=mic.numOfPacketToRetransmit:0",
+        "a=mic.useOpusInBandFec:0",
+        "a=mic.packetLossRate:10",
+        "a=mic.micMetadataEnabled:0",
+        "a=mic.micSsrcConfig.senderSsrc:" + std::to_string(ri_caps.mic_sender_ssrc),
+        "a=mic.micSsrcConfig.receiverSsrc:" + std::to_string(ri_caps.mic_sender_ssrc),
+        "a=mic.opusEncoderMode:" + std::to_string(ri_caps.mic_opus_encoder_mode),
+        "m=application 0 udp",
         "a=msid:input_1",
+        "a=ri.protocol:0",
+        "a=ri.usePartiallyReliableUdpChannel:0",
+        "a=ri.timestampsEnabled:1",
+        "a=ri.useMultipleGamepads:1",
         "a=ri.partialReliableThresholdMs:" + std::to_string(ri_caps.partial_reliable_threshold_ms),
         "a=ri.hidDeviceMask:" + std::to_string(ri_caps.hid_device_mask),
         "a=ri.enablePartiallyReliableTransferGamepad:" +

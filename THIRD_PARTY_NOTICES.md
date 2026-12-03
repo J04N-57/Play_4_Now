@@ -1,23 +1,38 @@
-# Licencia, Créditos y Atribuciones de Terceros — Play 4 Now
+# Third-Party Notices & Open-Source Attributions — Play 4 Now (v1.27)
 
-**Play 4 Now** es un proyecto homebrew independiente, sin afiliación, respaldo ni patrocinio de NVIDIA Corporation ni de Sony Interactive Entertainment. Se distribuye bajo la **GNU General Public License v3.0 (`GPL-3.0-only`)** — consulta el texto completo en `LICENSE` en la raíz del repositorio.
+Play 4 Now is distributed under the **GNU General Public License v3.0 (`GPL-3.0-only`)**.  
+This project is an independent homebrew client for PlayStation 4 and is not affiliated with, endorsed by, or sponsored by NVIDIA Corporation or Sony Interactive Entertainment.
 
-## Proyectos base y referencias directas
+## Upstream Projects & Direct References
 
-- **OpenCloudGaming / OpenNOW (`src/opennow/`) y AJ-GeforceNow-PS4 (`AJfiles`)** — Licencia **MIT**, Copyright (c) 2026 OpenCloudGaming / contribuidores de AJ-GeforceNow-PS4. Base original del cliente de GeForce NOW para PlayStation 4 (autenticación, catálogo GraphQL, negociación CloudMatch, sesiones WebRTC y estructura inicial del proyecto). Se conserva el aviso original intacto en `src/opennow/LICENSE`.
-- **PSBox Cloud Gaming** (<https://github.com/RafaelNGP/psbox-cloud-gaming>) — Copyright (C) 2026 RafaelNGP (`GPL-3.0-or-later`). Referencia visual y modular de la interfaz en RAM (estética oscura mate, lienzo RGBA y glifos de DualShock 4), decodificación por hardware con `libSceVideodec2`, escalador/conversor SSE2 NV12 (`src/display/display_ps4.cpp`), correcciones de reloj y sistema en PS4 (`clock_gettime`/`sysconf` en `src/platform/ps4/platform_ps4.cpp`), `sceGnmSubmitDone()` y capa de compatibilidad ABI de `pthread` (`src/platform/ps4/pthread_abi_ps4.c`).
-- **XCloud4** (<https://github.com/asp11edgr/XCloud4>) — Copyright (C) asp11edgr (`GPL-3.0-only`). Origen de la corrección ABI de `pthread_once` / `pthread_mutexattr` (`src/streaming/rtc_pthread.c`), parser H.264 SPS (`src/opennow/stream/stream_sps.c` y `stream_sps.h`, originalmente `src/video/stream_sps.c`), conversión SSE2 paralela en franjas, presentación `FLIP_HSYNC` sobre `libSceVideoOut`, control de `NACK` con límite/cubo de tokens, estimador `REMB` estable, cola amplia de *Access Units* y ajuste de búferes UDP.
+1. **OpenCloudGaming / OpenNOW & AJ-GeforceNow-PS4 (AJfiles)**
+   * **License:** MIT License (`src/opennow/LICENSE`)
+   * **Usage:** Original GeForce NOW client foundation for PS4, authentication flow, GraphQL catalog client, CloudMatch session protocol and WebRTC session scaffolding.
 
-## Herramientas y bibliotecas de terceros
+2. **PSBox Cloud Gaming (RafaelNGP)**
+   * **Repository:** https://github.com/RafaelNGP/psbox-cloud-gaming
+   * **License:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
+   * **Usage:** Visual and modular RAM UI reference, `libSceVideodec2` hardware decoding patterns, SSE2 NV12 color conversion/scaling reference, PS4 clock/pthread ABI fixes, `sceGnmSubmitDone()`, RTP hold pacing formulas, and DualShock 4 *Player Space* + closed-loop SO(3) gyro aiming algorithm adapted in `src/ps4/gyro_aim.{hpp,cpp}` (from `src/input/gyro.{h,cpp}`).
 
-Las dependencias incluidas en `src/third_party/` y `src/opennow/` conservan sus respectivas licencias y avisos originales dentro de sus directorios:
+3. **XCloud4 (asp11edgr)**
+   * **Repository:** https://github.com/asp11edgr/XCloud4
+   * **License:** GNU General Public License v3.0 (`GPL-3.0-only`)
+   * **Usage:** `pthread_once`/`pthread_mutexattr` ABI shims, H.264 SPS parser (`src/opennow/stream/stream_sps.{h,c}`), striped SSE2 NV12 conversion, VideoOut presentation synchronization, NACK token-bucket control, REMB estimation and UDP socket tuning.
 
-- **OpenOrbis PS4 Toolchain** — Compilación, bibliotecas del sistema y empaquetado `.pkg` para PlayStation 4.
-- **libpeer** (MIT), **usrsctp**, **libsrtp** y **mbedTLS** — Pila WebRTC completa (ICE, DTLS, SRTP y canales de datos SCTP/PR-SCTP).
-- **FFmpeg** (`libavcodec`, `libavutil` — LGPL/GPL según compilación) — Decodificación H.264 por software de respaldo.
-- **Opus** (BSD) — Decodificación de audio en tiempo real hacia `SceAudioOut`.
-- **SDL2** (zlib) — Gestión de superficie de menús y soporte de entrada auxiliar.
-- **stb** (`stb_image` y `stb_truetype` — MIT / Dominio público) — Decodificación de portadas/banners y rasterizado tipográfico en RAM.
-- **qrcodegen** (MIT, Project Nayuki) — Generación de códigos QR para inicio de sesión y enlaces de Tienda.
-- **cJSON** y **jansson** (MIT) — Lectura y serialización JSON del protocolo y configuración.
-- **OpenGNM** (MIT) — Implementación de referencia en `src/third_party/opengnm/` (ver `src/third_party/opengnm/LICENSE`).
+## Vendored & Linked Open-Source Libraries
+
+* **OpenOrbis PS4 Toolchain** — GNU GPL / MIT / BSD components
+* **libpeer / libpeer-orbis** — MIT License (with custom PS4 SCTP, SRTP, NACK and REMB extensions)
+* **usrsctp** — BSD-3-Clause License
+* **libsrtp** — BSD-3-Clause License
+* **mbedTLS** — Apache-2.0 / GPL-2.0-or-later
+* **FFmpeg (`libavcodec`, `libavutil`)** — LGPL-2.1-or-later / GPL-2.0-or-later
+* **Opus** — BSD-3-Clause License
+* **SDL2** — zlib License
+* **stb (`stb_image`, `stb_truetype`)** — MIT / Public Domain
+* **Nayuki QR Code Generator (`qrcodegen`)** — MIT License
+* **cJSON** — MIT License
+* **Jansson** — MIT License
+* **OpenGNM** — MIT License
+* **Gontserrat Font** — SIL Open Font License 1.1 (`assets/fonts/OFL.txt`)
+* **Mozilla CA Certificate Bundle** — MPL-2.0 (`assets/misc/mozilla-ca-bundle.pem`)

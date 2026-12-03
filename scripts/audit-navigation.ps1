@@ -22,8 +22,12 @@ $aboutHdr     = Join-Path $root 'src\ps4\ui\ui_about_view.hpp'
 $accountPath  = Join-Path $root 'src\ps4\ui\ui_account_view.cpp'
 $accountHdr   = Join-Path $root 'src\ps4\ui\ui_account_view.hpp'
 $topPath      = Join-Path $root 'src\ps4\ui\ui_topbar.cpp'
+$detailPath   = Join-Path $root 'src\ps4\ui\ui_game_detail_view.cpp'
+$detailHdr    = Join-Path $root 'src\ps4\ui\ui_game_detail_view.hpp'
+$hudPath      = Join-Path $root 'src\ps4\ui\ui_stats_hud.cpp'
+$hudHdr       = Join-Path $root 'src\ps4\ui\ui_stats_hud.hpp'
 
-foreach ($req in @($mainPath, $libPath, $libHdr, $storePath, $storeHdr, $searchPath, $searchHdr, $settingsPath, $settingsHdr, $profilePath, $profileHdr, $streamMPath, $streamMHdr, $aboutPath, $aboutHdr, $accountPath, $accountHdr, $topPath)) {
+foreach ($req in @($mainPath, $libPath, $libHdr, $storePath, $storeHdr, $searchPath, $searchHdr, $settingsPath, $settingsHdr, $profilePath, $profileHdr, $streamMPath, $streamMHdr, $aboutPath, $aboutHdr, $accountPath, $accountHdr, $topPath, $detailPath, $detailHdr, $hudPath, $hudHdr)) {
     if (-not (Test-Path -LiteralPath $req)) {
         Write-Host "No existe $req" -ForegroundColor Red
         exit 2
@@ -53,13 +57,17 @@ Write-Host ""
 Write-Host "  AUDITORIA DE NAVEGACION Y DIBUJADO (UI modular v1.22: + Menu lateral en partida y Touchpad)" -ForegroundColor Cyan
 Write-Host ""
 
-Check "draw() usa drawModernLibraryAndOverlay() en pages 0, 1, 3, 4, 6 y 8 (v1.24)" `
-      ($mainCode -match 'if\(sdlAvailable && \(page == 0 \|\| page == 1 \|\| page == 3 \|\| page == 4 \|\| page == 6 \|\| page == 8\)\)') `
-      "falta la ruta modular de Biblioteca/Configuracion/Tienda/Perfil/Overlay/Info en draw()"
+Check "draw() usa drawModernLibraryAndOverlay() en pages 0, 1, 3, 4, 6, 8 y 10 (v1.25)" `
+      ($mainCode -match 'if\(sdlAvailable && \(page == 0 \|\| page == 1 \|\| page == 3 \|\| page == 4 \|\| page == 6 \|\| page == 8 \|\| page == 10\)\)') `
+      "falta la ruta modular de Biblioteca/Configuracion/Tienda/Perfil/Overlay/Info/Detalle en draw()"
 
-Check "drawModernLibraryAndOverlay() invoca DrawLibraryView, DrawSettingsView, DrawStoreView, DrawAccountView, DrawAboutView y DrawLaunchOverlay" `
-      (($mainCode -match 'p4n::ui::DrawLibraryView\(') -and ($mainCode -match 'p4n::ui::DrawSettingsView\(') -and ($mainCode -match 'p4n::ui::DrawStoreView\(') -and ($mainCode -match 'p4n::ui::DrawAccountView\(') -and ($mainCode -match 'p4n::ui::DrawAboutView\(') -and ($mainCode -match 'p4n::ui::DrawLaunchOverlay\(')) `
+Check "drawModernLibraryAndOverlay() invoca DrawLibraryView, DrawSettingsView, DrawStoreView, DrawAccountView, DrawAboutView, DrawGameDetailView y DrawLaunchOverlay" `
+      (($mainCode -match 'p4n::ui::DrawLibraryView\(') -and ($mainCode -match 'p4n::ui::DrawSettingsView\(') -and ($mainCode -match 'p4n::ui::DrawStoreView\(') -and ($mainCode -match 'p4n::ui::DrawAccountView\(') -and ($mainCode -match 'p4n::ui::DrawAboutView\(') -and ($mainCode -match 'p4n::ui::DrawGameDetailView\(') -and ($mainCode -match 'p4n::ui::DrawLaunchOverlay\(')) `
       "faltan llamadas a vistas modulares en drawModernLibraryAndOverlay()"
+
+Check "HUD flotante moderno Gontserrat (ui_stats_hud) y catalogo de Tienda independiente conectados (v1.25)" `
+      (($mainCode -match 'p4n::ui::DrawStatsHud\(') -and ($mainCode -match 'refreshStreamStatsHud\(') -and ($mainCode -match 'startStoreCatalogFetch\(') -and ($mainCode -match 'publishPendingStoreCatalog\(')) `
+      "falta integracion de HUD flotante v1.25 o catalogo de Tienda independiente en main.cpp"
 
 Check "transicion al stream conserva fondo del juego sin pantalla Preparando el equipo (v1.24)" `
       (($mainCode -match 'prepareStreamLaunchWallpaper\(') -and ($mainCode -match 'drawStreamWaitingWallpaper\(')) `
@@ -123,9 +131,9 @@ Check "existe el log MENU_FOCUS al mover la cruceta" ($foco -ge 2) ("apariciones
 $navLog = ([regex]::Matches($mainCode, '"MENU_NAV"')).Count
 Check "existe el log MENU_NAV al ejecutar acciones" ($navLog -ge 2) ("apariciones: {0}" -f $navLog)
 
-Check "kLibraryVisibleCards, kStoreGridCols, kSearchGridCols y kSettingsVisibleRegionRows definidas" `
-      (($libHCode -match 'kLibraryVisibleCards\s*=\s*7') -and ($libCode -match 'kLibraryVisibleCards') -and ($storeHCode -match 'kStoreGridCols\s*=\s*7') -and ($searchHCode -match 'kSearchGridCols\s*=\s*7') -and ($settingsHCode -match 'kSettingsVisibleRegionRows\s*=\s*7')) `
-      "faltan constantes de rejilla/modal"
+Check "kLibraryVisibleCards=7, kLibraryGridCols=7, kStoreGridCols=6, kStoreGridVisibleRows=3 y kSettingsVisibleRegionRows=7 definidas (v1.26.12)" `
+      (($libHCode -match 'kLibraryVisibleCards\s*=\s*7') -and ($libHCode -match 'kLibraryGridCols\s*=\s*7') -and ($libCode -match 'kLibraryVisibleCards') -and ($storeHCode -match 'kStoreGridCols\s*=\s*6') -and ($storeHCode -match 'kStoreGridVisibleRows\s*=\s*3') -and ($settingsHCode -match 'kSettingsVisibleRegionRows\s*=\s*7')) `
+      "faltan constantes de rejilla/modal v1.26.12"
 
 Write-Host ""
 if ($fail -eq 0) {

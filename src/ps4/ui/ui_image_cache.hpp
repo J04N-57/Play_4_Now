@@ -1,13 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * Play 4 Now — Cache asincrono LRU de portadas y banners (v1.20)
+ * Play 4 Now — Cache asincrono LRU de portadas y fondos (v1.25)
  *
  * - 2 hilos paralelos dedicados (1 MiB cada uno en PS4):
  *     * Hilo de portadas verticales (prioridad a las visibles)
- *     * Hilo exclusivo de banner panoramico (sin esperar cola de portadas)
+ *     * Hilo exclusivo de fondo panoramico (sin esperar cola de portadas)
  * - Pool sceHttp propio en PS4 con Keep-Alive por host (sin competir con HttpMutex).
- * - Pre-escalado exacto al tamano de tarjeta/banner para copia 1:1 en el hilo de UI.
- * - Presupuesto acotado en RAM (32 portadas + 4 banners) + ClearRamCache() antes del stream.
+ * - Cache persistente en disco dentro de /data/p4ncloud/covers:
+ *     * Miniatura binaria pre-escalada RGB565 (.t565) -> carga en <1 ms sin decodificar JPEG.
+ *     * Respaldo comprimido (.img) para cambios de resolucion 1080p <-> 720p sin re-descargar.
+ *     * Cuota maxima en disco (200 MiB) con poda LRU automatica al iniciar.
+ * - Presupuesto acotado en RAM (64 portadas biblioteca + 72 portadas tienda + 8 fondos)
+ *   + ClearRamCache() obligatorio antes del stream.
  */
 #pragma once
 
@@ -40,11 +44,9 @@ class UiImageCache {
     UiImageCache(const UiImageCache&) = delete;
     UiImageCache& operator=(const UiImageCache&) = delete;
 
-    // Si fetcher es nulo en PS4, usa el pool sceHttp dedicado con Keep-Alive.
     void Start(FetchFn fetcher, const std::string& diskCacheDir);
     void Stop();
 
-    // Fija el tamano exacto de pre-escalado en los hilos de fondo (para copia 1:1 en UI).
     void SetTargetSizes(int coverW, int coverH, int heroW, int heroH);
     void SetStoreCoverTargetSize(int storeCoverW, int storeCoverH);
 
@@ -60,6 +62,9 @@ class UiImageCache {
 
     void InjectForTest(const std::string& url, ImageSlotKind kind, RgbaImage img);
     static std::string DiskPathFor(const std::string& dir, const std::string& url, ImageSlotKind kind);
+    static std::string ThumbPathFor(const std::string& dir, const std::string& url, ImageSlotKind kind);
+    static bool SaveRgb565Thumb(const std::string& dir, const std::string& path, const RgbaImage& img);
+    static bool LoadRgb565Thumb(const std::string& path, int expectedW, int expectedH, RgbaImage& out);
 
   private:
     struct CacheEntry {
@@ -82,13 +87,15 @@ class UiImageCache {
     void WorkerLoop(ImageSlotKind kind);
     void EnqueueLocked(const std::string& url, ImageSlotKind kind, bool front);
     void EvictLruLocked(ImageSlotKind kind);
+    static void PruneDiskCache(const std::string& dir, uint64_t maxBytes);
     static std::string MakeKey(const std::string& url, ImageSlotKind kind);
 
-    static constexpr size_t kMaxRamCovers = 32;
-    static constexpr size_t kMaxRamStoreCovers = 28;
-    static constexpr size_t kMaxRamHeroes = 4;
-    static constexpr size_t kMaxPendingCovers = 28;
-    static constexpr size_t kMaxPendingHeroes = 4;
+    static constexpr size_t kMaxRamCovers = 64;
+    static constexpr size_t kMaxRamStoreCovers = 72;
+    static constexpr size_t kMaxRamHeroes = 8;
+    static constexpr size_t kMaxPendingCovers = 48;
+    static constexpr size_t kMaxPendingHeroes = 6;
+    static constexpr uint64_t kMaxDiskCacheBytes = 200ULL * 1024ULL * 1024ULL;
 
     FetchFn fetcher_;
     std::string diskDir_;
@@ -101,12 +108,12 @@ class UiImageCache {
     bool pendingHeroDispatched_ = false;
     uint64_t lruClock_ = 1;
 
-    std::atomic<int> coverTargetW_{240};
-    std::atomic<int> coverTargetH_{334};
-    std::atomic<int> storeCoverTargetW_{236};
-    std::atomic<int> storeCoverTargetH_{226};
-    std::atomic<int> heroTargetW_{960};
-    std::atomic<int> heroTargetH_{360};
+    std::atomic<int> coverTargetW_{272};
+    std::atomic<int> coverTargetH_{322};
+    std::atomic<int> storeCoverTargetW_{282};
+    std::atomic<int> storeCoverTargetH_{216};
+    std::atomic<int> heroTargetW_{1280};
+    std::atomic<int> heroTargetH_{720};
 
     std::atomic<uint64_t> revision_{0};
     std::atomic<bool> running_{false};

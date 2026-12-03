@@ -281,7 +281,8 @@ void rtp_encoder_init(RtpEncoder* rtp_encoder, MediaCodec codec, RtpOnPacket on_
     case CODEC_OPUS:
       rtp_encoder->type = PT_OPUS;
       rtp_encoder->ssrc = SSRC_OPUS;
-      rtp_encoder->timestamp_increment = CONFIG_AUDIO_DURATION * 48000 / 1000;
+      /* v1.26.7: NVIDIA negocia ptime=10 / mic.frameSize=10 (480 muestras @ 48 kHz) */
+      rtp_encoder->timestamp_increment = 480;
       rtp_encoder->encode_func = rtp_encoder_encode_generic;
       break;
     default:
@@ -843,3 +844,4 @@ int rtp_decoder_decode(RtpDecoder* rtp_decoder, const uint8_t* buf, size_t size)
 
   return rtp_decoder->decode_func(rtp_decoder, (uint8_t*)buf, size);
 }
+

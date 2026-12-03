@@ -1,12 +1,15 @@
 #include "webrtc_session.hpp"
 #include "nvst_sdp.hpp"
 #include "signaling_diagnostics.hpp"
+#include "../stream_startup_diagnostics.hpp"
 #include "stream/RemoteCandidatePolicy.hpp"
 #include "internal.hpp"
 
 #include <jansson.h>
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <set>
@@ -88,18 +91,51 @@ int ParseIntegerAttribute(const std::string& sdp, const std::string& attribute, 
     return fallback;
 }
 
+uint64_t ParseUint64Attribute(const std::string& sdp, const std::string& attribute, uint64_t fallback)
+{
+    const std::string prefix = "a=" + attribute + ":";
+    for (const auto& line : SplitSdpLines(sdp)) {
+        if (!StartsWithString(line, prefix))
+            continue;
+
+        const std::string raw = line.substr(prefix.size());
+        char* end = nullptr;
+        unsigned long long value = 0;
+        if (raw.rfind("0x", 0) == 0 || raw.rfind("0X", 0) == 0)
+            value = std::strtoull(raw.c_str() + 2, &end, 16);
+        else
+            value = std::strtoull(raw.c_str(), &end, 10);
+
+        if (end != raw.c_str())
+            return static_cast<uint64_t>(value);
+    }
+    return fallback;
+}
+
 opennow::webrtc::RiInputCapabilities ParseRiInputCapabilities(const std::string& offer_sdp)
 {
     opennow::webrtc::RiInputCapabilities caps;
     const int threshold = ParseIntegerAttribute(offer_sdp, "ri.partialReliableThresholdMs", caps.partial_reliable_threshold_ms);
     if (threshold > 0)
         caps.partial_reliable_threshold_ms = std::max(1, std::min(5000, threshold));
-    caps.hid_device_mask = static_cast<uint32_t>(ParseIntegerAttribute(
-        offer_sdp, "ri.hidDeviceMask", static_cast<int>(caps.hid_device_mask)));
-    caps.partial_reliable_gamepad_mask = static_cast<uint32_t>(ParseIntegerAttribute(
-        offer_sdp, "ri.enablePartiallyReliableTransferGamepad", static_cast<int>(caps.partial_reliable_gamepad_mask)));
-    caps.partial_reliable_hid_mask = static_cast<uint32_t>(ParseIntegerAttribute(
-        offer_sdp, "ri.enablePartiallyReliableTransferHid", static_cast<int>(caps.partial_reliable_hid_mask)));
+    caps.hid_device_mask = static_cast<uint32_t>(ParseUint64Attribute(
+        offer_sdp, "ri.hidDeviceMask", caps.hid_device_mask));
+    caps.partial_reliable_gamepad_mask = static_cast<uint32_t>(ParseUint64Attribute(
+        offer_sdp, "ri.enablePartiallyReliableTransferGamepad", caps.partial_reliable_gamepad_mask));
+    caps.partial_reliable_hid_mask = ParseUint64Attribute(
+        offer_sdp, "ri.enablePartiallyReliableTransferHid", caps.partial_reliable_hid_mask);
+    const uint64_t mic_ssrc = ParseUint64Attribute(offer_sdp, "mic.micSsrcConfig.senderSsrc", caps.mic_sender_ssrc);
+    if (mic_ssrc > 0 && mic_ssrc <= 0xffffffffull)
+        caps.mic_sender_ssrc = static_cast<uint32_t>(mic_ssrc);
+    const int mic_fs = ParseIntegerAttribute(offer_sdp, "mic.frameSize", caps.mic_frame_size_ms);
+    if (mic_fs == 10 || mic_fs == 20)
+        caps.mic_frame_size_ms = mic_fs;
+    const int mic_br = ParseIntegerAttribute(offer_sdp, "mic.bitrate", caps.mic_bitrate);
+    if (mic_br >= 8000 && mic_br <= 128000)
+        caps.mic_bitrate = mic_br;
+    const int mic_mode = ParseIntegerAttribute(offer_sdp, "mic.opusEncoderMode", caps.mic_opus_encoder_mode);
+    if (mic_mode > 0)
+        caps.mic_opus_encoder_mode = mic_mode;
     return caps;
 }
 
@@ -226,27 +262,176 @@ std::string MediaKindFromMLine(const std::string& line)
     return "";
 }
 
-std::vector<std::string> ExtractOfferMediaOrder(const std::string& offer_sdp)
+// v1.26.0: Sonda de diagnostico de audio/microfono sobre la oferta SDP de NVIDIA
+// (preparacion para captura de microfono en v1.26.1; no altera la negociacion).
+std::string SummarizeMicOfferProbe(const std::string& raw_offer_sdp, const std::string& nvst_offer_sdp)
 {
-    std::vector<std::string> order;
-    for (const auto& line : SplitSdpLines(offer_sdp)) {
-        const std::string media = MediaKindFromMLine(line);
-        if (!media.empty())
-            order.push_back(media);
+    int audio_sections = 0;
+    std::string audio_summary;
+    bool in_audio = false;
+    for (const auto& line : SplitSdpLines(raw_offer_sdp)) {
+        if (StartsWithString(line, "m=")) {
+            in_audio = StartsWithString(line, "m=audio ");
+            if (in_audio) {
+                ++audio_sections;
+                if (!audio_summary.empty()) audio_summary += " | ";
+                audio_summary += line;
+            }
+            continue;
+        }
+        if (!in_audio) continue;
+        if (line == "a=sendrecv" || line == "a=sendonly" || line == "a=recvonly" || line == "a=inactive" ||
+            StartsWithString(line, "a=mid:") || StartsWithString(line, "a=msid:") ||
+            StartsWithString(line, "a=rtpmap:")) {
+            audio_summary += ";";
+            audio_summary += line;
+        }
     }
-    return order;
+    bool nvst_has_mic = false;
+    std::string nvst_mic_lines;
+    bool in_nvst_mic = false;
+    for (const auto& line : SplitSdpLines(nvst_offer_sdp)) {
+        if (StartsWithString(line, "m=")) {
+            in_nvst_mic = StartsWithString(line, "m=mic");
+            if (in_nvst_mic) {
+                nvst_has_mic = true;
+                if (!nvst_mic_lines.empty()) nvst_mic_lines += " | ";
+                nvst_mic_lines += line;
+            }
+            continue;
+        }
+        if (in_nvst_mic && (StartsWithString(line, "a=msid:") || StartsWithString(line, "a=mic") ||
+                            StartsWithString(line, "a=audio"))) {
+            nvst_mic_lines += ";";
+            nvst_mic_lines += line;
+        }
+    }
+    std::string out = "audioSections=" + std::to_string(audio_sections) +
+                      " nvstMic=" + std::string(nvst_has_mic ? "1" : "0");
+    if (!audio_summary.empty()) {
+        if (audio_summary.size() > 260) audio_summary.resize(260);
+        out += " offerAudio=[" + audio_summary + "]";
+    }
+    if (!nvst_mic_lines.empty()) {
+        if (nvst_mic_lines.size() > 160) nvst_mic_lines.resize(160);
+        out += " nvstMicLines=[" + nvst_mic_lines + "]";
+    }
+    return out;
 }
 
-std::string ExtractOfferMid(const std::string& offer_sdp, const std::string& media)
+// v1.26.4: Sonda dedicada de haptica/control/entrada en la oferta NVST de NVIDIA
+// sin ruido de a=runtime.record* y con etiqueta de seccion (session/video/audio/mic/application).
+std::string SummarizeNvstSectionsProbe(const std::string& nvst_offer_sdp)
 {
-    bool in_media = false;
-    for (const auto& line : SplitSdpLines(offer_sdp)) {
-        if (StartsWithString(line, "m="))
-            in_media = MediaKindFromMLine(line) == media;
-        if (in_media && StartsWithString(line, "a=mid:"))
-            return line.substr(std::strlen("a=mid:"));
+    std::string out;
+    std::string cur = "session";
+    int cur_lines = 0;
+    auto flush = [&]() {
+        if (!out.empty()) out += " | ";
+        out += cur + "(" + std::to_string(cur_lines) + ")";
+    };
+    for (const auto& line : SplitSdpLines(nvst_offer_sdp)) {
+        if (StartsWithString(line, "m=")) {
+            flush();
+            cur = line;
+            if (cur.size() > 36) cur.resize(36);
+            cur_lines = 0;
+        } else {
+            ++cur_lines;
+        }
     }
-    return "";
+    flush();
+    return out;
+}
+
+void DumpOfferSdpToDisk(const char* path, const std::string& content)
+{
+    if (!path || content.empty()) return;
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return;
+    (void)std::fwrite(content.data(), 1, content.size(), f);
+    std::fclose(f);
+}
+
+std::string SummarizeInputOfferProbe(const std::string& nvst_offer_sdp)
+{
+    std::string found;
+    int count = 0;
+    std::string cur_sec = "session";
+    for (const auto& line : SplitSdpLines(nvst_offer_sdp)) {
+        if (StartsWithString(line, "m=")) {
+            const std::string mk = MediaKindFromMLine(line);
+            cur_sec = mk.empty() ? "other" : mk;
+            continue;
+        }
+        std::string lower = line;
+        for (char& ch : lower) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+        }
+        const bool interesting =
+            lower.find("haptic") != std::string::npos ||
+            lower.find("rumble") != std::string::npos ||
+            lower.find("vibrat") != std::string::npos ||
+            lower.find("forcefeedback") != std::string::npos ||
+            lower.find("gamepad") != std::string::npos ||
+            lower.find("controller") != std::string::npos ||
+            lower.find("hid") != std::string::npos ||
+            StartsWithString(line, "a=ri.");
+        if (!interesting) continue;
+        ++count;
+        if (found.size() < 1100) {
+            if (!found.empty()) found += " | ";
+            found += cur_sec + ":" + line;
+        }
+    }
+    return "lines=" + std::to_string(count) + " [" + found + "]";
+}
+
+struct OfferMediaSpec {
+    std::string media;
+    std::string mid;
+    std::string direction;
+    std::string opus_fmtp;
+    bool is_mic = false;
+};
+
+std::vector<OfferMediaSpec> ExtractOfferMediaSpecs(const std::string& offer_sdp)
+{
+    std::vector<OfferMediaSpec> specs;
+    for (const auto& line : SplitSdpLines(offer_sdp)) {
+        if (StartsWithString(line, "m=")) {
+            const std::string media = MediaKindFromMLine(line);
+            if (!media.empty()) {
+                OfferMediaSpec spec{};
+                spec.media = media;
+                specs.push_back(std::move(spec));
+            }
+            continue;
+        }
+        if (specs.empty()) continue;
+        auto& cur = specs.back();
+        if (StartsWithString(line, "a=mid:")) {
+            cur.mid = line.substr(std::strlen("a=mid:"));
+        } else if (line == "a=sendonly" || line == "a=recvonly" ||
+                   line == "a=sendrecv" || line == "a=inactive") {
+            cur.direction = line;
+        } else if (cur.media == "audio" && StartsWithString(line, "a=fmtp:111 ")) {
+            cur.opus_fmtp = line;
+        } else if (cur.media == "audio" && StartsWithString(line, "a=msid:") &&
+                   line.find("mic") != std::string::npos) {
+            cur.is_mic = true;
+        }
+    }
+    int audio_seen = 0;
+    for (auto& spec : specs) {
+        if (spec.media == "audio") {
+            if (audio_seen > 0 && (spec.direction == "a=recvonly" || spec.direction == "a=sendrecv")) {
+                spec.is_mic = true;
+            }
+            ++audio_seen;
+        }
+    }
+    return specs;
 }
 
 std::string ExtractOfferBundleGroup(const std::string& offer_sdp)
@@ -260,6 +445,7 @@ std::string ExtractOfferBundleGroup(const std::string& offer_sdp)
 
 struct SdpMediaSection {
     std::string media;
+    bool is_mic = false;
     std::vector<std::string> lines;
 };
 
@@ -272,7 +458,10 @@ std::string AlignAnswerSdpToOffer(const std::string& answer_sdp, const std::stri
 
     for (const auto& line : SplitSdpLines(answer_sdp)) {
         if (StartsWithString(line, "m=")) {
-            sections.push_back({MediaKindFromMLine(line), {line}});
+            SdpMediaSection sec{};
+            sec.media = MediaKindFromMLine(line);
+            sec.lines.push_back(line);
+            sections.push_back(std::move(sec));
             continue;
         }
 
@@ -282,10 +471,15 @@ std::string AlignAnswerSdpToOffer(const std::string& answer_sdp, const std::stri
             continue;
         }
 
-        if (sections.empty())
+        if (sections.empty()) {
             session_lines.push_back(line);
-        else
+        } else {
+            if (line == "a=mid:__p4n_mic__" ||
+                (StartsWithString(line, "a=msid:") && line.find("p4n_mic") != std::string::npos)) {
+                sections.back().is_mic = true;
+            }
             sections.back().lines.push_back(line);
+        }
     }
 
     const std::string offer_bundle = ExtractOfferBundleGroup(offer_sdp);
@@ -299,32 +493,41 @@ std::string AlignAnswerSdpToOffer(const std::string& answer_sdp, const std::stri
     if (!offer_bundle.empty() && !bundle_replaced)
         session_lines.push_back(offer_bundle);
 
-    for (auto& section : sections) {
-        const std::string offer_mid = ExtractOfferMid(offer_sdp, section.media);
-        if (offer_mid.empty())
-            continue;
-
-        bool mid_replaced = false;
-        for (auto& line : section.lines) {
-            if (StartsWithString(line, "a=mid:")) {
-                line = "a=mid:" + offer_mid;
-                mid_replaced = true;
+    const std::vector<OfferMediaSpec> offer_specs = ExtractOfferMediaSpecs(offer_sdp);
+    std::vector<SdpMediaSection> ordered;
+    std::vector<bool> used(sections.size(), false);
+    for (const auto& spec : offer_specs) {
+        int matched = -1;
+        for (size_t i = 0; i < sections.size(); ++i) {
+            if (!used[i] && sections[i].media == spec.media && sections[i].is_mic == spec.is_mic) {
+                matched = static_cast<int>(i);
                 break;
             }
         }
-        if (!mid_replaced && section.lines.size() > 1)
-            section.lines.insert(section.lines.begin() + 1, "a=mid:" + offer_mid);
-    }
-
-    std::vector<SdpMediaSection> ordered;
-    std::vector<bool> used(sections.size(), false);
-    for (const auto& media : ExtractOfferMediaOrder(offer_sdp)) {
-        for (size_t i = 0; i < sections.size(); ++i) {
-            if (!used[i] && sections[i].media == media) {
-                ordered.push_back(sections[i]);
-                used[i] = true;
-                break;
+        if (matched < 0) {
+            for (size_t i = 0; i < sections.size(); ++i) {
+                if (!used[i] && sections[i].media == spec.media) {
+                    matched = static_cast<int>(i);
+                    break;
+                }
             }
+        }
+        if (matched >= 0) {
+            used[static_cast<size_t>(matched)] = true;
+            SdpMediaSection sec = sections[static_cast<size_t>(matched)];
+            if (!spec.mid.empty()) {
+                bool mid_replaced = false;
+                for (auto& line : sec.lines) {
+                    if (StartsWithString(line, "a=mid:")) {
+                        line = "a=mid:" + spec.mid;
+                        mid_replaced = true;
+                        break;
+                    }
+                }
+                if (!mid_replaced && sec.lines.size() > 1)
+                    sec.lines.insert(sec.lines.begin() + 1, "a=mid:" + spec.mid);
+            }
+            ordered.push_back(std::move(sec));
         }
     }
     for (size_t i = 0; i < sections.size(); ++i) {
@@ -346,7 +549,9 @@ std::string AlignAnswerSdpToOffer(const std::string& answer_sdp, const std::stri
 std::string AdaptAnswerSdpToOffer(
     const std::string& answer_sdp,
     const std::string& offer_sdp,
-    const opennow::StreamSettings& settings)
+    const opennow::StreamSettings& settings,
+    uint32_t mic_ssrc = 5u,
+    int mic_ptime_ms = 10)
 {
     const int h264_payload_type = SelectOfferH264PayloadType(offer_sdp);
     const std::vector<std::string> offer_lines = SplitSdpLines(offer_sdp);
@@ -378,9 +583,30 @@ std::string AdaptAnswerSdpToOffer(
     bool video_feedback_added = false;
     bool audio_red_added = false;
 
+    const std::vector<OfferMediaSpec> offer_specs = ExtractOfferMediaSpecs(offer_sdp);
+    bool offer_has_mic_audio = false;
+    std::string offer_mic_mid;
+    std::string offer_mic_opus_fmtp;
+    for (const auto& spec : offer_specs) {
+        if (spec.media == "audio" && spec.is_mic) {
+            offer_has_mic_audio = true;
+            offer_mic_mid = spec.mid;
+            offer_mic_opus_fmtp = spec.opus_fmtp;
+            break;
+        }
+    }
+
     const std::string payload = std::to_string(h264_payload_type);
+    // v1.26.0: declarar techo b=AS + b=TIAS sin fijar x-google-min-bitrate ni
+    // x-google-start-bitrate altos, para que REMB pueda bajar hasta 3 Mbps bajo congestion.
+    const int target_max_kbps = settings.bitrate_kbps > 0 ? settings.bitrate_kbps : 35000;
+    const uint64_t target_tias_bps = static_cast<uint64_t>(target_max_kbps) * 1000ull;
 
     for (const auto& line : lines) {
+        if (!in_video && !in_audio && offer_has_mic_audio && StartsWith(line, "a=msid-semantic:")) {
+            out.push_back("a=msid-semantic: WMS p4n_mic_stream");
+            continue;
+        }
         if (StartsWith(line, "m=")) {
             in_video = StartsWith(line, "m=video");
             in_audio = StartsWith(line, "m=audio");
@@ -411,7 +637,8 @@ std::string AdaptAnswerSdpToOffer(
 
         if (in_video && StartsWith(line, "c=IN ")) {
             out.push_back(line);
-            out.push_back("b=AS:" + std::to_string(settings.bitrate_kbps));
+            out.push_back("b=AS:" + std::to_string(target_max_kbps));
+            out.push_back("b=TIAS:" + std::to_string(target_tias_bps));
             video_bitrate_added = true;
             continue;
         }
@@ -458,13 +685,49 @@ std::string AdaptAnswerSdpToOffer(
             continue;
         }
 
+        // v1.26.2: Cuando NVIDIA ofrece pista dedicada de microfono (m=audio mid:3 recvonly),
+        // la primera pista m=audio (mid:0) queda en recvonly puro (sin ssrc:6) y ssrc:6 se
+        // asigna en exclusiva a la pista ascendente de microfono.
+        if (in_audio && offer_has_mic_audio) {
+            if (StartsWith(line, "a=ssrc:"))
+                continue;
+            if (StartsWith(line, "a=sendrecv")) {
+                out.push_back("a=recvonly");
+                continue;
+            }
+        }
+
         out.push_back(line);
+    }
+
+    if (offer_has_mic_audio) {
+        const std::string ssrc_str = std::to_string(mic_ssrc != 0 ? mic_ssrc : 5u);
+        const std::string ptime_str = std::to_string(mic_ptime_ms > 0 ? mic_ptime_ms : 10);
+        out.push_back("m=audio 9 UDP/TLS/RTP/SAVPF 111");
+        out.push_back("c=IN IP4 0.0.0.0");
+        out.push_back("a=rtpmap:111 opus/48000/2");
+        out.push_back(!offer_mic_opus_fmtp.empty()
+                          ? offer_mic_opus_fmtp
+                          : "a=fmtp:111 minptime=10;useinbandfec=1");
+        out.push_back("a=ptime:" + ptime_str);
+        out.push_back("a=sendonly");
+        out.push_back("a=mid:__p4n_mic__");
+        out.push_back("a=rtcp-mux");
+        out.push_back("a=rtcp-rsize");
+        out.push_back("a=msid:p4n_mic_stream p4n_mic_track");
+        out.push_back("a=ssrc:" + ssrc_str + " cname:webrtc-opus");
+        out.push_back("a=ssrc:" + ssrc_str + " msid:p4n_mic_stream p4n_mic_track");
+        const std::string mic_det = "negotiated=1 mid=" +
+            (offer_mic_mid.empty() ? std::string("?") : offer_mic_mid) +
+            " ssrc=" + ssrc_str + " ptime=" + ptime_str + " pt=111";
+        opennow::LogAppLifecycleEvent("MIC_SDP_ANSWER", mic_det.c_str());
     }
 
     if (!video_bitrate_added) {
         for (size_t i = 0; i < out.size(); ++i) {
             if (StartsWith(out[i], "m=video")) {
-                out.insert(out.begin() + static_cast<long>(i + 1), "b=AS:" + std::to_string(settings.bitrate_kbps));
+                out.insert(out.begin() + static_cast<long>(i + 1), "b=TIAS:" + std::to_string(target_tias_bps));
+                out.insert(out.begin() + static_cast<long>(i + 1), "b=AS:" + std::to_string(target_max_kbps));
                 break;
             }
         }
@@ -736,9 +999,27 @@ void WebRtcSession::handle_signaling_message(const std::string& msg) {
                             nvst_offer && json_is_string(nvst_offer) ? json_string_value(nvst_offer) : "";
                         if (!nvst_offer_sdp.empty())
                             AppendSdpSummary("OFFER NVST SDP", nvst_offer_sdp);
+                        {
+                            const std::string mic_probe = SummarizeMicOfferProbe(raw_offer_sdp, nvst_offer_sdp);
+                            opennow::LogAppLifecycleEvent("MIC_SDP_PROBE", mic_probe.c_str());
+                            const std::string input_probe = SummarizeInputOfferProbe(nvst_offer_sdp);
+                            opennow::LogAppLifecycleEvent("INPUT_SDP_PROBE", input_probe.c_str());
+                            const std::string sec_probe = SummarizeNvstSectionsProbe(nvst_offer_sdp);
+                            opennow::LogAppLifecycleEvent("NVST_SECTIONS_PROBE", sec_probe.c_str());
+#ifdef __ORBIS__
+                            if (!nvst_offer_sdp.empty()) {
+                                DumpOfferSdpToDisk("/data/p4ncloud/nvst_offer_dump.txt", nvst_offer_sdp);
+                            }
+                            if (!raw_offer_sdp.empty()) {
+                                DumpOfferSdpToDisk("/data/p4ncloud/webrtc_offer_dump.txt", raw_offer_sdp);
+                            }
+#endif
+                        }
                         server_ice_ufrag_ = ExtractSdpValue(offer_sdp, "a=ice-ufrag:");
+                        // v1.26.5: Los atributos a=ri.* vienen en nvst_offer_sdp (40 KB), no en offer_sdp (3 KB).
+                        const std::string& ri_source_sdp = !nvst_offer_sdp.empty() ? nvst_offer_sdp : offer_sdp;
                         const opennow::webrtc::RiInputCapabilities ri_caps =
-                            ParseRiInputCapabilities(offer_sdp);
+                            ParseRiInputCapabilities(ri_source_sdp);
                         partial_reliable_threshold_ms_ = ri_caps.partial_reliable_threshold_ms;
                         const int offer_video_port = ExtractOfferMediaPort(offer_sdp, "video");
                         const int selected_h264_pt = SelectOfferH264PayloadType(offer_sdp);
@@ -761,7 +1042,13 @@ void WebRtcSession::handle_signaling_message(const std::string& msg) {
                         const char* answer_sdp = peer_connection_create_answer(pc_);
                         if (answer_sdp) {
                             AppendSdpSummary("LIBPEER RAW ANSWER SDP", answer_sdp);
-                            const std::string adapted_answer_sdp = AdaptAnswerSdpToOffer(answer_sdp, offer_sdp, settings_);
+                            // v1.26.7: Sincronizar SSRC de subida (5) e incremento RTP (10ms=480) con la oferta NVST.
+                            peer_connection_set_audio_tx_config(
+                                pc_, ri_caps.mic_sender_ssrc,
+                                static_cast<uint32_t>(ri_caps.mic_frame_size_ms * 48));
+                            const std::string adapted_answer_sdp = AdaptAnswerSdpToOffer(
+                                answer_sdp, offer_sdp, settings_,
+                                ri_caps.mic_sender_ssrc, ri_caps.mic_frame_size_ms);
                             const std::string nvst_sdp = opennow::webrtc::BuildNvstSdp(
                                 adapted_answer_sdp, settings_, ri_caps);
                             AppendSdpSummary("ADAPTED ANSWER SDP", adapted_answer_sdp);

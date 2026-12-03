@@ -34,8 +34,8 @@ typedef enum RtpSsrc {
 
   SSRC_H264 = 1,
   SSRC_PCMA = 4,
-  SSRC_PCMU = 5,
-  SSRC_OPUS = 6,
+  SSRC_PCMU = 7,
+  SSRC_OPUS = 5,
 
 } RtpSsrc;
 
@@ -175,3 +175,4 @@ void rtp_decoder_set_max_hold_ms(RtpDecoder* rtp_decoder, uint32_t max_hold_ms);
 uint32_t rtp_get_ssrc(uint8_t* packet);
 
 #endif  // RTP_H_
+

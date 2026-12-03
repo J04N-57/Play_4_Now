@@ -62,27 +62,6 @@ const char* SharpnessLabel(int level, int language) {
     }
 }
 
-const char* SessionLimitLabel(SessionLimitPreset preset, int resolvedMin, int language) {
-    const bool en = (language == 1);
-    static char autoBuf[40];
-    switch (preset) {
-    case SessionLimitPreset::Auto:
-        if (resolvedMin >= 60 && (resolvedMin % 60) == 0) {
-            std::snprintf(autoBuf, sizeof(autoBuf), en ? "Auto (%dh)" : "Auto (%d h)", resolvedMin / 60);
-        } else {
-            std::snprintf(autoBuf, sizeof(autoBuf), "Auto (%d min)", resolvedMin);
-        }
-        return autoBuf;
-    case SessionLimitPreset::Min30: return "30 min";
-    case SessionLimitPreset::Hour1: return en ? "1 hour" : "1 hora";
-    case SessionLimitPreset::Hour2: return en ? "2 hours" : "2 horas";
-    case SessionLimitPreset::Hour4: return en ? "4 hours" : "4 horas";
-    case SessionLimitPreset::Hour6: return en ? "6 hours" : "6 horas";
-    case SessionLimitPreset::Hour8: return en ? "8 hours" : "8 horas";
-    default: return "Auto";
-    }
-}
-
 const char* TouchpadModeLabel(TouchpadMode mode, int language) {
     const bool en = (language == 1);
     return (mode == TouchpadMode::Mouse)
@@ -101,12 +80,86 @@ const char* TouchpadGestureLabel(TouchpadGestureMode mode, int language) {
     }
 }
 
-const char* InputDeviceLabel(int dev, int language) {
-    const bool en = (language == 1);
-    switch (std::clamp(dev, 0, 2)) {
-    case 0: return en ? "Controller" : "Solo mando";
-    case 1: return en ? "Keyboard & Mouse" : "Teclado y ratón";
-    default: return en ? "Controller + KB/M" : "Ambos";
+constexpr std::array<int, 6> kDeadzoneValues = {0, 5, 10, 12, 15, 20};
+constexpr std::array<int, 8> kGyroSensValues = {40, 60, 80, 100, 120, 150, 200, 250};
+
+struct PickerOption {
+    int value = 0;
+    std::string label;
+};
+
+std::vector<PickerOption> BuildPickerOptions(StreamMenuItemId id, int language) {
+    std::vector<PickerOption> opts;
+    switch (id) {
+    case StreamMenuItemId::Sharpness:
+        for (int i = 0; i < 4; ++i) opts.push_back({i, SharpnessLabel(i, language)});
+        break;
+    case StreamMenuItemId::TouchpadMode:
+        opts.push_back({static_cast<int>(TouchpadMode::Gestures), TouchpadModeLabel(TouchpadMode::Gestures, language)});
+        opts.push_back({static_cast<int>(TouchpadMode::Mouse), TouchpadModeLabel(TouchpadMode::Mouse, language)});
+        break;
+    case StreamMenuItemId::TouchpadGesture:
+        for (int i = 0; i < static_cast<int>(TouchpadGestureMode::Count); ++i) {
+            opts.push_back({i, TouchpadGestureLabel(static_cast<TouchpadGestureMode>(i), language)});
+        }
+        break;
+    case StreamMenuItemId::StickDeadzone:
+        for (int pct : kDeadzoneValues) {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%d%%", pct);
+            opts.push_back({pct, buf});
+        }
+        break;
+    case StreamMenuItemId::GyroSensitivity:
+        for (int pct : kGyroSensValues) {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%d%%", pct);
+            opts.push_back({pct, buf});
+        }
+        break;
+    case StreamMenuItemId::GyroOutputMode:
+        opts.push_back({static_cast<int>(p4n::gyro::GyroOutputMode::RightStick),
+                        p4n::gyro::GyroOutputModeLabel(p4n::gyro::GyroOutputMode::RightStick, language)});
+        opts.push_back({static_cast<int>(p4n::gyro::GyroOutputMode::Mouse),
+                        p4n::gyro::GyroOutputModeLabel(p4n::gyro::GyroOutputMode::Mouse, language)});
+        break;
+    default:
+        break;
+    }
+    return opts;
+}
+
+int CurrentPickerIndex(const StreamMenuState& st, StreamMenuItemId id) {
+    switch (id) {
+    case StreamMenuItemId::Sharpness:
+        return std::clamp(st.sharpnessLevel, 0, 3);
+    case StreamMenuItemId::TouchpadMode:
+        return (st.touchpadMode == TouchpadMode::Mouse) ? 1 : 0;
+    case StreamMenuItemId::TouchpadGesture:
+        return std::clamp(static_cast<int>(st.touchpadGestureMode), 0,
+                          static_cast<int>(TouchpadGestureMode::Count) - 1);
+    case StreamMenuItemId::StickDeadzone: {
+        int bestIdx = 3;
+        int bestDiff = 999;
+        for (int i = 0; i < static_cast<int>(kDeadzoneValues.size()); ++i) {
+            const int d = std::abs(kDeadzoneValues[static_cast<size_t>(i)] - st.stickDeadzonePct);
+            if (d < bestDiff) { bestDiff = d; bestIdx = i; }
+        }
+        return bestIdx;
+    }
+    case StreamMenuItemId::GyroSensitivity: {
+        int bestIdx = 3;
+        int bestDiff = 999;
+        for (int i = 0; i < static_cast<int>(kGyroSensValues.size()); ++i) {
+            const int d = std::abs(kGyroSensValues[static_cast<size_t>(i)] - st.gyroSensitivityPct);
+            if (d < bestDiff) { bestDiff = d; bestIdx = i; }
+        }
+        return bestIdx;
+    }
+    case StreamMenuItemId::GyroOutputMode:
+        return (st.gyroOutputMode == p4n::gyro::GyroOutputMode::Mouse) ? 1 : 0;
+    default:
+        return 0;
     }
 }
 
@@ -114,17 +167,19 @@ const char* ItemTitle(StreamMenuItemId id, int language) {
     const bool en = (language == 1);
     switch (id) {
     case StreamMenuItemId::ResumeGame:       return en ? "Resume Game" : "Reanudar juego";
-    case StreamMenuItemId::OpenKeyboard:     return en ? "On-Screen Keyboard (PS4)" : "Teclado en pantalla (PS4)";
+    case StreamMenuItemId::OpenKeyboard:     return en ? "Virtual Keyboard" : "Teclado virtual";
+    case StreamMenuItemId::ToggleMic:        return en ? "Microphone (Headset / USB)" : "Micrófono (Headset / USB)";
     case StreamMenuItemId::ToggleHud:        return en ? "Floating Stats HUD" : "HUD flotante en pantalla";
     case StreamMenuItemId::Sharpness:        return en ? "Live Sharpness Boost" : "Realce de nitidez en vivo";
-    case StreamMenuItemId::RequestKeyframe:  return en ? "Request Keyframe (IDR)" : "Solicitar cuadro clave (IDR)";
-    case StreamMenuItemId::SessionLimit:     return en ? "Session Time Limit" : "Límite de tiempo de sesión";
     case StreamMenuItemId::BackToCatalog:    return en ? "Back to Catalog (Keep Session)" : "Volver al catálogo (mantener sesión)";
     case StreamMenuItemId::EndSession:       return en ? "End GeForce NOW Session" : "Finalizar sesión GFN";
     case StreamMenuItemId::TouchpadMode:     return en ? "Touchpad Mode" : "Modo del panel táctil";
     case StreamMenuItemId::TouchpadGesture:  return en ? "Menu Open Gesture" : "Gesto de apertura táctil";
-    case StreamMenuItemId::InputDevice:            return en ? "Input Device" : "Dispositivo de entrada";
-    case StreamMenuItemId::InputChannelInfo:       return en ? "Input Transport" : "Canal de entrada";
+    case StreamMenuItemId::RumbleEnabled:    return en ? "DualShock 4 Vibration" : "Vibración DualShock 4";
+    case StreamMenuItemId::StickDeadzone:    return en ? "Stick Deadzone" : "Zona muerta sticks";
+    case StreamMenuItemId::GyroEnabled:      return en ? "Gyro Aim (Hold)" : "Giroscopio (mantener)";
+    case StreamMenuItemId::GyroSensitivity:  return en ? "Gyro Sensitivity" : "Sensibilidad giroscopio";
+    case StreamMenuItemId::GyroOutputMode:   return en ? "Gyro Output Mode" : "Salida giroscopio";
     case StreamMenuItemId::ShortcutSteamKeyboard:  return en ? "Steam Keyboard (Big Picture)" : "Teclado Steam (Big Picture)";
     case StreamMenuItemId::ShortcutSteamGuide:     return en ? "Guide Button / Big Picture" : "Botón Guía / Big Picture";
     case StreamMenuItemId::ShortcutSteamOverlay:   return en ? "Steam Overlay" : "Overlay de Steam";
@@ -216,19 +271,7 @@ TouchpadGestureEvent TouchpadGestureTracker::Update(bool touching,
 }
 
 int InferSessionLimitMinutes(const std::string& membershipTier,
-                             bool adsRequired,
-                             SessionLimitPreset preset) {
-    switch (preset) {
-    case SessionLimitPreset::Min30: return 30;
-    case SessionLimitPreset::Hour1: return 60;
-    case SessionLimitPreset::Hour2: return 120;
-    case SessionLimitPreset::Hour4: return 240;
-    case SessionLimitPreset::Hour6: return 360;
-    case SessionLimitPreset::Hour8: return 480;
-    case SessionLimitPreset::Auto:
-    default:
-        break;
-    }
+                             bool adsRequired) {
 
     const std::string up = ToUpperAscii(membershipTier);
     if (up.find("ULTIMATE") != std::string::npos || up.find("4080") != std::string::npos ||
@@ -250,8 +293,11 @@ std::vector<StreamMenuItemId> BuildStreamMenuTabItems(StreamMenuTab tab) {
         return {
             StreamMenuItemId::TouchpadMode,
             StreamMenuItemId::TouchpadGesture,
-            StreamMenuItemId::InputDevice,
-            StreamMenuItemId::InputChannelInfo,
+            StreamMenuItemId::RumbleEnabled,
+            StreamMenuItemId::StickDeadzone,
+            StreamMenuItemId::GyroEnabled,
+            StreamMenuItemId::GyroSensitivity,
+            StreamMenuItemId::GyroOutputMode,
         };
     }
     if (tab == StreamMenuTab::Shortcuts) {
@@ -267,10 +313,9 @@ std::vector<StreamMenuItemId> BuildStreamMenuTabItems(StreamMenuTab tab) {
     return {
         StreamMenuItemId::ResumeGame,
         StreamMenuItemId::OpenKeyboard,
+        StreamMenuItemId::ToggleMic,
         StreamMenuItemId::ToggleHud,
         StreamMenuItemId::Sharpness,
-        StreamMenuItemId::RequestKeyframe,
-        StreamMenuItemId::SessionLimit,
         StreamMenuItemId::BackToCatalog,
         StreamMenuItemId::EndSession,
     };
@@ -278,12 +323,30 @@ std::vector<StreamMenuItemId> BuildStreamMenuTabItems(StreamMenuTab tab) {
 
 bool StreamMenuItemIsAdjustable(StreamMenuItemId id) {
     switch (id) {
+    case StreamMenuItemId::ToggleMic:
     case StreamMenuItemId::ToggleHud:
     case StreamMenuItemId::Sharpness:
-    case StreamMenuItemId::SessionLimit:
     case StreamMenuItemId::TouchpadMode:
     case StreamMenuItemId::TouchpadGesture:
-    case StreamMenuItemId::InputDevice:
+    case StreamMenuItemId::RumbleEnabled:
+    case StreamMenuItemId::StickDeadzone:
+    case StreamMenuItemId::GyroEnabled:
+    case StreamMenuItemId::GyroSensitivity:
+    case StreamMenuItemId::GyroOutputMode:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool StreamMenuItemUsesPicker(StreamMenuItemId id) {
+    switch (id) {
+    case StreamMenuItemId::Sharpness:
+    case StreamMenuItemId::TouchpadMode:
+    case StreamMenuItemId::TouchpadGesture:
+    case StreamMenuItemId::StickDeadzone:
+    case StreamMenuItemId::GyroSensitivity:
+    case StreamMenuItemId::GyroOutputMode:
         return true;
     default:
         return false;
@@ -299,10 +362,27 @@ void ClampStreamMenuState(StreamMenuState& st) {
     } else {
         st.selectedItem = std::clamp(st.selectedItem, 0, static_cast<int>(items.size()) - 1);
     }
+    if (st.pickerOpen) {
+        const auto opts = BuildPickerOptions(st.pickerItem, st.language);
+        if (opts.empty()) {
+            st.pickerOpen = false;
+            st.pickerSelection = 0;
+        } else {
+            st.pickerSelection = std::clamp(st.pickerSelection, 0, static_cast<int>(opts.size()) - 1);
+        }
+    }
 }
 
 void StreamMenuMoveVertical(StreamMenuState& st, int dir) {
     if (dir == 0) return;
+    if (st.pickerOpen) {
+        const auto opts = BuildPickerOptions(st.pickerItem, st.language);
+        if (opts.empty()) { st.pickerOpen = false; return; }
+        const int n = static_cast<int>(opts.size());
+        const int step = (dir > 0) ? 1 : -1;
+        st.pickerSelection = (st.pickerSelection + step + n) % n;
+        return;
+    }
     st.confirmEndSession = false;
     const auto items = BuildStreamMenuTabItems(st.activeTab);
     if (items.empty()) return;
@@ -312,6 +392,7 @@ void StreamMenuMoveVertical(StreamMenuState& st, int dir) {
 }
 
 void StreamMenuSwitchTab(StreamMenuState& st, int dir) {
+    if (st.pickerOpen) return;
     st.confirmEndSession = false;
     constexpr int kTabs = static_cast<int>(StreamMenuTab::Count);
     const int step = (dir >= 0) ? 1 : -1;
@@ -323,7 +404,7 @@ void StreamMenuSwitchTab(StreamMenuState& st, int dir) {
 
 StreamMenuCommand StreamMenuMoveHorizontal(StreamMenuState& st, int dir) {
     StreamMenuCommand cmd{};
-    if (dir == 0) return cmd;
+    if (dir == 0 || st.pickerOpen) return cmd;
     st.confirmEndSession = false;
     ClampStreamMenuState(st);
     const auto items = BuildStreamMenuTabItems(st.activeTab);
@@ -332,16 +413,16 @@ StreamMenuCommand StreamMenuMoveHorizontal(StreamMenuState& st, int dir) {
     const int step = (dir > 0) ? 1 : -1;
 
     switch (id) {
+    case StreamMenuItemId::ToggleMic:
+        cmd.kind = StreamMenuCommandKind::ToggleMic;
+        cmd.direction = step;
+        break;
     case StreamMenuItemId::ToggleHud:
         cmd.kind = StreamMenuCommandKind::ToggleHud;
         cmd.direction = step;
         break;
     case StreamMenuItemId::Sharpness:
         cmd.kind = StreamMenuCommandKind::AdjustSharpness;
-        cmd.direction = step;
-        break;
-    case StreamMenuItemId::SessionLimit:
-        cmd.kind = StreamMenuCommandKind::AdjustSessionLimit;
         cmd.direction = step;
         break;
     case StreamMenuItemId::TouchpadMode:
@@ -352,8 +433,24 @@ StreamMenuCommand StreamMenuMoveHorizontal(StreamMenuState& st, int dir) {
         cmd.kind = StreamMenuCommandKind::AdjustTouchpadGesture;
         cmd.direction = step;
         break;
-    case StreamMenuItemId::InputDevice:
-        cmd.kind = StreamMenuCommandKind::AdjustInputDevice;
+    case StreamMenuItemId::RumbleEnabled:
+        cmd.kind = StreamMenuCommandKind::ToggleRumble;
+        cmd.direction = step;
+        break;
+    case StreamMenuItemId::StickDeadzone:
+        cmd.kind = StreamMenuCommandKind::AdjustStickDeadzone;
+        cmd.direction = step;
+        break;
+    case StreamMenuItemId::GyroEnabled:
+        cmd.kind = StreamMenuCommandKind::ToggleGyro;
+        cmd.direction = step;
+        break;
+    case StreamMenuItemId::GyroSensitivity:
+        cmd.kind = StreamMenuCommandKind::AdjustGyroSensitivity;
+        cmd.direction = step;
+        break;
+    case StreamMenuItemId::GyroOutputMode:
+        cmd.kind = StreamMenuCommandKind::AdjustGyroOutputMode;
         cmd.direction = step;
         break;
     default:
@@ -367,6 +464,28 @@ StreamMenuCommand StreamMenuMoveHorizontal(StreamMenuState& st, int dir) {
 StreamMenuCommand StreamMenuActivate(StreamMenuState& st) {
     StreamMenuCommand cmd{};
     ClampStreamMenuState(st);
+
+    // Si el menú de selección está abierto, confirmar la opción elegida.
+    if (st.pickerOpen) {
+        const auto opts = BuildPickerOptions(st.pickerItem, st.language);
+        const StreamMenuItemId item = st.pickerItem;
+        const int idx = opts.empty() ? 0 : std::clamp(st.pickerSelection, 0, static_cast<int>(opts.size()) - 1);
+        st.pickerOpen = false;
+        if (opts.empty()) return cmd;
+        const int chosenVal = opts[static_cast<size_t>(idx)].value;
+        cmd.value = chosenVal;
+        switch (item) {
+        case StreamMenuItemId::Sharpness:       cmd.kind = StreamMenuCommandKind::SetSharpness; break;
+        case StreamMenuItemId::TouchpadMode:    cmd.kind = StreamMenuCommandKind::SetTouchpadMode; break;
+        case StreamMenuItemId::TouchpadGesture: cmd.kind = StreamMenuCommandKind::SetTouchpadGesture; break;
+        case StreamMenuItemId::StickDeadzone:   cmd.kind = StreamMenuCommandKind::SetStickDeadzone; break;
+        case StreamMenuItemId::GyroSensitivity: cmd.kind = StreamMenuCommandKind::SetGyroSensitivity; break;
+        case StreamMenuItemId::GyroOutputMode:  cmd.kind = StreamMenuCommandKind::SetGyroOutputMode; break;
+        default: break;
+        }
+        return cmd;
+    }
+
     const auto items = BuildStreamMenuTabItems(st.activeTab);
     if (items.empty()) return cmd;
     const StreamMenuItemId id = items[static_cast<size_t>(st.selectedItem)];
@@ -374,13 +493,20 @@ StreamMenuCommand StreamMenuActivate(StreamMenuState& st) {
         st.confirmEndSession = false;
     }
 
+    // Opciones con múltiples valores abren el menú de selección flotante (v1.26.8).
+    if (StreamMenuItemUsesPicker(id)) {
+        st.pickerOpen = true;
+        st.pickerItem = id;
+        st.pickerSelection = CurrentPickerIndex(st, id);
+        cmd.kind = StreamMenuCommandKind::None;
+        return cmd;
+    }
+
     switch (id) {
     case StreamMenuItemId::ResumeGame:      cmd.kind = StreamMenuCommandKind::ResumeGame; break;
     case StreamMenuItemId::OpenKeyboard:    cmd.kind = StreamMenuCommandKind::OpenKeyboard; break;
+    case StreamMenuItemId::ToggleMic:       cmd.kind = StreamMenuCommandKind::ToggleMic; cmd.direction = 1; break;
     case StreamMenuItemId::ToggleHud:       cmd.kind = StreamMenuCommandKind::ToggleHud; cmd.direction = 1; break;
-    case StreamMenuItemId::Sharpness:       cmd.kind = StreamMenuCommandKind::AdjustSharpness; cmd.direction = 1; break;
-    case StreamMenuItemId::RequestKeyframe: cmd.kind = StreamMenuCommandKind::RequestKeyframe; break;
-    case StreamMenuItemId::SessionLimit:    cmd.kind = StreamMenuCommandKind::AdjustSessionLimit; cmd.direction = 1; break;
     case StreamMenuItemId::BackToCatalog:   cmd.kind = StreamMenuCommandKind::BackToCatalog; break;
     case StreamMenuItemId::EndSession:
         if (!st.confirmEndSession) {
@@ -391,19 +517,29 @@ StreamMenuCommand StreamMenuActivate(StreamMenuState& st) {
             cmd.kind = StreamMenuCommandKind::EndSession;
         }
         break;
-    case StreamMenuItemId::TouchpadMode:    cmd.kind = StreamMenuCommandKind::AdjustTouchpadMode; cmd.direction = 1; break;
-    case StreamMenuItemId::TouchpadGesture: cmd.kind = StreamMenuCommandKind::AdjustTouchpadGesture; cmd.direction = 1; break;
-    case StreamMenuItemId::InputDevice:            cmd.kind = StreamMenuCommandKind::AdjustInputDevice; cmd.direction = 1; break;
+    case StreamMenuItemId::RumbleEnabled:   cmd.kind = StreamMenuCommandKind::ToggleRumble; cmd.direction = 1; break;
+    case StreamMenuItemId::GyroEnabled:     cmd.kind = StreamMenuCommandKind::ToggleGyro; cmd.direction = 1; break;
     case StreamMenuItemId::ShortcutSteamKeyboard:  cmd.kind = StreamMenuCommandKind::TriggerSteamKeyboard; break;
     case StreamMenuItemId::ShortcutSteamGuide:     cmd.kind = StreamMenuCommandKind::TriggerSteamGuide; break;
     case StreamMenuItemId::ShortcutSteamOverlay:   cmd.kind = StreamMenuCommandKind::TriggerSteamOverlay; break;
     case StreamMenuItemId::ShortcutUbisoftAltF2:   cmd.kind = StreamMenuCommandKind::TriggerUbisoftAltF2; break;
     case StreamMenuItemId::ShortcutUbisoftShiftF2: cmd.kind = StreamMenuCommandKind::TriggerUbisoftShiftF2; break;
-    case StreamMenuItemId::InputChannelInfo:
     default:
         break;
     }
     return cmd;
+}
+
+bool StreamMenuCancel(StreamMenuState& st) {
+    if (st.pickerOpen) {
+        st.pickerOpen = false;
+        return true;
+    }
+    if (st.confirmEndSession) {
+        st.confirmEndSession = false;
+        return true;
+    }
+    return false;
 }
 
 void ComputeStreamMenuDimensions(int fbWidth, int fbHeight,
@@ -500,7 +636,7 @@ StreamMenuLayout DrawStreamMenu(Canvas& canvas,
 
     const int limitMin = std::max(1, tel.limitMinutes > 0
                                          ? tel.limitMinutes
-                                         : InferSessionLimitMinutes(tel.membershipTier, tel.adsRequired, st.sessionLimitPreset));
+                                         : InferSessionLimitMinutes(tel.membershipTier, tel.adsRequired));
     const int limitSec = limitMin * 60;
     const int elapsedSec = std::max(0, tel.elapsedSec);
     const int remainingSec = std::max(0, limitSec - elapsedSec);
@@ -657,7 +793,7 @@ StreamMenuLayout DrawStreamMenu(Canvas& canvas,
         const bool isPrimary = (id == StreamMenuItemId::ResumeGame);
         const bool isLeave = (id == StreamMenuItemId::BackToCatalog);
         const bool isDanger = (id == StreamMenuItemId::EndSession);
-        const bool isInfo = (id == StreamMenuItemId::InputChannelInfo);
+        const bool isInfo = false;
 
         if (focused) {
             const Rgba glowCol = isDanger ? theme::kDanger.withAlpha(96) : theme::kLimeGlow;
@@ -690,18 +826,30 @@ StreamMenuLayout DrawStreamMenu(Canvas& canvas,
             valText = st.keyboardOpen ? (en ? "OPEN" : "ABIERTO") : (en ? "Swipe ↑" : "Deslizar ↑");
             valColor = st.keyboardOpen ? theme::kLime : theme::kAccentBlue;
             break;
+        case StreamMenuItemId::ToggleMic:
+            if (!st.micEnabled) {
+                valText = en ? "MUTED" : "SILENCIADO";
+                valColor = theme::kTextMuted;
+            } else if (!st.micDeviceOpen) {
+                valText = en ? "NO MIC" : "SIN MICRO";
+                valColor = theme::kWarning;
+            } else if (st.micRateHz >= 48000) {
+                valText = en ? "ON · 48k" : "ACTIVO · 48k";
+                valColor = theme::kLime;
+            } else if (st.micRateHz >= 16000) {
+                valText = en ? "ON · 16k" : "ACTIVO · 16k";
+                valColor = theme::kLime;
+            } else {
+                valText = en ? "ON" : "ACTIVO";
+                valColor = theme::kLime;
+            }
+            break;
         case StreamMenuItemId::ToggleHud:
             valText = st.hudEnabled ? (en ? "ON" : "ACTIVO") : (en ? "OFF" : "OCULTO");
             valColor = st.hudEnabled ? theme::kLime : theme::kTextMuted;
             break;
         case StreamMenuItemId::Sharpness:
-            valText = "< " + std::string(SharpnessLabel(st.sharpnessLevel, st.language)) + " >";
-            break;
-        case StreamMenuItemId::RequestKeyframe:
-            valText = en ? "Send PLI" : "Enviar PLI";
-            break;
-        case StreamMenuItemId::SessionLimit:
-            valText = "< " + std::string(SessionLimitLabel(st.sessionLimitPreset, limitMin, st.language)) + " >";
+            valText = SharpnessLabel(st.sharpnessLevel, st.language);
             break;
         case StreamMenuItemId::BackToCatalog:
             valText = en ? "Keep alive" : "Mantiene cola";
@@ -714,17 +862,39 @@ StreamMenuLayout DrawStreamMenu(Canvas& canvas,
             valColor = theme::kDanger;
             break;
         case StreamMenuItemId::TouchpadMode:
-            valText = "< " + std::string(TouchpadModeLabel(st.touchpadMode, st.language)) + " >";
+            valText = TouchpadModeLabel(st.touchpadMode, st.language);
             break;
         case StreamMenuItemId::TouchpadGesture:
-            valText = "< " + std::string(TouchpadGestureLabel(st.touchpadGestureMode, st.language)) + " >";
+            valText = TouchpadGestureLabel(st.touchpadGestureMode, st.language);
             break;
-        case StreamMenuItemId::InputDevice:
-            valText = "< " + std::string(InputDeviceLabel(st.inputDevice, st.language)) + " >";
+        case StreamMenuItemId::RumbleEnabled:
+            valText = st.rumbleEnabled ? (en ? "ON" : "ACTIVADA") : (en ? "OFF" : "DESACTIVADA");
+            valColor = st.rumbleEnabled ? theme::kLime : theme::kTextMuted;
             break;
-        case StreamMenuItemId::InputChannelInfo:
-            valText = !st.inputChannelLabel.empty() ? st.inputChannelLabel : "PR-SCTP · DS4";
-            valColor = theme::kOnline;
+        case StreamMenuItemId::StickDeadzone: {
+            char dzBuf[24];
+            std::snprintf(dzBuf, sizeof(dzBuf), "%d%%", std::clamp(st.stickDeadzonePct, 0, 25));
+            valText = dzBuf;
+            break;
+        }
+        case StreamMenuItemId::GyroEnabled:
+            if (st.gyroEnabled) {
+                valText = std::string(en ? "ON · " : "ACTIVO · ") +
+                          p4n::gyro::GyroButtonLabel(st.gyroButton, st.language);
+                valColor = theme::kLime;
+            } else {
+                valText = en ? "OFF" : "DESACTIVADO";
+                valColor = theme::kTextMuted;
+            }
+            break;
+        case StreamMenuItemId::GyroSensitivity: {
+            char gsBuf[24];
+            std::snprintf(gsBuf, sizeof(gsBuf), "%d%%", std::clamp(st.gyroSensitivityPct, 20, 300));
+            valText = gsBuf;
+            break;
+        }
+        case StreamMenuItemId::GyroOutputMode:
+            valText = p4n::gyro::GyroOutputModeLabel(st.gyroOutputMode, st.language);
             break;
         case StreamMenuItemId::ShortcutSteamKeyboard:
             valText = en ? "Guide + X" : "Guía + X";
@@ -750,8 +920,24 @@ StreamMenuLayout DrawStreamMenu(Canvas& canvas,
             break;
         }
 
-        const int valW = std::min(rr.w / 2, font.MeasureText(valText.c_str(), rowValPx).width + sx(20));
-        const int titleMaxW = rr.w - valW - sx(34);
+        const bool isPickerRow = StreamMenuItemUsesPicker(id);
+        const bool showMicMeter = (id == StreamMenuItemId::ToggleMic && st.micEnabled && st.micDeviceOpen);
+        const int meterW = showMicMeter ? sx(68) : 0;
+        const int meterGap = showMicMeter ? sx(8) : 0;
+        const int chevronW = isPickerRow ? sx(18) : 0;
+        const int pillPad = isPickerRow ? sx(24) : sx(26);
+        const int maxPillW = (rr.w * 48) / 100;
+        const int minPillW = isPickerRow ? sx(92) : sx(66);
+        const int measuredValW = font.MeasureText(valText.c_str(), rowValPx).width;
+        const int valW = std::clamp(measuredValW + pillPad + chevronW, minPillW, std::max(minPillW, maxPillW));
+
+        const int pillH = std::max(26, sy(32));
+        const Rect pillR{rr.right() - valW - sx(12), rr.y + (rr.h - pillH) / 2, valW, pillH};
+        layout.pillRects.push_back(pillR);
+
+        const int leftEdgeOfControls = showMicMeter ? (pillR.x - meterGap - meterW) : pillR.x;
+        const int titleXPos = rr.x + sx(18);
+        const int titleMaxW = std::max(sx(80), leftEdgeOfControls - titleXPos - sx(12));
         const Rgba titleCol = isPrimary && focused
                                   ? theme::kLimeBright
                                   : (isDanger ? (focused ? theme::kTextPrimary : theme::kDanger)
@@ -760,16 +946,36 @@ StreamMenuLayout DrawStreamMenu(Canvas& canvas,
         const char* rowTitleStr = (isDanger && st.confirmEndSession && focused)
                                       ? (en ? "Confirm: End Session Now?" : "¿Confirmar? Finalizar sesión")
                                       : ItemTitle(id, st.language);
-        font.DrawTextEllipsis(canvas, rr.x + sx(18), rr.y + (rr.h - rowTitlePx) / 2,
+        font.DrawTextEllipsis(canvas, titleXPos, rr.y + (rr.h - rowTitlePx) / 2,
                               titleMaxW, rowTitleStr, rowTitlePx, titleCol);
 
-        const int pillH = std::max(24, sy(30));
-        const Rect pillR{rr.right() - valW - sx(12), rr.y + (rr.h - pillH) / 2, valW, pillH};
-        canvas.FillRoundedRect(pillR, pillH / 2, Rgba{14, 19, 25, 230});
+        if (showMicMeter) {
+            const int mH = std::max(10, sy(14));
+            const Rect mTrack{pillR.x - meterGap - meterW, rr.y + (rr.h - mH) / 2, meterW, mH};
+            canvas.FillRoundedRect(mTrack, mH / 2, Rgba{14, 19, 25, 230});
+            canvas.DrawRoundedRectOutline(mTrack, mH / 2, 1, theme::kDivider);
+            const int lvl = std::clamp(st.micLevelPct, 0, 100);
+            if (lvl > 2) {
+                const int mInnerW = std::max(2, mTrack.w - 4);
+                const int fillW = std::max(4, (mInnerW * lvl) / 100);
+                const Rgba mCol = (lvl >= 85) ? theme::kWarning : theme::kLime;
+                canvas.FillRoundedRect(Rect{mTrack.x + 2, mTrack.y + 2, std::min(mInnerW, fillW), std::max(2, mH - 4)},
+                                       std::max(1, (mH - 4) / 2), mCol);
+            }
+        }
+        canvas.FillRoundedRect(pillR, pillH / 2, Rgba{14, 19, 25, 235});
         const Rgba pillOutCol = focused ? (isDanger ? theme::kDanger : (isLeave ? theme::kWarning : theme::kLime)) : theme::kDivider;
         canvas.DrawRoundedRectOutline(pillR, pillH / 2, 1, pillOutCol);
-        font.DrawTextEllipsis(canvas, pillR.x + sx(8), pillR.y + (pillH - rowValPx) / 2,
-                              pillR.w - sx(16), valText.c_str(), rowValPx, valColor, TextAlign::Center);
+        // v1.26.8: Centrar siempre respecto al centro real de la píldora (antes se pasaba pillR.x+8 con Center).
+        const int textAreaW = std::max(16, pillR.w - chevronW - sx(16));
+        const int textCenterX = pillR.x + (pillR.w - chevronW) / 2;
+        font.DrawTextEllipsis(canvas, textCenterX, pillR.y + (pillH - rowValPx) / 2,
+                              textAreaW, valText.c_str(), rowValPx, valColor, TextAlign::Center);
+        if (isPickerRow) {
+            const int icoSz = std::max(10, sy(14));
+            const Rect chevR{pillR.right() - sx(8) - icoSz, pillR.y + (pillH - icoSz) / 2, icoSz, icoSz};
+            DrawNavIcon(canvas, chevR, NavIcon::ChevronDown, focused ? theme::kLime : theme::kTextMuted);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -778,14 +984,99 @@ StreamMenuLayout DrawStreamMenu(Canvas& canvas,
     canvas.FillRoundedRect(layout.footerRect, sy(10), Rgba{16, 21, 28, 255});
     canvas.DrawRoundedRectOutline(layout.footerRect, sy(10), 1, theme::kDivider);
     const int fPx = std::max(11, sy(13));
-    const char* line1 = en ? "X: Select   Left/Right: Adjust   L1/R1: Tab   O: Resume"
-                           : "X: Elegir   Izq/Der: Ajustar   L1/R1: Pestaña   O: Reanudar";
-    const char* line2 = en ? "Swipe Up: PS4 Keyboard   |   L3+△ / Swipe Down: Menu"
-                           : "Deslizar arriba: Teclado PS4   |   L3+△ / Abajo: Menú";
+    const char* line1 = en ? "X: Select / Menu   L1/R1: Tab   O: Resume"
+                           : "X: Elegir / Menú   L1/R1: Pestaña   O: Reanudar";
+    const char* line2 = en ? "Swipe Up: Virtual Keyboard   |   L3+△ / Down: Menu"
+                           : "Deslizar arriba: Teclado   |   L3+△ / Abajo: Menú";
     font.DrawTextEllipsis(canvas, layout.footerRect.x + sx(14), layout.footerRect.y + sy(12),
                           layout.footerRect.w - sx(28), line1, fPx, theme::kTextSecondary);
     font.DrawTextEllipsis(canvas, layout.footerRect.x + sx(14), layout.footerRect.y + sy(38),
                           layout.footerRect.w - sx(28), line2, fPx, theme::kLime);
+
+    // -------------------------------------------------------------------------
+    // 7. Menú de selección flotante (v1.26.8) para opciones con varios valores
+    // -------------------------------------------------------------------------
+    if (st.pickerOpen) {
+        const auto opts = BuildPickerOptions(st.pickerItem, st.language);
+        if (!opts.empty()) {
+            const int activeIdx = CurrentPickerIndex(st, st.pickerItem);
+            const int selIdx = std::clamp(st.pickerSelection, 0, static_cast<int>(opts.size()) - 1);
+
+            canvas.FillRoundedRect(layout.panelRect, rad, Rgba{6, 9, 13, 198});
+
+            const int mPadX = sx(22);
+            const int optCount = static_cast<int>(opts.size());
+            const int optH = (optCount >= 7) ? std::max(34, sy(42)) : std::max(42, sy(52));
+            const int optGap = (optCount >= 7) ? std::max(4, sy(6)) : std::max(6, sy(8));
+            const int mHeaderH = sy(64);
+            const int mFooterH = sy(44);
+            const int mBodyH = static_cast<int>(opts.size()) * optH +
+                               std::max(0, static_cast<int>(opts.size()) - 1) * optGap;
+            const int modalW = std::min(innerW - sx(16), sx(460));
+            const int modalH = std::min(H - sy(80), mHeaderH + mBodyH + mFooterH + sy(26));
+            const Rect modalR{(W - modalW) / 2, (H - modalH) / 2, modalW, modalH};
+            layout.pickerModalRect = modalR;
+
+            const int mRad = std::max(12, sy(16));
+            canvas.DrawRoundedGlow(modalR, mRad, std::max(4, sx(8)), theme::kLimeGlow);
+            canvas.FillRoundedGradientV(modalR, mRad, Rgba{22, 28, 36, 255}, Rgba{14, 18, 24, 255});
+            canvas.DrawRoundedRectOutline(modalR, mRad, 2, theme::kLime);
+            canvas.FillRoundedRect(Rect{modalR.x + sx(20), modalR.y + sy(3), modalR.w - sx(40), std::max(3, sy(4))},
+                                   2, theme::kLime);
+
+            const int mTitlePx = std::max(14, sy(19));
+            const int mSubPx = std::max(10, sy(13));
+            font.DrawTextEllipsis(canvas, modalR.x + mPadX, modalR.y + sy(16),
+                                  modalR.w - mPadX * 2, ItemTitle(st.pickerItem, st.language),
+                                  mTitlePx, theme::kTextPrimary);
+            font.DrawTextEllipsis(canvas, modalR.x + mPadX, modalR.y + sy(41),
+                                  modalR.w - mPadX * 2,
+                                  en ? "Select an option" : "Selecciona una opción",
+                                  mSubPx, theme::kTextMuted);
+
+            layout.pickerOptionRects.clear();
+            layout.pickerOptionRects.reserve(opts.size());
+            const int optY0 = modalR.y + mHeaderH + sy(8);
+            const int optPx = std::max(13, sy(17));
+            for (size_t oi = 0; oi < opts.size(); ++oi) {
+                const Rect orR{modalR.x + mPadX, optY0 + static_cast<int>(oi) * (optH + optGap),
+                               modalR.w - mPadX * 2, optH};
+                layout.pickerOptionRects.push_back(orR);
+                const bool isSel = (static_cast<int>(oi) == selIdx);
+                const bool isAct = (static_cast<int>(oi) == activeIdx);
+                if (isSel) {
+                    canvas.FillRoundedRect(orR, sy(10), theme::kLimeSoftFill);
+                    canvas.DrawRoundedRectOutline(orR, sy(10), 2, theme::kLime);
+                    canvas.FillRoundedRect(Rect{orR.x + sx(4), orR.y + sy(9), std::max(3, sx(4)), orR.h - sy(18)},
+                                           2, theme::kLime);
+                } else {
+                    canvas.FillRoundedRect(orR, sy(10), Rgba{18, 24, 31, 255});
+                    canvas.DrawRoundedRectOutline(orR, sy(10), 1, theme::kBorderSubtle);
+                }
+
+                const int badgeW2 = isAct ? sx(86) : 0;
+                const int lblMaxW = std::max(60, orR.w - badgeW2 - sx(30));
+                font.DrawTextEllipsis(canvas, orR.x + sx(16), orR.y + (orR.h - optPx) / 2,
+                                      lblMaxW, opts[oi].label.c_str(), optPx,
+                                      isSel ? theme::kLimeBright : theme::kTextPrimary);
+                if (isAct) {
+                    const int abH = std::max(20, sy(24));
+                    const Rect abR{orR.right() - badgeW2 - sx(10), orR.y + (orR.h - abH) / 2, badgeW2, abH};
+                    canvas.FillRoundedRect(abR, abH / 2, Rgba{24, 42, 18, 255});
+                    canvas.DrawRoundedRectOutline(abR, abH / 2, 1, theme::kLime);
+                    const int abPx = std::max(10, sy(12));
+                    font.DrawText(canvas, abR.x + abR.w / 2, abR.y + (abH - abPx) / 2,
+                                  en ? "ACTIVE" : "ACTIVO", abPx, theme::kLime, TextAlign::Center);
+                }
+            }
+
+            const char* pHint = en ? "Up/Down: Choose   ·   X: Confirm   ·   O: Cancel"
+                                   : "Arriba/Abajo: Elegir   ·   X: Confirmar   ·   O: Cancelar";
+            font.DrawTextEllipsis(canvas, modalR.x + modalR.w / 2,
+                                  modalR.bottom() - sy(28), modalR.w - sx(24),
+                                  pHint, std::max(10, sy(13)), theme::kTextSecondary, TextAlign::Center);
+        }
+    }
 
     return layout;
 }

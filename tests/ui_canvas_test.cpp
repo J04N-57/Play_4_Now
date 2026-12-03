@@ -10,8 +10,13 @@
 #include "src/ps4/ui/ui_search_view.hpp"
 #include "src/ps4/ui/ui_settings_view.hpp"
 #include "src/ps4/ui/ui_stream_menu.hpp"
+#include "src/ps4/ui/ui_virtual_keyboard.hpp"
+#include "src/ps4/gyro_aim.hpp"
 #include "src/ps4/ui/ui_about_view.hpp"
 #include "src/ps4/ui/ui_account_view.hpp"
+#include "src/ps4/ui/ui_game_detail_view.hpp"
+#include "src/ps4/ui/ui_stats_hud.hpp"
+#include <filesystem>
 #include "src/ps4/ui/ui_pad_icons.hpp"
 #include "src/ps4/ui/ui_topbar.hpp"
 
@@ -104,33 +109,43 @@ static void TestImageCacheLruAndClear() {
     sample.height = 4;
     sample.pixels.assign(4u * 4u * 4u, 200u);
 
-    for (int i = 0; i < 40; ++i) {
+    for (int i = 0; i < 70; ++i) {
         cache.InjectForTest("https://example.invalid/cover_" + std::to_string(i), ImageSlotKind::Cover, sample);
     }
-    // El limite LRU de portadas es 32: la primera debe haberse desalojado y la ultima debe existir
+    // v1.25: el limite LRU de portadas de Biblioteca es 64
     Expect(cache.RequestCover("https://example.invalid/cover_0") == nullptr,
-           "UiImageCache LRU debe desalojar portadas mas antiguas por encima de 32");
-    Expect(cache.RequestCover("https://example.invalid/cover_39") != nullptr,
+           "UiImageCache LRU debe desalojar portadas mas antiguas por encima de 64");
+    Expect(cache.RequestCover("https://example.invalid/cover_69") != nullptr,
            "UiImageCache LRU debe conservar portadas mas recientes");
+
+    for (int i = 0; i < 80; ++i) {
+        cache.InjectForTest("https://example.invalid/scover_" + std::to_string(i), ImageSlotKind::StoreCover, sample);
+    }
+    Expect(cache.RequestStoreCover("https://example.invalid/scover_0") == nullptr,
+           "UiImageCache LRU de Tienda debe desalojar por encima de 72");
+    Expect(cache.RequestStoreCover("https://example.invalid/scover_79") != nullptr,
+           "UiImageCache LRU de Tienda debe conservar portadas recientes");
 
     cache.InjectForTest("https://example.invalid/hero_1", ImageSlotKind::Hero, sample);
     Expect(cache.RequestHeroDebounced("https://example.invalid/hero_1", 1000, 150) != nullptr,
            "RequestHeroDebounced devuelve al instante si el banner ya esta en RAM");
 
     cache.ClearRamCache();
-    Expect(cache.RequestCover("https://example.invalid/cover_39") == nullptr,
+    Expect(cache.RequestCover("https://example.invalid/cover_69") == nullptr,
            "ClearRamCache debe vaciar toda la RAM antes del stream");
 }
 
 static void TestLibraryNavigationAndLaunchOverlay() {
+    std::vector<LibraryGameItem> recentGames;
     std::vector<LibraryGameItem> games;
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 18; ++i) {
         LibraryGameItem item{};
         item.catalogIndex = i * 3;
         item.title = "Juego de Prueba " + std::to_string(i + 1);
-        item.description = "Descripcion breve de prueba para el banner dinamico.";
+        item.description = "Descripcion breve de prueba.";
         item.store = (i % 2 == 0) ? "STEAM" : "EPIC";
         item.favorite = (i == 0 || i == 4);
+        if (i < 10) recentGames.push_back(item);
         games.push_back(std::move(item));
     }
 
@@ -139,62 +154,57 @@ static void TestLibraryNavigationAndLaunchOverlay() {
     st.userName = "JugadorPS4";
     st.hasRecoverableSession = true;
     st.recoverableTitle = "Cyberpunk 2077";
-    st.appVersion = "1.19";
+    st.appVersion = "1.27";
+    st.focusZone = LibraryFocusZone::LibraryGrid;
 
-    // Desplazamiento horizontal en tarjetas actualiza seleccion y scroll
-    for (int i = 0; i < 9; ++i) {
-        (void)LibraryMoveHorizontal(st, static_cast<int>(games.size()), 1);
+    const int rc = 0;
+    const int ac = static_cast<int>(games.size());
+    Expect(kLibraryVisibleCards == 7 && kLibraryGridCols == 7,
+           "Biblioteca v1.26.12 debe mostrar exactamente 7 portadas horizontales");
+    for (int i = 0; i < 5; ++i) {
+        (void)LibraryMoveHorizontal(st, rc, ac, 1);
     }
-    Expect(st.selectedCard == 9, "LibraryMoveHorizontal debe avanzar al indice 9");
-    Expect(st.scrollOffset == 3, "scrollOffset debe mantener visible la tarjeta 9 en ventana de 7");
+    Expect(st.gridSelected == 5, "LibraryMoveHorizontal debe avanzar a columna 5 en fila 0 (7 cols)");
 
-    // Wrap-around a la izquierda desde 0 -> ultimo juego
-    st.selectedCard = 0;
-    st.scrollOffset = 0;
-    (void)LibraryMoveHorizontal(st, static_cast<int>(games.size()), -1);
-    Expect(st.selectedCard == 11, "LibraryMoveHorizontal izquierda desde 0 envuelve al ultimo juego");
+    const LibraryCommand detailCmd = LibraryActivate(st, recentGames, games);
+    Expect(detailCmd.kind == LibraryCommandKind::OpenGameDetail && detailCmd.catalogIndex == 15,
+           "LibraryActivate en Biblioteca 7 cols debe emitir OpenGameDetail con el catalogIndex exacto");
 
-    // Activar juego seleccionado devuelve su catalogIndex real
-    const LibraryCommand launchCmd = LibraryActivate(st, games);
-    Expect(launchCmd.kind == LibraryCommandKind::LaunchGame && launchCmd.catalogIndex == 33,
-           "LibraryActivate debe lanzar el catalogIndex exacto del juego seleccionado");
+    // Bajar 1 fila (+7)
+    (void)LibraryMoveVertical(st, rc, ac, 1);
+    Expect(st.gridSelected == 5 + kLibraryGridCols, "Abajo en LibraryGrid avanza 1 fila (+7)");
 
-    // Subir: Cards -> Filters -> TopBar
-    (void)LibraryMoveVertical(st, static_cast<int>(games.size()), -1);
-    Expect(st.focusZone == LibraryFocusZone::Filters, "Arriba desde Cards pasa a Filters");
-    const LibraryCommand fCmd = LibraryMoveHorizontal(st, static_cast<int>(games.size()), 1);
-    Expect(fCmd.kind == LibraryCommandKind::FilterChanged && st.activeFilter == LibraryFilter::Recent,
-           "Derecha en Filters cambia filtro a Recent");
-
-    (void)LibraryMoveVertical(st, static_cast<int>(games.size()), -1);
-    Expect(st.focusZone == LibraryFocusZone::TopBar, "Arriba desde Filters pasa a TopBar");
+    // Subir desde fila 0 directo a TopBar (sin fila Seguir jugando) y abrir Perfil
+    st.gridSelected = 0;
+    st.gridScrollRow = 0;
+    (void)LibraryMoveVertical(st, rc, ac, -1);
+    Expect(st.focusZone == LibraryFocusZone::TopBar, "Arriba desde fila 0 pasa directo a TopBar (sin Seguir jugando)");
     st.topBarSelection = static_cast<int>(UiTab::Profile);
-    (void)LibraryActivate(st, games);
+    (void)LibraryActivate(st, recentGames, games);
     Expect(st.profileMenuOpen && st.focusZone == LibraryFocusZone::ProfileMenu,
            "Activar Perfil en TopBar abre el menu desplegable");
-    Expect(LibraryCancel(st) && !st.profileMenuOpen && st.focusZone == LibraryFocusZone::Cards,
-           "LibraryCancel cierra el desplegable de Perfil y devuelve foco a Cards");
+    Expect(LibraryCancel(st) && !st.profileMenuOpen && st.focusZone == LibraryFocusZone::LibraryGrid,
+           "LibraryCancel cierra el desplegable de Perfil y devuelve foco a LibraryGrid");
 
-    // Render completo en 1080p y 720p + LaunchOverlay en los 3 estados
     FontRenderer font;
     UiImageCache cache;
     Canvas c1080(1920, 1080);
-    const LibraryLayout lay = DrawLibraryView(c1080, font, st, games, &cache, nullptr, 1000);
-    Expect(lay.visibleCardRects.size() == kLibraryVisibleCards,
-           "DrawLibraryView debe mostrar exactamente kLibraryVisibleCards cuando hay >= 7 juegos");
+    const LibraryLayout lay = DrawLibraryView(c1080, font, st, recentGames, games, &cache, nullptr, 1000);
+    Expect(lay.recentCardRects.empty(), "Biblioteca v1.26.12 no debe dibujar fila Seguir jugando");
+    Expect(lay.gridCardRects.size() == 14u, "DrawLibraryView debe dibujar 2 filas x 7 columnas = 14 portadas visibles");
 
-    // Hit-test de clic sobre boton JUGAR del banner
-    const LibraryCommand clickPlay = LibraryHandleClick(
-        st, lay, games, lay.playButtonRect.x + 20, lay.playButtonRect.y + 20);
-    Expect(clickPlay.kind == LibraryCommandKind::LaunchGame,
-           "Clic en boton JUGAR del banner debe lanzar el juego seleccionado");
+    const LibraryCommand clickCard = LibraryHandleClick(
+        st, lay, recentGames, games, lay.gridCardRects[0].x + 20, lay.gridCardRects[0].y + 20);
+    Expect(clickCard.kind == LibraryCommandKind::OpenGameDetail,
+           "Clic en caratula de Biblioteca debe emitir OpenGameDetail");
 
-    // LaunchOverlay sobre Biblioteca en los 3 estados (preparando, listo, error)
     for (int lState = 1; lState <= 3; ++lState) {
         LaunchOverlayState lo{};
         lo.launchState = lState;
         lo.cloudStatus = (lState == 1) ? 1 : 2;
         lo.queuePosition = (lState == 1) ? 14 : 0;
+        lo.rawQueuePosition = (lState == 1) ? 29 : 0;
+        lo.serverSwitchCount = (lState == 1) ? 2 : 0;
         lo.countdownSec = 7;
         lo.animMs = 1234;
         lo.gameTitle = "Juego de Prueba 1";
@@ -208,10 +218,41 @@ static void TestLibraryNavigationAndLaunchOverlay() {
                "DrawLaunchOverlay debe centrar el modal dentro del lienzo 1080p");
     }
 
-    // Verificar render limpio a 720p con Perfil abierto
+    // v1.26.1: Suavizado de saltos de cola en el mismo servidor + reinicio al reasignar nodo
+    {
+        QueuePositionSmoother qs{};
+        Expect(!qs.Update(194, "NP-ASH-04") && qs.displayedQueue == 194, "Primera lectura fija cola inicial");
+        Expect(!qs.Update(88, "NP-ASH-04") && qs.displayedQueue == 88, "Avance de cola baja de inmediato");
+        // Dos picos temporales al alza en el mismo servidor se absorben sin saltar
+        Expect(!qs.Update(148, "NP-ASH-04") && qs.displayedQueue == 88, "Pico 1 al alza se absorbe");
+        Expect(!qs.Update(144, "NP-ASH-04") && qs.displayedQueue == 88, "Pico 2 al alza se absorbe");
+        // Tercer poll consecutivo alto empuja suavemente sin saltar de golpe al maximo
+        Expect(!qs.Update(153, "NP-ASH-04") && qs.displayedQueue > 88 && qs.displayedQueue < 153,
+               "Retroceso sostenido de 3 consultas ajusta gradualmente");
+        // Reasignacion de nodo por NVIDIA reinicia base de cola e incrementa serverSwitchCount
+        Expect(qs.Update(117, "NP-ATL-03") && qs.displayedQueue == 117 && qs.serverSwitchCount == 1,
+               "Reasignacion de nodo actualiza cola real y cuenta el cambio de servidor");
+    }
+
+    // v1.25.1: En Biblioteca vacia sin sesion, pulsar X sobre la pestana Biblioteca debe abrir Login directo
+    {
+        std::vector<LibraryGameItem> emptyList;
+        LibraryViewState emptySt{};
+        emptySt.signedIn = false;
+        emptySt.focusZone = LibraryFocusZone::RecentRow;
+        emptySt.topBarSelection = 0;
+        const LibraryCommand loginCmd = LibraryActivate(emptySt, emptyList, emptyList);
+        Expect(loginCmd.kind == LibraryCommandKind::OpenLogin,
+               "Biblioteca vacia sin sesion debe emitir OpenLogin al pulsar X");
+        emptySt.signedIn = true;
+        const LibraryCommand refreshCmd = LibraryActivate(emptySt, emptyList, emptyList);
+        Expect(refreshCmd.kind == LibraryCommandKind::RefreshLibrary,
+               "Biblioteca vacia con sesion iniciada debe emitir RefreshLibrary al pulsar X");
+    }
+
     st.profileMenuOpen = true;
     Canvas c720(1280, 720);
-    const LibraryLayout lay720 = DrawLibraryView(c720, font, st, games, &cache, nullptr, 1500);
+    const LibraryLayout lay720 = DrawLibraryView(c720, font, st, recentGames, games, &cache, nullptr, 1500);
     Expect(lay720.profilePanelRect.right() <= 1280 && lay720.profilePanelRect.bottom() <= 720,
            "Desplegable de Perfil a 720p debe caber dentro de 1280x720");
 }
@@ -280,15 +321,29 @@ static void TestStoreAndSearchViewsV120() {
     (void)StoreMoveHorizontal(st, static_cast<int>(catalog.size()), 1);
     Expect(st.selectedIndex == 1, "StoreMoveHorizontal derecha avanza al indice 1");
     (void)StoreMoveVertical(st, static_cast<int>(catalog.size()), 1);
-    Expect(st.selectedIndex == 1 + kStoreGridCols, "StoreMoveVertical abajo avanza exactamente 1 fila (+7)");
+    Expect(st.selectedIndex == 1 + kStoreGridCols && kStoreGridCols == 6 && kStoreGridVisibleRows == 3,
+           "StoreMoveVertical abajo avanza exactamente 1 fila (+6) en rejilla 6x3");
     (void)StoreMoveVertical(st, static_cast<int>(catalog.size()), 1);
     Expect(st.selectedIndex == 1 + kStoreGridCols * 2 && st.scrollRow == 1,
-           "StoreMoveVertical a la fila 3 desplaza scrollRow=1");
+           "Al bajar a fila 2 en Tienda con banner, scrollRow avanza a 1 ocultando el banner para mostrar la fila 3");
+    // Probar navegacion al banner destacado (StoreFocusZone::Hero)
+    st.selectedIndex = 0; st.scrollRow = 0; st.focusZone = StoreFocusZone::Grid;
+    (void)StoreMoveVertical(st, static_cast<int>(catalog.size()), -1);
+    Expect(st.focusZone == StoreFocusZone::Categories, "Arriba desde fila 0 de Tienda pasa a Categories");
+    (void)StoreMoveVertical(st, static_cast<int>(catalog.size()), -1);
+    Expect(st.focusZone == StoreFocusZone::Hero, "Arriba desde Categories pasa al banner destacado Hero");
+    (void)StoreMoveHorizontal(st, static_cast<int>(catalog.size()), 1);
+    Expect(st.heroIndex == 1, "Derecha en Hero avanza al siguiente juego destacado");
+    const StoreCommand heroAct = StoreActivate(st, catalog);
+    Expect(heroAct.kind == StoreCommandKind::OpenGameDetail, "Activar banner Hero abre la Ficha de Detalle");
+    st.focusZone = StoreFocusZone::Grid;
 
     st.selectedIndex = 1;
-    const StoreCommand actNonLinked = StoreActivate(st, catalog);
-    Expect(actNonLinked.kind == StoreCommandKind::None && st.qrModalOpen && st.focusZone == StoreFocusZone::QrModal,
-           "Activar juego no vinculado en Tienda abre el modal QR de compra");
+    const StoreCommand actStore = StoreActivate(st, catalog);
+    Expect(actStore.kind == StoreCommandKind::OpenGameDetail && actStore.catalogIndex == 1,
+           "Activar juego en Tienda v1.25 abre la vista dedicada de detalle (OpenGameDetail)");
+    Expect(StoreOpenQrForSelected(st, catalog) && st.qrModalOpen && st.focusZone == StoreFocusZone::QrModal,
+           "StoreOpenQrForSelected abre el modal QR de compra");
 
     auto testQrEncoder = [](const std::string&, QrMatrix& out) -> bool {
         out.size = 25;
@@ -316,8 +371,12 @@ static void TestStoreAndSearchViewsV120() {
     Expect(StoreItemMatchesSearch(catalog[0], st.searchQuery) && !StoreItemMatchesSearch(catalog[1], st.searchQuery),
            "StoreItemMatchesSearch debe filtrar el catalogo de Tienda en vivo");
     const StoreLayout sLay720 = DrawStoreView(c720, font, st, catalog, &cache, nullptr, testQrEncoder, 2200);
-    Expect(!sLay720.gridRect.empty() && !sLay720.searchPillRect.empty() && !sLay720.clearSearchRect.empty() && sLay720.footerRect.bottom() == 720,
-           "Tienda con categoria Todos y busqueda integrada debe ajustarse limpiamente a 1280x720");
+    Expect(sLay720.heroRect.h == 0 && !sLay720.gridRect.empty() && !sLay720.searchPillRect.empty() && !sLay720.clearSearchRect.empty() && sLay720.footerRect.bottom() == 720,
+           "Tienda con busqueda activa oculta el banner y ajusta 6x3 limpiamente a 1280x720");
+    st.searchQuery.clear(); st.scrollRow = 0;
+    const StoreLayout sLayHero720 = DrawStoreView(c720, font, st, catalog, &cache, nullptr, testQrEncoder, 2300);
+    Expect(sLayHero720.heroRect.h > 0 && !sLayHero720.heroPrimaryBtnRect.empty() && !sLayHero720.heroDotRects.empty(),
+           "Tienda sin busqueda en scrollRow 0 debe renderizar el banner destacado GFN con boton y puntos");
 
     SearchViewState sst{};
     sst.signedIn = true;
@@ -430,17 +489,17 @@ static void TestStreamMenuV122() {
     using namespace p4n::ui;
     FontRenderer font;
 
-    // 1. Limite de tiempo de sesion automatico por plan y manual
-    Expect(InferSessionLimitMinutes("FREE", true, SessionLimitPreset::Auto) == 60, "Plan Free debe estimar 60 min");
-    Expect(InferSessionLimitMinutes("Performance", false, SessionLimitPreset::Auto) == 360, "Plan Performance debe estimar 360 min");
-    Expect(InferSessionLimitMinutes("Ultimate", false, SessionLimitPreset::Auto) == 480, "Plan Ultimate debe estimar 480 min");
-    Expect(InferSessionLimitMinutes("FREE", true, SessionLimitPreset::Hour2) == 120, "Preset manual 2h debe devolver 120 min");
+    // 1. Limite de tiempo de sesion 100% automatico por plan de cuenta GFN (v1.25)
+    Expect(InferSessionLimitMinutes("FREE", true) == 60, "Plan Free debe estimar 60 min");
+    Expect(InferSessionLimitMinutes("Performance", false) == 360, "Plan Performance debe estimar 360 min");
+    Expect(InferSessionLimitMinutes("Ultimate", false) == 480, "Plan Ultimate debe estimar 480 min");
 
-    // 2. Pestana General tiene 8 acciones e incluye Finalizar sesion GFN con confirmacion
+    // 2. Pestana General tiene 7 acciones (v1.26.3: incluye Microfono con vumetro y quita Solicitar cuadro clave)
     const auto genItems = BuildStreamMenuTabItems(StreamMenuTab::General);
-    Expect(genItems.size() == 8, "Pestana General del menu lateral debe tener 8 opciones");
+    Expect(genItems.size() == 7, "Pestana General del menu lateral v1.26.3 debe tener 7 opciones");
     Expect(genItems.front() == StreamMenuItemId::ResumeGame, "Primera opcion debe ser Reanudar juego");
-    Expect(genItems[6] == StreamMenuItemId::BackToCatalog, "Penultima opcion debe ser Volver al catalogo");
+    Expect(genItems[2] == StreamMenuItemId::ToggleMic, "Tercera opcion de General debe ser Microfono");
+    Expect(genItems[5] == StreamMenuItemId::BackToCatalog, "Penultima opcion debe ser Volver al catalogo");
     Expect(genItems.back() == StreamMenuItemId::EndSession, "Ultima opcion debe ser Finalizar sesion GFN");
 
     // 3. Reconocedor de gestos del panel tactil DualShock 4
@@ -505,21 +564,71 @@ static void TestStreamMenuV122() {
                "ComputeStreamMenuDimensions debe caber dentro del framebuffer");
         Canvas c(pw, ph);
         st.activeTab = StreamMenuTab::General;
-        st.selectedItem = 7;
+        st.selectedItem = 2;
+        const StreamMenuCommand micCmd = StreamMenuMoveHorizontal(st, 1);
+        Expect(micCmd.kind == StreamMenuCommandKind::ToggleMic,
+               "Ajuste horizontal en Microfono debe emitir ToggleMic");
+        const StreamMenuCommand micAct = StreamMenuActivate(st);
+        Expect(micAct.kind == StreamMenuCommandKind::ToggleMic,
+               "Pulsar X en Microfono debe emitir ToggleMic");
+        // Validar dibujo del vumetro de microfono en los 3 estados (silenciado, sin micro, activo con nivel)
+        st.micEnabled = true;
+        st.micDeviceOpen = false;
+        st.micLevelPct = 0;
+        (void)DrawStreamMenu(c, font, st, tel, nullptr, 4800);
+        st.micDeviceOpen = true;
+        st.micLevelPct = 65;
+        st.micRateHz = 16000;
+
+        st.selectedItem = 6;
         st.confirmEndSession = false;
         const StreamMenuCommand endFirst = StreamMenuActivate(st);
         Expect(endFirst.kind == StreamMenuCommandKind::None && st.confirmEndSession,
                "Primera pulsacion en Finalizar sesion debe pedir confirmacion");
         const StreamMenuLayout lGen = DrawStreamMenu(c, font, st, tel, nullptr, 5000);
-        Expect(lGen.itemRects.size() == 8, "DrawStreamMenu General debe dibujar 8 opciones");
+        Expect(lGen.itemRects.size() == 7, "DrawStreamMenu General v1.26.3 debe dibujar 7 opciones");
         Expect(lGen.itemRects.back().bottom() <= lGen.footerRect.y,
-               "Las 8 filas de General deben caber sin pisar el pie del menu lateral");
+               "Las 7 filas de General deben caber sin pisar el pie del menu lateral");
         const StreamMenuCommand endSecond = StreamMenuActivate(st);
         Expect(endSecond.kind == StreamMenuCommandKind::EndSession && !st.confirmEndSession,
                "Segunda pulsacion en Finalizar sesion debe emitir EndSession");
         StreamMenuSwitchTab(st, 1);
         const StreamMenuLayout lCtl = DrawStreamMenu(c, font, st, tel, nullptr, 5500);
-        Expect(lCtl.itemRects.size() == 4, "DrawStreamMenu Controles debe dibujar 4 opciones");
+        Expect(lCtl.itemRects.size() == 7, "DrawStreamMenu Controles v1.26.9 debe dibujar 7 opciones (+3 de giroscopio)");
+        Expect(lCtl.pillRects.size() == 7, "DrawStreamMenu Controles debe reportar 7 pillRects centradas");
+        for (size_t pi = 0; pi < lCtl.pillRects.size(); ++pi) {
+            Expect(lCtl.pillRects[pi].x >= lCtl.itemRects[pi].x &&
+                   lCtl.pillRects[pi].right() <= lCtl.itemRects[pi].right(),
+                   "Cada pildora debe quedar completamente dentro de su fila");
+        }
+        // Validar menu de seleccion desplegable (v1.26.8) en Modo del panel tactil (item 0)
+        st.selectedItem = 0;
+        const StreamMenuCommand openPickerCmd = StreamMenuActivate(st);
+        Expect(openPickerCmd.kind == StreamMenuCommandKind::None && st.pickerOpen &&
+               st.pickerItem == StreamMenuItemId::TouchpadMode,
+               "Pulsar X en Modo del panel tactil debe abrir el menu de seleccion");
+        const StreamMenuLayout lPick = DrawStreamMenu(c, font, st, tel, nullptr, 5550);
+        Expect(!lPick.pickerModalRect.empty() && lPick.pickerOptionRects.size() == 2,
+               "El menu de seleccion de TouchpadMode debe dibujar 2 opciones dentro del panel");
+        StreamMenuMoveVertical(st, 1);
+        const StreamMenuCommand commitPick = StreamMenuActivate(st);
+        Expect(!st.pickerOpen && commitPick.kind == StreamMenuCommandKind::SetTouchpadMode &&
+               commitPick.value == static_cast<int>(TouchpadMode::Mouse),
+               "Confirmar segunda opcion en picker debe emitir SetTouchpadMode=Mouse y cerrar");
+        // Cancelar picker con Circulo sin cerrar el menu lateral
+        st.selectedItem = 3; // Zona muerta
+        (void)StreamMenuActivate(st);
+        Expect(st.pickerOpen, "Zona muerta debe abrir su menu de seleccion");
+        Expect(StreamMenuCancel(st) && !st.pickerOpen, "StreamMenuCancel debe cerrar el picker");
+        // Validar interaccion en Controles: item 2 = Vibracion DS4, item 3 = Zona muerta sticks
+        st.selectedItem = 2;
+        const StreamMenuCommand cmdRumble = StreamMenuMoveHorizontal(st, 1);
+        Expect(cmdRumble.kind == StreamMenuCommandKind::ToggleRumble,
+               "Ajuste horizontal en Vibracion DS4 debe emitir ToggleRumble");
+        st.selectedItem = 3;
+        const StreamMenuCommand cmdDz = StreamMenuMoveHorizontal(st, -1);
+        Expect(cmdDz.kind == StreamMenuCommandKind::AdjustStickDeadzone && cmdDz.direction == -1,
+               "Ajuste horizontal en Zona muerta debe emitir AdjustStickDeadzone");
         StreamMenuSwitchTab(st, 1);
         Expect(st.activeTab == StreamMenuTab::Shortcuts, "Tercera pestana del menu lateral debe ser Atajos");
         const StreamMenuLayout lSh = DrawStreamMenu(c, font, st, tel, nullptr, 6000);
@@ -580,7 +689,7 @@ static void TestV124ViewsAndControls() {
 
     for (auto res : std::array<std::pair<int,int>, 2>{{{1920, 1080}, {1280, 720}}}) {
         Canvas c(res.first, res.second);
-        (void)DrawLibraryView(c, font, lst, lgames, &cache, nullptr, 4000);
+        (void)DrawLibraryView(c, font, lst, lgames, lgames, &cache, nullptr, 4000);
         const AboutLayout aLay = DrawAboutView(c, font, aboutSt, nullptr);
         Expect(!aLay.leftCardRect.empty() && !aLay.rightCardRect.empty() && aLay.footerRect.bottom() == res.second,
                "DrawAboutView (sin QR) debe renderizar limpiamente en 1080p y 720p");
@@ -601,6 +710,272 @@ static void TestV124ViewsAndControls() {
            "Activar fila Mantener sesion en Perfil debe emitir ToggleRemember");
 }
 
+
+static void TestV125DetailHudAndThumbCache() {
+    using namespace p4n::ui;
+    FontRenderer font;
+    UiImageCache cache;
+
+    // 1. Miniatura RGB565 persistente en disco (.t565)
+    {
+        const std::string tmpDir = "build/tmp_t565_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
+        std::filesystem::create_directories(tmpDir, ec);
+        RgbaImage src{};
+        src.width = 48; src.height = 64;
+        src.pixels.resize(48u * 64u * 4u);
+        for (size_t i = 0; i < 48u * 64u; ++i) {
+            src.pixels[i * 4 + 0] = static_cast<uint8_t>((i * 5) & 0xF8);
+            src.pixels[i * 4 + 1] = static_cast<uint8_t>((i * 9) & 0xFC);
+            src.pixels[i * 4 + 2] = static_cast<uint8_t>((i * 13) & 0xF8);
+            src.pixels[i * 4 + 3] = 255u;
+        }
+        const std::string tp = UiImageCache::ThumbPathFor(tmpDir, "https://cdn.example/boxart.jpg", ImageSlotKind::Cover);
+        Expect(UiImageCache::SaveRgb565Thumb(tmpDir, tp, src), "SaveRgb565Thumb debe guardar .t565");
+        RgbaImage dst{};
+        Expect(UiImageCache::LoadRgb565Thumb(tp, 48, 64, dst) && dst.valid(), "LoadRgb565Thumb debe recargar exactamente");
+        Expect(!UiImageCache::LoadRgb565Thumb(tp, 64, 64, dst), "LoadRgb565Thumb debe rechazar tamano distinto");
+        std::filesystem::remove_all(tmpDir, ec);
+    }
+
+    // 2. Vista dedicada de detalle del juego (page 10) + QR modal
+    {
+        auto testQr = [](const std::string&, QrMatrix& out) -> bool {
+            out.size = 25; out.modules.assign(25u * 25u, 0u);
+            for (int i = 0; i < 625; ++i) out.modules[static_cast<size_t>(i)] = static_cast<uint8_t>(i & 1);
+            return true;
+        };
+        GameDetailState gd{};
+        gd.signedIn = true;
+        gd.catalogIndex = 7;
+        gd.fromStore = true;
+        gd.title = "Cyberpunk 2077";
+        gd.publisher = "CD PROJEKT RED";
+        gd.store = "STEAM";
+        gd.genresText = "RPG, Accion";
+        gd.availableStores = {"STEAM", "EPIC", "GOG"};
+        gd.linked = false;
+        gd.isFreeToPlay = false;
+        gd.hasLaunchId = true;
+        gd.supportedControls = kUiControlGamepad | kUiControlKeyboardMouse;
+
+        // Juego de pago no poseido: abre modal QR multi-tienda y NO permite lanzar/hacer cola
+        const GameDetailCommand c1 = GameDetailActivate(gd);
+        Expect(c1.kind == GameDetailCommandKind::None && gd.qrModalOpen,
+               "Activar juego de pago no poseido en GameDetail abre el modal de tiendas/QR");
+        (void)GameDetailMoveHorizontal(gd, 1);
+        Expect(gd.selectedStoreIndex == 1 && GameDetailActiveStore(gd) == "EPIC",
+               "Derecha en modal QR multi-tienda cambia a la siguiente tienda disponible");
+        for (auto res : std::array<std::pair<int,int>, 2>{{{1920, 1080}, {1280, 720}}}) {
+            Canvas c(res.first, res.second);
+            const GameDetailLayout lay = DrawGameDetailView(c, font, gd, &cache, nullptr, testQr, 5000);
+            Expect(!lay.primaryBtnRect.empty() && !lay.qrModalRect.empty() && lay.qrLaunchBtnRect.empty() &&
+                       lay.storeChipRects.size() == 3u && lay.qrModalRect.bottom() < res.second,
+                   "GameDetail muestra todas las tiendas y bloquea el boton de cola en juegos no poseidos");
+        }
+        const GameDetailCommand qrConfirm = GameDetailActivate(gd);
+        Expect(qrConfirm.kind == GameDetailCommandKind::None && !gd.qrModalOpen,
+               "Confirmar en modal QR de juego no poseido NO lanza cola, solo cierra modal");
+        Expect(GameDetailCancel(gd).kind == GameDetailCommandKind::Back,
+               "GameDetailCancel vuelve a la pantalla anterior");
+
+        // Juego Free-to-Play no reclamado: emite ClaimFreeGame directamente desde la app
+        gd.isFreeToPlay = true;
+        gd.selectedAction = 0;
+        const GameDetailCommand cClaim = GameDetailActivate(gd);
+        Expect(cClaim.kind == GameDetailCommandKind::ClaimFreeGame && cClaim.selectedStore == "EPIC",
+               "Activar juego Free-to-Play no reclamado debe emitir ClaimFreeGame con la tienda seleccionada");
+
+        // Una vez reclamado/vinculado lanza directamente
+        gd.linked = true;
+        gd.selectedAction = 0;
+        const GameDetailCommand cLaunch = GameDetailActivate(gd);
+        Expect(cLaunch.kind == GameDetailCommandKind::LaunchGame && cLaunch.catalogIndex == 7,
+               "Juego vinculado en GameDetail lanza directamente");
+    }
+
+    // 3. HUD flotante moderno (ui_stats_hud) en 1080p y 720p
+    {
+        StatsHudData hd{};
+        hd.streamFps = 60;
+        hd.nvidiaFps = 60;
+        hd.packetLossPct10 = 4;
+        hd.packetLossCount = 2;
+        hd.droppedFps = 0;
+        hd.totalDroppedFrames = 3;
+        hd.rttMs = 21;
+        hd.bitrateKbps = 34200;
+        hd.resW = 1920;
+        hd.resH = 1080;
+        hd.serverRegion = "US Florida · NP-MIA-02";
+        for (auto res : std::array<std::pair<int,int>, 2>{{{1920, 1080}, {1280, 720}}}) {
+            int hw = 0, hh = 0, ox = 0, oy = 0;
+            ComputeStatsHudDimensions(res.first, res.second, hw, hh, ox, oy);
+            Expect(hw > 0 && hh > 0 && ox + hw <= res.first && oy + hh <= res.second,
+                   "ComputeStatsHudDimensions debe caber en 1080p y 720p");
+            Canvas c(hw, hh);
+            DrawStatsHud(c, font, hd);
+            Expect(!c.Empty(), "DrawStatsHud debe rellenar el lienzo");
+        }
+    }
+}
+
+
+static void TestVirtualKeyboardV1268() {
+    using namespace p4n::ui;
+    FontRenderer font;
+
+    VirtualKeyboardState vk{};
+    ResetVirtualKeyboardState(vk, 0);  // Espanol
+    Expect(vk.open && vk.language == 0 && !vk.symbolsLayer, "ResetVirtualKeyboardState ES debe abrir en QWERTY");
+    Expect(VirtualKeyboardRowCount() == 5, "Teclado virtual debe tener 5 filas");
+
+    // Dimensiones validas en 1080p y 720p y renderizado ES / EN / Simbolos
+    for (auto fb : std::array<std::pair<int,int>, 2>{{{1920, 1080}, {1280, 720}}}) {
+        int kw = 0, kh = 0, ox = 0, oy = 0;
+        ComputeVirtualKeyboardDimensions(fb.first, fb.second, kw, kh, ox, oy);
+        Expect(kw > 0 && kh > 0 && (kw % 4) == 0 && ox >= 0 && oy >= 0 &&
+               ox + kw <= fb.first && oy + kh <= fb.second,
+               "ComputeVirtualKeyboardDimensions debe encajar en la franja inferior con ancho multiplo de 4");
+        Canvas c(kw, kh);
+        vk.language = 0; vk.symbolsLayer = false;
+        const VirtualKeyboardLayout lEs = DrawVirtualKeyboard(c, font, vk, 1000);
+        Expect(lEs.keyRects.size() >= 50, "Capa QWERTY ES debe renderizar todas las teclas");
+        vk.language = 1; vk.symbolsLayer = true;
+        const VirtualKeyboardLayout lSym = DrawVirtualKeyboard(c, font, vk, 1100);
+        Expect(lSym.keyRects.size() >= 50, "Capa Simbolos/F1-F12 EN debe renderizar todas las teclas");
+    }
+
+    // Probar Shift adherente + tecla alfabetica (A -> Shift+A y auto-liberacion de Shift)
+    ResetVirtualKeyboardState(vk, 0);
+    VirtualKeyboardToggleShift(vk);
+    Expect(vk.shiftOnce, "ToggleShift debe activar shiftOnce");
+    vk.cursorRow = 2; vk.cursorCol = 1;  // tecla 'a'/'A'
+    const VirtualKeyEvent evA = VirtualKeyboardActivateFocused(vk);
+    Expect(evA.action == VirtualKeyAction::SendKey && evA.keycode == 'A' &&
+           evA.scancode == 0x1eu && (evA.modifiers & 0x0001u) != 0 && !vk.shiftOnce,
+           "Shift+A debe emitir VK='A', scan=0x1e, Shift y auto-soltar shiftOnce");
+
+    // Probar Ctrl+C
+    vk.cursorRow = 4; vk.cursorCol = 0;  // Ctrl
+    const VirtualKeyEvent evCtrl = VirtualKeyboardActivateFocused(vk);
+    Expect(evCtrl.action == VirtualKeyAction::ToggleCtrl && vk.ctrlHeld, "Pulsar Ctrl debe activar ctrlHeld");
+    vk.cursorRow = 3; vk.cursorCol = 3;  // 'c'
+    const VirtualKeyEvent evCtrlC = VirtualKeyboardActivateFocused(vk);
+    Expect(evCtrlC.action == VirtualKeyAction::SendKey && evCtrlC.keycode == 'C' &&
+           (evCtrlC.modifiers & 0x0002u) != 0 && !vk.ctrlHeld,
+           "Ctrl+C debe emitir VK='C' con modificador Ctrl y liberar ctrlHeld");
+
+    // Probar capa de simbolos (F2 en row=0, col=2)
+    VirtualKeyboardToggleSymbols(vk);
+    Expect(vk.symbolsLayer, "ToggleSymbols debe activar la capa Simbolos/F1-F12");
+    vk.cursorRow = 0; vk.cursorCol = 2;
+    const VirtualKeyEvent evF2 = VirtualKeyboardActivateFocused(vk);
+    Expect(evF2.action == VirtualKeyAction::SendKey && evF2.keycode == 0x71u && evF2.scancode == 0x3cu,
+           "Tecla F2 en capa Simbolos debe emitir VK=0x71, scan=0x3c");
+
+    // Probar atajos rapidos DS4 (Backspace, Space, Enter)
+    const VirtualKeyEvent evBs = VirtualKeyboardQuickBackspace(vk);
+    const VirtualKeyEvent evSp = VirtualKeyboardQuickSpace(vk);
+    const VirtualKeyEvent evEn = VirtualKeyboardQuickEnter(vk);
+    Expect(evBs.keycode == 0x08u && evSp.keycode == 0x20u && evEn.keycode == 0x0du,
+           "Atajos rapidos de teclado virtual (Bksp/Space/Enter) deben emitir codigos reales");
+
+    // Probar tecla Cerrar (row=4, ultima columna)
+    vk.cursorRow = 4; vk.cursorCol = VirtualKeyboardColCount(vk, 4) - 1;
+    const VirtualKeyEvent evClose = VirtualKeyboardActivateFocused(vk);
+    Expect(evClose.action == VirtualKeyAction::Close, "Ultima tecla de fila 4 debe emitir Close");
+}
+
+
+static void TestGyroAimAndSettingsV1269() {
+    using namespace p4n::gyro;
+    using namespace p4n::ui;
+
+    Expect(IsGyroButtonHeld(GyroButtonId::L2, 0u, 45u, 0u), "L2 analogico >= 30 debe activar giroscopio");
+    Expect(!IsGyroButtonHeld(GyroButtonId::L2, 0u, 10u, 0u), "L2 en reposo no debe activar giroscopio");
+    Expect(IsGyroButtonHeld(GyroButtonId::R1, 0x0800u, 0u, 0u), "R1 digital debe activar giroscopio");
+    GyroButtonId cap = GyroButtonId::L2;
+    Expect(DetectPressedGyroButton(0x0400u, 0u, 0u, cap) && cap == GyroButtonId::L1,
+           "Modo escucha debe capturar L1");
+    Expect(!DetectPressedGyroButton(0x2000u, 0u, 0u, cap),
+           "Circulo debe quedar reservado para cancelar, no para asignar");
+
+    GyroConfig cfg{};
+    cfg.enabled = true;
+    cfg.outputMode = GyroOutputMode::RightStick;
+    cfg.sensitivityPct = 100;
+    cfg.accelMode = GyroAccelMode::Low;
+    cfg.axisMode = GyroAxisMode::Combined;
+
+    GyroCalibrator cal{};
+    cal.Start(1000u, 1500u, 350u);
+    // Pico al pulsar/soltar X dentro de los primeros 350 ms debe ignorarse
+    (void)cal.Update(1100u, 2.50f, -1.80f, 0.90f, cfg);
+    for (int i = 0; i < 60; ++i) {
+        (void)cal.Update(1360u + static_cast<uint32_t>(i * 25), 0.02f, -0.03f, 0.01f, cfg);
+    }
+    const bool calDone = cal.Update(2900u, 0.02f, -0.03f, 0.01f, cfg);
+    Expect(calDone && cal.lastResult == 1, "Calibracion estable (ignorando pico de 350 ms al soltar X) debe completarse con exito");
+    Expect(std::abs(cfg.biasX - 0.02f) < 0.002f && std::abs(cfg.biasY - (-0.03f)) < 0.002f,
+           "Calibracion debe medir el sesgo exacto de biasX y biasY");
+    Expect(DecodeGyroBiasMrad10(EncodeGyroBiasMrad10(cfg.biasY)) < -0.029f,
+           "Codificacion entera de sesgo para settings.cfg debe preservar precision");
+
+    GyroFilterState flt{};
+    const float flatAccel[3] = {0.0f, 1.0f, 0.0f};
+    const float tiltedAccel[3] = {0.0f, 0.866f, 0.5f};
+    const GyroOutput restOut = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY, cfg.biasZ, 0.008f, true, 0.0f, 0.0f, flatAccel);
+    Expect(restOut.active && restOut.outRx == 0.0f && restOut.outRy == 0.0f,
+           "En reposo compensado con bias el giroscopio no debe mover la mira");
+    const GyroOutput turnRight = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 0.60f, cfg.biasZ, 0.008f, true, 0.10f, 0.0f, tiltedAccel);
+    Expect(turnRight.active && turnRight.outRx > 0.25f && turnRight.outRx <= 1.0f,
+           "Girar a la derecha (-vel.y) en Player-Space debe sumar desplazamiento fluido al stick derecho");
+    const GyroOutput withThumb = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 0.20f, cfg.biasZ, 0.008f, true, 0.45f, 0.0f, tiltedAccel);
+    Expect(withThumb.active && withThumb.outRx >= 0.45f && withThumb.outRx <= 1.0f,
+           "Pulgar + giroscopio deben sumarse suavemente con rebase de postura");
+    const GyroOutput released = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 1.0f, cfg.biasZ, 0.008f, false, 0.15f, -0.20f, tiltedAccel);
+    Expect(!released.active && std::abs(released.outRx - 0.15f) < 0.001f && std::abs(released.outRy - (-0.20f)) < 0.001f,
+           "Al soltar el boton mantener el stick fisico debe pasar intacto");
+
+    cfg.outputMode = GyroOutputMode::Mouse;
+    flt.Reset();
+    const GyroOutput mouseOut = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 1.2f, cfg.biasZ, 0.016f, true, 0.0f, 0.0f);
+    Expect(mouseOut.active && mouseOut.mouseDx > 0 && mouseOut.mouseDy == 0,
+           "Modo Raton 1:1 debe generar mouseDx positivo al girar a la derecha");
+
+    FontRenderer font;
+    SettingsViewState st{};
+    st.language = 0;
+    st.activeBlock = SettingsBlock::Gyro;
+    st.focusZone = SettingsFocusZone::Items;
+    st.selectedItem = 1;
+    const SettingsCommand listenCmd = SettingsActivate(st, 0);
+    Expect(listenCmd.kind == SettingsCommandKind::StartGyroButtonListen,
+           "Activar Boton de activacion en Configuracion debe iniciar modo escucha");
+    st.selectedItem = 6;
+    const SettingsCommand calCmd = SettingsActivate(st, 0);
+    Expect(calCmd.kind == SettingsCommandKind::StartGyroCalibration,
+           "Activar Calibrar giroscopio debe iniciar la rutina de calibracion");
+
+    SettingsValues vals{};
+    vals.gyroEnabled = true;
+    vals.gyroCalibrating = true;
+    vals.gyroCalibProgressPct = 65;
+    vals.gyroLiveMotionPct = 12;
+    std::vector<SettingsRegionEntry> emptyRegs;
+    for (auto fb : std::array<std::pair<int,int>, 2>{{{1920, 1080}, {1280, 720}}}) {
+        Canvas c(fb.first, fb.second);
+        const SettingsLayout lay = DrawSettingsView(c, font, st, vals, emptyRegs, nullptr, 4000);
+        Expect(lay.itemRects.size() == 7, "Bloque Giroscopio debe renderizar las 7 filas");
+        Expect(lay.blockRects.back().bottom() <= lay.saveBtnRect.y,
+               "Los 5 bloques de Configuracion deben caber sin pisar el boton Guardar");
+        Expect(lay.itemRects.back().bottom() <= lay.contentRect.bottom(),
+               "Las 7 filas de Giroscopio deben caber dentro del panel derecho");
+    }
+}
+
 int main() {
     TestCanvasPrimitivesAndClip();
     TestCoverPreScaleFixedPoint();
@@ -611,9 +986,13 @@ int main() {
     TestImageCacheLruAndClear();
     TestLibraryNavigationAndLaunchOverlay();
     TestV124ViewsAndControls();
+    TestV125DetailHudAndThumbCache();
+    TestVirtualKeyboardV1268();
+    TestGyroAimAndSettingsV1269();
     if (g_failures > 0) {
         std::fprintf(stderr, "ui_canvas_test: %d fallo(s)\n", g_failures);
         return 1;
     }
     return 0;
 }
+

@@ -6,6 +6,7 @@
 #include "../stream_settings.hpp"
 
 #include <algorithm>
+#include <mutex>
 #include <atomic>
 #include <cctype>
 #include <stdexcept>
@@ -28,6 +29,14 @@ constexpr const char* kGraphQlEndpoint     = "https://games.geforce.com/graphql"
 constexpr const char* kClientVersion       = "2.0.80.173";
 constexpr const char* kLcarsClientId       = "ec7e38d4-03af-4b58-b131-cfb0495903ab";
 constexpr const char* kDefaultLocale       = "en_US";
+std::mutex g_catalogLocaleMutex;
+std::string g_catalogLocale = "es_ES";
+
+std::string ActiveCatalogLocale()
+{
+    std::lock_guard<std::mutex> lock(g_catalogLocaleMutex);
+    return g_catalogLocale.empty() ? std::string(kDefaultLocale) : g_catalogLocale;
+}
 constexpr const char* kPanelsQueryHash = "f8e26265a5db5c20e1334a6872cf04b6e3970507697f6ae55a6ddefa5420daf0";
 constexpr const char* kLibraryWithTimeQueryHash = "039e8c0d553972975485fee56e59f2549d2fdb518e247a42ab5022056a74406f";
 constexpr const char* kPlayOrigin          = "https://play.geforcenow.com";
@@ -374,7 +383,7 @@ void ThrowIfGraphQlFailed(json_t* root)
 std::string BuildLibraryUrl(const std::string& vpc_id, bool with_library_time)
 {
     const std::string variables =
-        std::string("{\"vpcId\":\"") + vpc_id + "\",\"locale\":\"" + kDefaultLocale +
+        std::string("{\"vpcId\":\"") + vpc_id + "\",\"locale\":\"" + ActiveCatalogLocale() +
         "\",\"panelNames\":[\"LIBRARY\"]}";
 
     const std::string extensions =
@@ -541,7 +550,9 @@ CatalogPage ParseCatalogPage(JsonPtr& root, const std::string& cursor)
     return page;
 }
 
-std::atomic<int> g_catalogControlsSchemaMode{0};
+// v1.26.0: arrancar directo en modo 1 (items { supportedControls }) evitando el
+// HTTP 400 sistematico del esquema antiguo gfn { supportedControls }.
+std::atomic<int> g_catalogControlsSchemaMode{1};
 
 std::string BuildCatalogRequestBody(
     const std::string& vpc_id, const std::string& search_query,
@@ -642,7 +653,7 @@ query GetSearchFilterResults($vpcId: String!, $locale: String!, $sortString: Str
     JsonPtr variables(json_object(), &json_decref);
     json_object_set_new(body.get(), "query", json_string(selectedQuery));
     json_object_set_new(variables.get(), "vpcId", json_string(vpc_id.c_str()));
-    json_object_set_new(variables.get(), "locale", json_string(kDefaultLocale));
+    json_object_set_new(variables.get(), "locale", json_string(ActiveCatalogLocale().c_str()));
     json_object_set_new(
         variables.get(), "sortString",
         json_string("itemMetadata.relevance:DESC,sortName:ASC"));
@@ -773,14 +784,37 @@ std::vector<LoginProvider> GfnClient::FetchLoginProviders() const
     return providers;
 }
 
+void GfnClient::SetCatalogLocale(const std::string& locale)
+{
+    std::lock_guard<std::mutex> lock(g_catalogLocaleMutex);
+    g_catalogLocale = locale.empty() ? std::string(kDefaultLocale) : locale;
+}
+
+std::string GfnClient::CatalogLocale()
+{
+    return ActiveCatalogLocale();
+}
+
 std::vector<PublicGame> GfnClient::FetchPublicGames() const
 {
     const std::string proxy_url = community_proxy::EnabledUrl(LoadStreamSettings());
-    const HttpResponse response = http_client_.Get(
-        kPublicCatalogEndpoint,
+    const std::string loc = ActiveCatalogLocale();
+    std::string endpoint = kPublicCatalogEndpoint;
+    if (loc.rfind("es", 0) == 0)
+        endpoint = "https://static.nvidiagrid.net/supported-public-game-list/locales/gfnpc-es-ES.json";
+    HttpResponse response = http_client_.Get(
+        endpoint,
         kUserAgent,
         {"Accept: application/json"},
         proxy_url);
+    if (response.status_code != 200 && endpoint != kPublicCatalogEndpoint)
+    {
+        response = http_client_.Get(
+            kPublicCatalogEndpoint,
+            kUserAgent,
+            {"Accept: application/json"},
+            proxy_url);
+    }
 
     if (response.status_code != 200)
     {

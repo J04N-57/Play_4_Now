@@ -68,6 +68,7 @@ struct PeerConnection {
   int dtls_handshake_attempts;
   uint32_t dtls_handshake_started_ms;
   int sctp_create_attempted;
+  int last_rtp_tx_result;
   int completed_udp_packets;
   int completed_rtcp_packets;
   int completed_dtls_packets;
@@ -388,8 +389,13 @@ static void peer_connection_log_candidate_pairs(PeerConnection* pc, const char* 
 
 static void peer_connection_outgoing_rtp_packet(uint8_t* data, size_t size, void* user_data) {
   PeerConnection* pc = (PeerConnection*)user_data;
-  dtls_srtp_encrypt_rtp_packet(&pc->dtls_srtp, data, (int*)&size);
-  agent_send(&pc->agent, data, size);
+  int out_len = (int)size;
+  const int srtp_rc = dtls_srtp_encrypt_rtp_packet(&pc->dtls_srtp, data, &out_len);
+  if (srtp_rc != 0) {
+    pc->last_rtp_tx_result = -1000 - srtp_rc;
+    return;
+  }
+  pc->last_rtp_tx_result = agent_send(&pc->agent, data, out_len);
 }
 
 static int peer_connection_dtls_srtp_recv(void* ctx, unsigned char* buf, size_t len) {
@@ -580,12 +586,25 @@ void peer_connection_close(PeerConnection* pc) {
   pc->state = PEER_CONNECTION_CLOSED;
 }
 
+void peer_connection_set_audio_tx_config(PeerConnection* pc, uint32_t ssrc, uint32_t timestamp_increment) {
+  if (!pc)
+    return;
+  if (ssrc != 0)
+    pc->artp_encoder.ssrc = ssrc;
+  if (timestamp_increment != 0)
+    pc->artp_encoder.timestamp_increment = timestamp_increment;
+}
+
 int peer_connection_send_audio(PeerConnection* pc, const uint8_t* buf, size_t len) {
-  if (pc->state != PEER_CONNECTION_COMPLETED) {
+  if (!pc || pc->state != PEER_CONNECTION_COMPLETED) {
     // LOGE("dtls_srtp not connected");
     return -1;
   }
-  return rtp_encoder_encode(&pc->artp_encoder, buf, len);
+  pc->last_rtp_tx_result = 0;
+  const int rc = rtp_encoder_encode(&pc->artp_encoder, buf, len);
+  if (rc < 0)
+    return rc;
+  return pc->last_rtp_tx_result;
 }
 
 int peer_connection_send_video(PeerConnection* pc, const uint8_t* buf, size_t len) {
@@ -1332,6 +1351,15 @@ int peer_connection_get_rtt_ms(PeerConnection* pc) {
   if (!pc)
     return -1;
 
+  // v1.25.2: ICE solo mide RTT durante el connectivity check inicial y queda congelado
+  // toda la partida. Cuando SCTP esta conectado, usrsctp actualiza el SRTT continuamente
+  // con los paquetes de entrada y heartbeats cada 2 s.
+  if (sctp_is_connected(&pc->sctp)) {
+    const int sctp_rtt_ms = sctp_get_rtt_ms(&pc->sctp);
+    if (sctp_rtt_ms > 0)
+      return sctp_rtt_ms;
+  }
+
   const int ice_rtt_ms = agent_get_rtt_ms(&pc->agent);
   return ice_rtt_ms >= 0 ? ice_rtt_ms : sctp_get_rtt_ms(&pc->sctp);
 }
@@ -1351,3 +1379,4 @@ int peer_connection_get_video_rtp_stats(PeerConnection* pc, PeerVideoRtpStats* s
   stats->nack_packets_requested = pc->video_nack_packets_requested;
   return 0;
 }
+

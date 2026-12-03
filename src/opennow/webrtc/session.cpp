@@ -150,6 +150,7 @@ WebRtcSession::WebRtcSession(
     opennow::WriteStreamStartupStage("audio_pipeline_initializing");
     audio_ = std::make_unique<AudioPipeline>();
     audio_->configure(settings_.audio_volume, settings_.audio_buffer_ms);
+    mic_ = std::make_unique<AudioInputPipeline>();
     opennow::WriteStreamStartupStage("audio_pipeline_ready");
 
     const bool previous_nvdec_crash = settings_.video_backend == "Auto" &&
@@ -343,6 +344,13 @@ void WebRtcSession::start() {
         AppendStreamLog(std::string("AUDIO pipeline_start=") +
                         (audio_started ? "ok" : "failed") + " " + audio_->debug_info());
     }
+    if (mic_) {
+        const bool mic_started = mic_->start(
+            [this](const uint8_t* data, size_t size) { send_microphone_opus(data, size); },
+            mic_enabled_.load(std::memory_order_acquire));
+        AppendStreamLog(std::string("MIC pipeline_start=") +
+                        (mic_started ? "ok" : "failed") + " " + mic_->debug_info());
+    }
     start_decoder_worker();
     start_network_worker();
 }
@@ -419,8 +427,9 @@ void WebRtcSession::network_loop() {
                         if (remote_ssrc != 0) {
                             const uint32_t max_kbps = static_cast<uint32_t>(
                                 settings_.bitrate_kbps > 0 ? settings_.bitrate_kbps : 25000);
-                            const uint32_t min_kbps = std::min<uint32_t>(
-                                max_kbps, max_kbps >= 15000u ? 8000u : 6000u);
+                            // v1.26.0: permitir que REMB descienda hasta 3000 kbps bajo perdida UDP
+                            // severa para que los keyframes entren completos, subiendo +8%/s al limpiar.
+                            const uint32_t min_kbps = std::min<uint32_t>(max_kbps, 3000u);
                             if (remb_current_kbps_ == 0 || remb_current_kbps_ > max_kbps) {
                                 remb_current_kbps_ = max_kbps;
                             }
@@ -682,6 +691,7 @@ void WebRtcSession::poll() {
             if (keyframe_needed)
                 request_keyframe("decoder_resync");
             maybe_open_datachannel();
+            maybe_send_input_handshake_ack();
             maybe_activate_input();
             maybe_send_startup_control_messages();
             maybe_send_input_heartbeat();
@@ -721,6 +731,9 @@ void WebRtcSession::stop() {
     if (network_thread_.joinable())
         network_thread_.join();
 #endif
+
+    if (mic_)
+        mic_->stop();
 
     if (audio_)
         audio_->stop();
@@ -771,5 +784,64 @@ void WebRtcSession::stop() {
     if (nvdec_marker_owned_) {
         std::remove(kNvdecActiveMarker);
         nvdec_marker_owned_ = false;
+    }
+}
+
+void WebRtcSession::set_microphone_enabled(bool enabled) {
+    mic_enabled_.store(enabled, std::memory_order_release);
+    if (mic_) {
+        mic_->set_enabled(enabled);
+    }
+    AppendStreamLog(std::string("MIC set_enabled=") + (enabled ? "1" : "0"));
+}
+
+bool WebRtcSession::is_microphone_enabled() const {
+    return mic_enabled_.load(std::memory_order_acquire);
+}
+
+bool WebRtcSession::is_microphone_device_open() const {
+    return mic_ && mic_->is_device_open();
+}
+
+int WebRtcSession::get_microphone_level() const {
+    return mic_ ? mic_->get_input_level() : 0;
+}
+
+uint32_t WebRtcSession::get_microphone_rate() const {
+    return mic_ ? mic_->get_capture_rate() : 0;
+}
+
+void WebRtcSession::send_microphone_opus(const uint8_t* data, size_t size) {
+    if (!data || size == 0)
+        return;
+    if (stop_requested_.load(std::memory_order_acquire) ||
+        !peer_ever_completed_.load(std::memory_order_acquire) ||
+        !mic_enabled_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    if (!pc_ || peer_connection_get_state(pc_) != PEER_CONNECTION_COMPLETED)
+        return;
+    const int rc = peer_connection_send_audio(pc_, data, size);
+    if (rc > 0) {
+        const uint64_t ok = mic_srtp_ok_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (ok == 1 || ok == 100 || (ok % 1000) == 0) {
+            char mdet[128];
+            std::snprintf(mdet, sizeof(mdet), "ok=%llu fail=%llu last_bytes=%d opus_bytes=%zu",
+                          static_cast<unsigned long long>(ok),
+                          static_cast<unsigned long long>(mic_srtp_fail_.load(std::memory_order_relaxed)),
+                          rc, size);
+            opennow::LogAppLifecycleEvent("MIC_SRTP_TX", mdet);
+        }
+    } else {
+        const uint64_t fail = mic_srtp_fail_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (fail <= 5 || (fail % 200) == 0) {
+            char mdet[128];
+            std::snprintf(mdet, sizeof(mdet), "rc=%d fail=%llu ok=%llu opus_bytes=%zu",
+                          rc, static_cast<unsigned long long>(fail),
+                          static_cast<unsigned long long>(mic_srtp_ok_.load(std::memory_order_relaxed)),
+                          size);
+            opennow::LogAppLifecycleEvent("MIC_SRTP_ERR", mdet);
+        }
     }
 }

@@ -31,11 +31,14 @@ std::string ShortStoreLabel(const std::string& raw) {
 
 Rgba StoreBadgeBg(const std::string& store) {
     const std::string up = ShortStoreLabel(store);
-    if (up == "STEAM") return Rgba{42, 71, 94, 255};
-    if (up == "EPIC GAMES") return Rgba{54, 58, 66, 255};
-    if (up == "UBISOFT") return Rgba{44, 68, 124, 255};
-    if (up == "XBOX") return Rgba{28, 118, 48, 255};
-    return Rgba{36, 44, 54, 255};
+    if (up == "STEAM") return Rgba{32, 58, 82, 240};
+    if (up == "EPIC GAMES") return Rgba{42, 46, 54, 240};
+    if (up == "UBISOFT") return Rgba{36, 58, 112, 240};
+    if (up == "XBOX") return Rgba{22, 104, 42, 240};
+    if (up == "GOG") return Rgba{92, 42, 118, 240};
+    if (up == "EA APP") return Rgba{122, 34, 42, 240};
+    if (up == "BATTLE.NET") return Rgba{22, 74, 128, 240};
+    return Rgba{32, 40, 50, 240};
 }
 
 std::string MakeInitials(const std::string& title) {
@@ -84,6 +87,14 @@ inline uint32_t GenreBit(StoreGenre g) {
     return 1u << static_cast<unsigned>(g);
 }
 
+bool ShouldShowStoreHero(const StoreViewState& st, int gameCount) {
+    return st.searchQuery.empty() && st.scrollRow == 0 && gameCount > 0;
+}
+
+int EffectiveStoreVisibleRows(const StoreViewState& st, int gameCount) {
+    return ShouldShowStoreHero(st, gameCount) ? 2 : kStoreGridVisibleRows;
+}
+
 }  // namespace
 
 const char* StoreCategoryLabel(StoreCategory cat, int language) {
@@ -111,8 +122,14 @@ const char* StoreGenreLabel(StoreGenre genre, int language) {
 }
 
 std::string BuildStorePurchaseUrl(const std::string& title, const std::string& store, const std::string& explicitUrl) {
-    if (!explicitUrl.empty() && explicitUrl.rfind("http", 0) == 0) return explicitUrl;
     const std::string st = ShortStoreLabel(store);
+    if (!explicitUrl.empty() && explicitUrl.rfind("http", 0) == 0) {
+        // Solo usar steamUrl explicita si la tienda elegida es Steam
+        const bool isSteamUrl = (explicitUrl.find("steampowered.com") != std::string::npos);
+        if (!isSteamUrl || st == "STEAM") {
+            return explicitUrl;
+        }
+    }
     const std::string q = UrlEncodeQuery(title);
     if (st == "EPIC GAMES") return "https://store.epicgames.com/browse?q=" + q;
     if (st == "UBISOFT") return "https://store.ubisoft.com/search?q=" + q;
@@ -121,6 +138,36 @@ std::string BuildStorePurchaseUrl(const std::string& title, const std::string& s
     if (st == "EA APP") return "https://www.ea.com/games/library/pc-download?q=" + q;
     if (st == "BATTLE.NET") return "https://shop.battle.net/search?q=" + q;
     return "https://store.steampowered.com/search/?term=" + q;
+}
+
+std::vector<int> BuildStoreHeroSlides(const std::vector<StoreGameItem>& games) {
+    std::vector<int> slides;
+    slides.reserve(kStoreHeroMaxSlides);
+    auto addIfNew = [&](int idx) {
+        if (static_cast<int>(slides.size()) >= kStoreHeroMaxSlides) return;
+        if (std::find(slides.begin(), slides.end(), idx) == slides.end()) {
+            slides.push_back(idx);
+        }
+    };
+    // 1. Priorizar nuevos lanzamientos / GFN Jueves con arte panoramico real
+    for (int i = 0; i < static_cast<int>(games.size()) && static_cast<int>(slides.size()) < kStoreHeroMaxSlides; ++i) {
+        const auto& g = games[static_cast<size_t>(i)];
+        if ((g.isNewRelease || g.isGfnThursday) && !g.heroImageUrl.empty()) {
+            addIfNew(i);
+        }
+    }
+    // 2. Completar con destacados con arte panoramico
+    for (int i = 0; i < static_cast<int>(games.size()) && static_cast<int>(slides.size()) < kStoreHeroMaxSlides; ++i) {
+        const auto& g = games[static_cast<size_t>(i)];
+        if (!g.heroImageUrl.empty()) {
+            addIfNew(i);
+        }
+    }
+    // 3. Respaldo con primeros titulos disponibles (incluso si aun no tienen arte)
+    for (int i = 0; i < static_cast<int>(games.size()) && static_cast<int>(slides.size()) < kStoreHeroMaxSlides; ++i) {
+        addIfNew(i);
+    }
+    return slides;
 }
 
 void ClassifyStoreGame(StoreGameItem& item, int indexInCatalog, int totalCatalogCount) {
@@ -156,7 +203,6 @@ void ClassifyStoreGame(StoreGameItem& item, int indexInCatalog, int totalCatalog
     static const char* const kNewKeys[] = {"2025", "2026", "REMASTERED", "REMAKE", "DEFINITIVE EDITION", "II", " 2", " 3", " 4"};
     item.isNewRelease = (indexInCatalog < 72) ||
                         ContainsAny(tUp, kNewKeys, sizeof(kNewKeys) / sizeof(kNewKeys[0]));
-
 
     uint32_t mask = GenreBit(StoreGenre::All);
     static const char* const kAction[] = {"ACTION", "ACCION", "COMBAT", "FIGHT", "NINJA", "SOULS", "DEVIL", "ASSASSIN", "BATMAN", "SPIDER", "TOMB RAIDER", "GHOST", "WITCHER", "CYBERPUNK", "MONSTER HUNTER", "YAKUZA"};
@@ -199,6 +245,9 @@ bool StoreItemMatchesSearch(const StoreGameItem& item, const std::string& query)
     const std::string qUp = ToUpperAscii(query);
     if (ToUpperAscii(item.title).find(qUp) != std::string::npos) return true;
     if (ToUpperAscii(item.store).find(qUp) != std::string::npos) return true;
+    for (const auto& s : item.availableStores) {
+        if (ToUpperAscii(s).find(qUp) != std::string::npos) return true;
+    }
     if (ToUpperAscii(item.publisher).find(qUp) != std::string::npos) return true;
     if (ToUpperAscii(item.genresText).find(qUp) != std::string::npos) return true;
     return false;
@@ -214,18 +263,47 @@ void ClampStoreState(StoreViewState& st, int gameCount) {
                               ? 0
                               : std::clamp(st.profileSelection, 0, static_cast<int>(profActions.size()) - 1);
 
+    const int heroMax = std::min(kStoreHeroMaxSlides, std::max(0, gameCount));
+    st.heroCount = heroMax;
+    st.heroIndex = (heroMax > 0) ? std::clamp(st.heroIndex, 0, heroMax - 1) : 0;
+
     if (gameCount <= 0) {
         st.selectedIndex = 0;
         st.scrollRow = 0;
+        if (st.focusZone == StoreFocusZone::Hero) st.focusZone = StoreFocusZone::Categories;
         return;
     }
+
     st.selectedIndex = std::clamp(st.selectedIndex, 0, gameCount - 1);
     const int totalRows = (gameCount + kStoreGridCols - 1) / kStoreGridCols;
-    const int maxScrollRow = std::max(0, totalRows - kStoreGridVisibleRows);
     const int selRow = st.selectedIndex / kStoreGridCols;
-    st.scrollRow = std::clamp(st.scrollRow, 0, maxScrollRow);
-    if (selRow < st.scrollRow) st.scrollRow = selRow;
-    else if (selRow >= st.scrollRow + kStoreGridVisibleRows) st.scrollRow = selRow - kStoreGridVisibleRows + 1;
+
+    if (!st.searchQuery.empty()) {
+        if (st.focusZone == StoreFocusZone::Hero) st.focusZone = StoreFocusZone::Grid;
+        const int maxScrollRow = std::max(0, totalRows - kStoreGridVisibleRows);
+        st.scrollRow = std::clamp(st.scrollRow, 0, maxScrollRow);
+        if (selRow < st.scrollRow) st.scrollRow = selRow;
+        else if (selRow >= st.scrollRow + kStoreGridVisibleRows) st.scrollRow = selRow - kStoreGridVisibleRows + 1;
+    } else {
+        // En scrollRow == 0 se muestra el banner + 2 filas; al bajar a fila >= 2 se oculta el banner y se muestran hasta 3 filas.
+        if (selRow <= 1 && st.scrollRow == 0) {
+            st.scrollRow = 0;
+        } else {
+            const int maxScrollRow = (totalRows <= 2) ? 0 : std::max(1, totalRows - kStoreGridVisibleRows);
+            if (selRow == 0) st.scrollRow = 0;
+            else if (selRow < st.scrollRow) st.scrollRow = selRow;
+            else {
+                const int vis = (st.scrollRow == 0) ? 2 : kStoreGridVisibleRows;
+                if (selRow >= st.scrollRow + vis) {
+                    st.scrollRow = std::max(1, selRow - kStoreGridVisibleRows + 1);
+                }
+            }
+            st.scrollRow = std::clamp(st.scrollRow, 0, maxScrollRow);
+        }
+        if (st.scrollRow > 0 && st.focusZone == StoreFocusZone::Hero) {
+            st.focusZone = StoreFocusZone::Grid;
+        }
+    }
 }
 
 void StoreToggleProfileMenu(StoreViewState& st) {
@@ -259,12 +337,21 @@ StoreCommand StoreMoveHorizontal(StoreViewState& st, int gameCount, int dir) {
         st.topBarSelection = (st.topBarSelection + step + 4) % 4;
         return cmd;
     }
+    if (st.focusZone == StoreFocusZone::Hero) {
+        const int hc = std::min(kStoreHeroMaxSlides, std::max(0, gameCount));
+        if (hc > 0) {
+            st.heroCount = hc;
+            st.heroIndex = (st.heroIndex + step + hc) % hc;
+        }
+        return cmd;
+    }
     if (st.focusZone == StoreFocusZone::Categories) {
         constexpr int kCats = static_cast<int>(StoreCategory::Count);
         st.categoryCursor = (st.categoryCursor + step + kCats) % kCats;
         st.activeCategory = static_cast<StoreCategory>(st.categoryCursor);
         st.selectedIndex = 0;
         st.scrollRow = 0;
+        st.heroIndex = 0;
         cmd.kind = StoreCommandKind::CategoryChanged;
         return cmd;
     }
@@ -295,6 +382,8 @@ StoreCommand StoreMoveVertical(StoreViewState& st, int gameCount, int dir) {
         return cmd;
     }
 
+    const bool heroAvailable = ShouldShowStoreHero(st, gameCount);
+
     if (step < 0) {
         if (st.focusZone == StoreFocusZone::Grid) {
             const int row = st.selectedIndex / kStoreGridCols;
@@ -306,11 +395,25 @@ StoreCommand StoreMoveVertical(StoreViewState& st, int gameCount, int dir) {
                 st.categoryCursor = static_cast<int>(st.activeCategory);
             }
         } else if (st.focusZone == StoreFocusZone::Categories) {
+            if (heroAvailable) {
+                st.focusZone = StoreFocusZone::Hero;
+            } else {
+                st.focusZone = StoreFocusZone::TopBar;
+                st.topBarSelection = static_cast<int>(UiTab::Store);
+            }
+        } else if (st.focusZone == StoreFocusZone::Hero) {
             st.focusZone = StoreFocusZone::TopBar;
             st.topBarSelection = static_cast<int>(UiTab::Store);
         }
     } else {
         if (st.focusZone == StoreFocusZone::TopBar) {
+            if (heroAvailable) {
+                st.focusZone = StoreFocusZone::Hero;
+            } else {
+                st.focusZone = StoreFocusZone::Categories;
+                st.categoryCursor = static_cast<int>(st.activeCategory);
+            }
+        } else if (st.focusZone == StoreFocusZone::Hero) {
             st.focusZone = StoreFocusZone::Categories;
             st.categoryCursor = static_cast<int>(st.activeCategory);
         } else if (st.focusZone == StoreFocusZone::Categories) {
@@ -337,7 +440,8 @@ StoreCommand StoreActivate(StoreViewState& st, const std::vector<StoreGameItem>&
     StoreCommand cmd{};
 
     if (st.qrModalOpen) {
-        if (st.signedIn && st.qrModalItem.hasLaunchId && st.qrModalItem.catalogIndex >= 0) {
+        // v1.26.12: Solo lanzar desde el modal QR si el juego ya pertenece a la biblioteca del usuario
+        if (st.qrModalItem.linked && st.signedIn && st.qrModalItem.hasLaunchId && st.qrModalItem.catalogIndex >= 0) {
             cmd.kind = StoreCommandKind::LaunchGame;
             cmd.catalogIndex = st.qrModalItem.catalogIndex;
         }
@@ -366,8 +470,21 @@ StoreCommand StoreActivate(StoreViewState& st, const std::vector<StoreGameItem>&
         cmd.kind = StoreCommandKind::OpenTab;
         cmd.tab = static_cast<UiTab>(std::clamp(st.topBarSelection, 0, 2));
         if (cmd.tab == UiTab::Store) {
-            st.focusZone = StoreFocusZone::Grid;
+            st.focusZone = ShouldShowStoreHero(st, static_cast<int>(games.size()))
+                               ? StoreFocusZone::Hero
+                               : StoreFocusZone::Grid;
             cmd.kind = StoreCommandKind::None;
+        }
+        return cmd;
+    }
+
+    if (st.focusZone == StoreFocusZone::Hero) {
+        const auto slides = BuildStoreHeroSlides(games);
+        if (!slides.empty()) {
+            const int sIdx = std::clamp(st.heroIndex, 0, static_cast<int>(slides.size()) - 1);
+            const int gIdx = slides[static_cast<size_t>(sIdx)];
+            cmd.kind = StoreCommandKind::OpenGameDetail;
+            cmd.catalogIndex = games[static_cast<size_t>(gIdx)].catalogIndex;
         }
         return cmd;
     }
@@ -376,6 +493,7 @@ StoreCommand StoreActivate(StoreViewState& st, const std::vector<StoreGameItem>&
         st.activeCategory = static_cast<StoreCategory>(st.categoryCursor);
         st.selectedIndex = 0;
         st.scrollRow = 0;
+        st.heroIndex = 0;
         st.focusZone = StoreFocusZone::Grid;
         cmd.kind = StoreCommandKind::CategoryChanged;
         return cmd;
@@ -389,12 +507,8 @@ StoreCommand StoreActivate(StoreViewState& st, const std::vector<StoreGameItem>&
     if (!games.empty()) {
         const int idx = std::clamp(st.selectedIndex, 0, static_cast<int>(games.size()) - 1);
         const auto& item = games[static_cast<size_t>(idx)];
-        if (item.linked && st.signedIn && item.hasLaunchId) {
-            cmd.kind = StoreCommandKind::LaunchGame;
-            cmd.catalogIndex = item.catalogIndex;
-        } else {
-            (void)StoreOpenQrForSelected(st, games);
-        }
+        cmd.kind = StoreCommandKind::OpenGameDetail;
+        cmd.catalogIndex = item.catalogIndex;
     }
     return cmd;
 }
@@ -426,6 +540,7 @@ StoreCommand StoreCycleCategory(StoreViewState& st, int gameCount, int dir) {
     st.categoryCursor = next;
     st.selectedIndex = 0;
     st.scrollRow = 0;
+    st.heroIndex = 0;
     ClampStoreState(st, gameCount);
     cmd.kind = StoreCommandKind::CategoryChanged;
     return cmd;
@@ -462,204 +577,150 @@ StoreLayout DrawStoreView(Canvas& canvas,
 
     const int marginX = sx(theme::kMarginX);
     const int contentW = W - marginX * 2;
-
-    const int heroY = layout.topBar.barRect.bottom() + sy(14);
-    const int heroH = sy(248);
     const int heroRad = std::max(10, sy(theme::kHeroRadius));
-    layout.heroRect = Rect{marginX, heroY, contentW, heroH};
-
-    const StoreGameItem* focused = nullptr;
-    if (!games.empty()) {
-        const int idx = std::clamp(st.selectedIndex, 0, static_cast<int>(games.size()) - 1);
-        focused = &games[static_cast<size_t>(idx)];
-    }
-
-    canvas.FillRoundedGradientH(layout.heroRect, heroRad, theme::kSurface, theme::kSurfaceElevated);
-
-    std::shared_ptr<const RgbaImage> heroImg;
-    if (focused && imageCache) {
-        const std::string& heroUrl = !focused->heroImageUrl.empty() ? focused->heroImageUrl : focused->imageUrl;
-        if (!heroUrl.empty()) {
-            heroImg = imageCache->RequestHeroDebounced(heroUrl, nowMs, 150);
-            if (!heroImg && !focused->imageUrl.empty()) {
-                heroImg = imageCache->RequestCover(focused->imageUrl, true);
-            }
-        }
-    }
-
-    if (heroImg && heroImg->valid()) {
-        canvas.BlitImageCover(*heroImg, layout.heroRect, heroRad, 255);
-        const int leftFadeW = (layout.heroRect.w * 66) / 100;
-        canvas.FillRoundedGradientH(Rect{layout.heroRect.x, layout.heroRect.y, leftFadeW, layout.heroRect.h},
-                                    heroRad, Rgba{10, 13, 17, 248}, Rgba{10, 13, 17, 28});
-        canvas.FillRoundedGradientV(
-            Rect{layout.heroRect.x, layout.heroRect.y + layout.heroRect.h / 2,
-                 layout.heroRect.w, layout.heroRect.h - layout.heroRect.h / 2},
-            heroRad, Rgba{10, 13, 17, 0}, Rgba{10, 13, 17, 200});
-    } else {
-        canvas.FillRoundedGradientH(layout.heroRect, heroRad, Rgba{18, 24, 30, 255}, Rgba{24, 33, 42, 255});
-    }
-
-    canvas.DrawRoundedRectOutline(layout.heroRect, heroRad, 1, theme::kBorderSubtle);
-    canvas.FillRoundedRect(
-        Rect{layout.heroRect.x + sx(4), layout.heroRect.y + sy(20), std::max(4, sx(5)), layout.heroRect.h - sy(40)},
-        3, theme::kLime);
-
-    const int infoX = layout.heroRect.x + sx(40);
-    const int maxInfoW = (layout.heroRect.w * 56) / 100;
-
-    const int badgeY = layout.heroRect.y + sy(22);
-    const int badgePx = std::max(11, sy(14));
     const bool hasSearch = !st.searchQuery.empty();
-    const char* catLabel = hasSearch
-                               ? (en ? "SEARCH RESULTS" : "RESULTADOS DE BÚSQUEDA")
-                               : StoreCategoryLabel(st.activeCategory, st.language);
-    const int catPillW = font.MeasureText(catLabel, badgePx).width + sx(24);
-    const int catPillH = sy(26);
-    canvas.FillRoundedRect(Rect{infoX, badgeY, catPillW, catPillH}, catPillH / 2, theme::kLimeSoftFill);
-    canvas.DrawRoundedRectOutline(Rect{infoX, badgeY, catPillW, catPillH}, catPillH / 2, 1, theme::kLime);
-    font.DrawText(canvas, infoX + catPillW / 2, badgeY + (catPillH - badgePx) / 2,
-                  catLabel, badgePx, theme::kLime, TextAlign::Center);
+    const bool showHero = ShouldShowStoreHero(st, static_cast<int>(games.size()));
 
-    // Píldora de búsqueda integrada en Tienda (activada con △)
-    const int spH = sy(38);
-    const int spPx = std::max(12, sy(16));
-    const int spRight = layout.heroRect.right() - sx(24);
-    if (hasSearch) {
-        const char* clrLbl = en ? "[O] Clear" : "[O] Limpiar";
-        const int clrW = font.MeasureText(clrLbl, spPx).width + sx(26);
-        layout.clearSearchRect = Rect{spRight - clrW, badgeY - sy(4), clrW, spH};
-        canvas.FillRoundedRect(layout.clearSearchRect, spH / 2, Rgba{18, 24, 30, 232});
-        canvas.DrawRoundedRectOutline(layout.clearSearchRect, spH / 2, 1, theme::kBorderStrong);
-        font.DrawText(canvas, layout.clearSearchRect.x + clrW / 2, layout.clearSearchRect.y + (spH - spPx) / 2,
-                      clrLbl, spPx, theme::kTextSecondary, TextAlign::Center);
+    // =========================================================================
+    // Banner destacado estilo GeForce NOW (v1.26.12)
+    // =========================================================================
+    if (showHero) {
+        layout.heroGameIndices = BuildStoreHeroSlides(games);
+        const int slideCount = static_cast<int>(layout.heroGameIndices.size());
+        const int activeSlide = (slideCount > 0) ? std::clamp(st.heroIndex, 0, slideCount - 1) : 0;
+        const auto& heroGame = games[static_cast<size_t>(layout.heroGameIndices[static_cast<size_t>(activeSlide)])];
 
-        const int spW = sx(340);
-        layout.searchPillRect = Rect{layout.clearSearchRect.x - sx(10) - spW, badgeY - sy(4), spW, spH};
-        canvas.FillRoundedRect(layout.searchPillRect, spH / 2, Rgba{14, 22, 12, 238});
-        canvas.DrawRoundedRectOutline(layout.searchPillRect, spH / 2, 2, theme::kLime);
-        const int icS = std::max(14, sy(18));
-        DrawNavIcon(canvas, Rect{layout.searchPillRect.x + sx(14), layout.searchPillRect.y + (spH - icS) / 2, icS, icS},
-                    NavIcon::Search, theme::kLime);
-        const std::string qLabel = "[△] "" + st.searchQuery + """;
-        font.DrawTextEllipsis(canvas, layout.searchPillRect.x + sx(14) + icS + sx(8),
-                              layout.searchPillRect.y + (spH - spPx) / 2,
-                              spW - icS - sx(34), qLabel.c_str(), spPx, theme::kTextPrimary);
-    } else {
-        const char* ph = en ? "[△] Search games..." : "[△] Buscar juegos...";
-        const int spW = sx(256);
-        layout.searchPillRect = Rect{spRight - spW, badgeY - sy(4), spW, spH};
-        canvas.FillRoundedRect(layout.searchPillRect, spH / 2, Rgba{15, 20, 26, 224});
-        canvas.DrawRoundedRectOutline(layout.searchPillRect, spH / 2, 1, theme::kBorderStrong);
-        const int icS = std::max(14, sy(18));
-        DrawNavIcon(canvas, Rect{layout.searchPillRect.x + sx(14), layout.searchPillRect.y + (spH - icS) / 2, icS, icS},
-                    NavIcon::Search, theme::kLime);
-        font.DrawTextEllipsis(canvas, layout.searchPillRect.x + sx(14) + icS + sx(8),
-                              layout.searchPillRect.y + (spH - spPx) / 2,
-                              spW - icS - sx(30), ph, spPx, theme::kTextSecondary);
-    }
+        const int heroH = sy(286);
+        layout.heroRect = Rect{marginX, layout.topBar.barRect.bottom() + sy(12), contentW, heroH};
+        const bool heroFocused = (st.focusZone == StoreFocusZone::Hero && !st.profileMenuOpen && !st.qrModalOpen);
 
-    if (focused) {
-        const int titlePx = std::max(22, sy(36));
-        const int titleY = badgeY + catPillH + sy(10);
-        font.DrawTextEllipsis(canvas, infoX, titleY, maxInfoW,
-                              focused->title.c_str(), titlePx, theme::kTextPrimary, TextAlign::Left);
-
-        const int descPx = std::max(13, sy(18));
-        const int descY = titleY + titlePx + sy(8);
-        std::string desc = focused->description;
-        if (desc.empty()) {
-            const std::string stName = ShortStoreLabel(focused->store);
-            desc = focused->linked
-                       ? (en ? ("Owned in your " + stName + " library. Ready to stream on GeForce NOW.")
-                             : ("Disponible en tu biblioteca de " + stName + ". Listo para jugar en GeForce NOW."))
-                       : (en ? ("Available on GeForce NOW via " + stName + ". Open QR to purchase on your phone or PC.")
-                             : ("Compatible con GeForce NOW mediante " + stName + ". Abre el QR para comprarlo desde tu móvil o PC."));
+        if (heroFocused) {
+            canvas.DrawRoundedGlow(layout.heroRect, heroRad, std::max(5, sx(10)), theme::kLimeGlow);
         }
-        font.DrawTextWrapped(canvas, Rect{infoX, descY, maxInfoW, sy(52)}, desc.c_str(), descPx, theme::kTextSecondary, 2, sy(4));
 
-        const int btnY = layout.heroRect.bottom() - sy(64);
-        const int btnH = sy(46);
-        const int btnRad = btnH / 2;
-        const bool canPlay = focused->linked && st.signedIn && focused->hasLaunchId;
-        const int btnW = sx(canPlay ? 210 : 256);
-        layout.heroPrimaryBtnRect = Rect{infoX, btnY, btnW, btnH};
-
-        if (st.focusZone == StoreFocusZone::Grid && !st.profileMenuOpen && !st.qrModalOpen) {
-            canvas.DrawRoundedGlow(layout.heroPrimaryBtnRect, btnRad, std::max(4, sx(7)), theme::kLimeGlow);
+        std::shared_ptr<const RgbaImage> heroImg;
+        if (imageCache) {
+            const std::string& hUrl = !heroGame.heroImageUrl.empty() ? heroGame.heroImageUrl : heroGame.imageUrl;
+            if (!hUrl.empty()) {
+                heroImg = imageCache->RequestHeroDebounced(hUrl, nowMs, 60);
+                if (!heroImg && !heroGame.imageUrl.empty()) {
+                    heroImg = imageCache->RequestStoreCover(heroGame.imageUrl, true);
+                }
+            }
         }
-        canvas.FillRoundedRect(layout.heroPrimaryBtnRect, btnRad, theme::kLime);
-        const int btnFontPx = std::max(14, sy(19));
-        const char* cta = canPlay ? (en ? "PLAY NOW" : "JUGAR AHORA")
-                                  : (en ? "BUY / STORE QR" : "COMPRAR (QR)");
-        font.DrawText(canvas, layout.heroPrimaryBtnRect.x + btnW / 2, btnY + (btnH - btnFontPx) / 2,
-                      cta, btnFontPx, theme::kTextOnLime, TextAlign::Center);
 
-        int metaX = layout.heroPrimaryBtnRect.right() + sx(18);
-        const std::string stBadge = ShortStoreLabel(focused->store);
-        const int stPx = std::max(12, sy(16));
-        const int stW = font.MeasureText(stBadge.c_str(), stPx).width + sx(24);
-        const int stH = sy(34);
-        const Rect stRect{metaX, btnY + (btnH - stH) / 2, stW, stH};
-        canvas.FillRoundedRect(stRect, stH / 2, StoreBadgeBg(focused->store));
-        canvas.DrawRoundedRectOutline(stRect, stH / 2, 1, theme::kBorderStrong);
-        font.DrawText(canvas, stRect.x + stRect.w / 2, stRect.y + (stH - stPx) / 2,
-                      stBadge.c_str(), stPx, theme::kTextPrimary, TextAlign::Center);
-
-        metaX = stRect.right() + sx(12);
-        if (focused->supportedControls != 0) {
-            const bool hasPad = (focused->supportedControls & kUiControlGamepad) != 0;
-            const bool hasKbm = (focused->supportedControls & kUiControlKeyboardMouse) != 0;
-            const int icS = std::max(15, sy(19));
-            const int cPadX = sx(9);
-            const int cGap = sx(7);
-            const int cCnt = (hasPad ? 1 : 0) + (hasKbm ? 1 : 0);
-            const int cW = cPadX * 2 + cCnt * icS + (cCnt > 1 ? cGap : 0);
-            const Rect cR{metaX, btnY + (btnH - stH) / 2, cW, stH};
-            canvas.FillRoundedRect(cR, stH / 2, Rgba{20, 26, 34, 235});
-            canvas.DrawRoundedRectOutline(cR, stH / 2, 1, theme::kBorderStrong);
-            int ix = cR.x + cPadX;
-            const int iy = cR.y + (stH - icS) / 2;
-            if (hasPad) {
-                DrawNavIcon(canvas, Rect{ix, iy, icS, icS}, NavIcon::Gamepad, theme::kLime);
-                ix += icS + cGap;
-            }
-            if (hasKbm) {
-                DrawNavIcon(canvas, Rect{ix, iy, icS, icS}, NavIcon::Keyboard, theme::kTextPrimary);
-            }
-            metaX = cR.right() + sx(12);
+        if (heroImg && heroImg->valid()) {
+            canvas.BlitImageCover(*heroImg, layout.heroRect, heroRad, 255);
         } else {
-            metaX += sx(4);
+            canvas.FillRoundedGradientV(layout.heroRect, heroRad, Rgba{24, 32, 42, 255}, Rgba{12, 16, 22, 255});
         }
-        if (focused->isFreeToPlay) {
-            const char* f2pTxt = en ? "FREE TO PLAY" : "GRATUITO";
-            const int fw = font.MeasureText(f2pTxt, stPx).width + sx(22);
-            const Rect fRect{metaX, btnY + (btnH - stH) / 2, fw, stH};
-            canvas.FillRoundedRect(fRect, stH / 2, Rgba{24, 58, 36, 255});
-            canvas.DrawRoundedRectOutline(fRect, stH / 2, 1, theme::kOnline);
-            font.DrawText(canvas, fRect.x + fRect.w / 2, fRect.y + (stH - stPx) / 2,
-                          f2pTxt, stPx, theme::kOnline, TextAlign::Center);
-            metaX = fRect.right() + sx(14);
+
+        // Degradado oscuro suave a la izquierda y abajo para legibilidad estilo GeForce NOW
+        canvas.PushClip(layout.heroRect);
+        canvas.FillGradientH(Rect{layout.heroRect.x, layout.heroRect.y, (layout.heroRect.w * 56) / 100, layout.heroRect.h},
+                             Rgba{8, 11, 15, 245}, Rgba{8, 11, 15, 16});
+        canvas.FillGradientV(Rect{layout.heroRect.x, layout.heroRect.bottom() - sy(92), layout.heroRect.w, sy(92)},
+                             Rgba{8, 11, 15, 0}, Rgba{8, 11, 15, 220});
+        canvas.PopClip();
+
+        // Contenido izquierdo del banner: insignia destacado, titulo grande, tienda + etiqueta, boton verde VER DETALLES
+        const int hlX = layout.heroRect.x + sx(44);
+        const int hlMaxW = (layout.heroRect.w * 48) / 100;
+        int hy = layout.heroRect.y + sy(26);
+
+        const char* featTag = heroGame.isFreeToPlay
+                                  ? (en ? "FEATURED  •  FREE TO PLAY" : "DESTACADO  •  GRATUITO")
+                                  : (heroGame.isNewRelease
+                                         ? (en ? "NEW ON GEFORCE NOW" : "NUEVO EN GEFORCE NOW")
+                                         : (en ? "FEATURED ON GEFORCE NOW" : "DESTACADO EN GEFORCE NOW"));
+        const int tagPx = std::max(11, sy(13));
+        font.DrawText(canvas, hlX, hy, featTag, tagPx, theme::kLime);
+        hy += tagPx + sy(12);
+
+        const int titlePx = std::max(24, sy(42));
+        font.DrawTextEllipsis(canvas, hlX, hy, hlMaxW, heroGame.title.c_str(), titlePx, theme::kTextPrimary);
+        hy += titlePx + sy(14);
+
+        // Tienda (con logo) + genero o estado
+        const int metaPx = std::max(12, sy(16));
+        const int sLogoS = std::max(15, sy(18));
+        DrawStoreLogo(canvas, Rect{hlX, hy, sLogoS, sLogoS}, ParseStoreLogo(heroGame.store), theme::kTextPrimary);
+        std::string metaStr = ShortStoreLabel(heroGame.store);
+        if (heroGame.availableStores.size() > 1) {
+            metaStr += " +" + std::to_string(heroGame.availableStores.size() - 1);
         }
-        if (focused->linked) {
-            const char* ownTxt = en ? "IN YOUR LIBRARY" : "EN TU BIBLIOTECA";
-            font.DrawText(canvas, metaX, btnY + (btnH - stPx) / 2, ownTxt, stPx, theme::kLime);
+        if (!heroGame.genresText.empty()) {
+            metaStr += "   •   " + heroGame.genresText;
+        } else if (!heroGame.publisher.empty()) {
+            metaStr += "   •   " + heroGame.publisher;
         }
+        font.DrawTextEllipsis(canvas, hlX + sLogoS + sx(10), hy + (sLogoS - metaPx) / 2,
+                              hlMaxW - sLogoS - sx(10), metaStr.c_str(), metaPx, theme::kTextSecondary);
+        hy += sLogoS + sy(22);
+
+        // Boton verde lima VER DETALLES (como en la captura oficial de GeForce NOW)
+        const char* btnLbl = en ? "VIEW DETAILS" : "VER DETALLES";
+        const int btnPx = std::max(13, sy(17));
+        const int btnW = std::max(sx(186), font.MeasureText(btnLbl, btnPx).width + sx(52));
+        const int btnH = sy(44);
+        layout.heroPrimaryBtnRect = Rect{hlX, std::min(hy, layout.heroRect.bottom() - btnH - sy(38)), btnW, btnH};
+        if (heroFocused) {
+            canvas.DrawRoundedGlow(layout.heroPrimaryBtnRect, sy(8), std::max(4, sx(7)), theme::kLimeGlow);
+        }
+        canvas.FillRoundedRect(layout.heroPrimaryBtnRect, sy(8), theme::kLime);
+        if (heroFocused) {
+            canvas.DrawRoundedRectOutline(layout.heroPrimaryBtnRect, sy(8), 2, Rgba{255, 255, 255, 225});
+        }
+        font.DrawText(canvas, layout.heroPrimaryBtnRect.x + layout.heroPrimaryBtnRect.w / 2,
+                      layout.heroPrimaryBtnRect.y + (btnH - btnPx) / 2,
+                      btnLbl, btnPx, theme::kTextOnLime, TextAlign::Center);
+
+        // Boton circular lateral derecho '>' para pasar al siguiente destacado
+        if (slideCount > 1) {
+            const int arrowS = std::max(32, sy(42));
+            layout.heroNextBtnRect = Rect{
+                layout.heroRect.right() - sx(24) - arrowS,
+                layout.heroRect.y + (heroH - arrowS) / 2,
+                arrowS, arrowS
+            };
+            const float acx = static_cast<float>(layout.heroNextBtnRect.x) + static_cast<float>(arrowS) * 0.5f;
+            const float acy = static_cast<float>(layout.heroNextBtnRect.y) + static_cast<float>(arrowS) * 0.5f;
+            canvas.FillCircle(acx, acy, static_cast<float>(arrowS) * 0.5f, Rgba{14, 18, 24, 210});
+            canvas.DrawCircleOutline(acx, acy, static_cast<float>(arrowS) * 0.5f - 1.0f, 1.4f,
+                                     heroFocused ? theme::kLime : theme::kBorderStrong);
+            const int chS = std::max(14, arrowS / 2);
+            DrawNavIcon(canvas, Rect{layout.heroNextBtnRect.x + (arrowS - chS) / 2,
+                                     layout.heroNextBtnRect.y + (arrowS - chS) / 2, chS, chS},
+                        NavIcon::ChevronRight, theme::kTextPrimary);
+
+            // Puntos indicadores centrados abajo (punto verde lima activo + puntos grises)
+            const int dotR = std::max(4, sy(5));
+            const int dotGap = sx(14);
+            const int totalDotsW = slideCount * (dotR * 2) + (slideCount - 1) * dotGap;
+            int dx = layout.heroRect.x + (layout.heroRect.w - totalDotsW) / 2;
+            const int dy = layout.heroRect.bottom() - sy(18);
+            layout.heroDotRects.clear();
+            for (int i = 0; i < slideCount; ++i) {
+                const bool act = (i == activeSlide);
+                const float dcx = static_cast<float>(dx + dotR);
+                const float dcy = static_cast<float>(dy);
+                canvas.FillCircle(dcx, dcy, act ? static_cast<float>(dotR) * 1.25f : static_cast<float>(dotR),
+                                  act ? theme::kLime : Rgba{150, 162, 176, 170});
+                layout.heroDotRects.push_back(Rect{dx - 4, dy - dotR - 4, dotR * 2 + 8, dotR * 2 + 8});
+                dx += dotR * 2 + dotGap;
+            }
+        }
+
+        canvas.DrawRoundedRectOutline(layout.heroRect, heroRad, heroFocused ? 3 : 1,
+                                      heroFocused ? theme::kLime : theme::kBorderSubtle);
     } else {
-        const int titlePx = std::max(22, sy(34));
-        const char* title = st.catalogLoading
-                                ? (en ? "Loading GeForce NOW Store..." : "Cargando Tienda de GeForce NOW...")
-                                : (en ? "Discover GeForce NOW Catalog" : "Descubre el catálogo de GeForce NOW");
-        font.DrawText(canvas, infoX, badgeY + catPillH + sy(18), title, titlePx, theme::kTextPrimary);
-        const char* sub = st.catalogLoading
-                              ? (en ? "Fetching full catalog, categories and high-res covers..."
-                                    : "Descargando catálogo completo, categorías y portadas...")
-                              : (en ? "Select another category or press X to refresh the Store."
-                                    : "Elige otra categoría o pulsa X para actualizar el catálogo de Tienda.");
-        font.DrawText(canvas, infoX, badgeY + catPillH + titlePx + sy(32), sub, std::max(14, sy(19)), theme::kTextSecondary);
+        layout.heroRect = Rect{marginX, layout.topBar.barRect.bottom(), contentW, 0};
     }
 
-    const int catRowY = layout.heroRect.bottom() + sy(16);
+    // =========================================================================
+    // Fila de categorias + barra de busqueda integrada
+    // =========================================================================
+    const int catRowY = layout.heroRect.bottom() + sy(14);
     const int catH = sy(38);
     const int catFontPx = std::max(12, sy(16));
     const int catGap = sx(10);
@@ -691,35 +752,83 @@ StoreLayout DrawStoreView(Canvas& canvas,
         cx += pw + catGap;
     }
 
-    char countBuf[48];
-    if (!games.empty()) {
+    const int spH = catH;
+    const int spPx = std::max(11, sy(15));
+    int rightEdge = W - marginX;
+    char countBuf[64];
+    if (st.liveSearching) {
+        std::snprintf(countBuf, sizeof(countBuf), en ? "Searching..." : "Buscando...");
+    } else if (!games.empty()) {
         std::snprintf(countBuf, sizeof(countBuf), "%d / %zu",
                       std::clamp(st.selectedIndex, 0, static_cast<int>(games.size()) - 1) + 1,
                       games.size());
     } else {
         std::snprintf(countBuf, sizeof(countBuf), "0");
     }
-    font.DrawText(canvas, W - marginX, catRowY + (catH - catFontPx) / 2, countBuf, catFontPx, theme::kTextMuted, TextAlign::Right);
+    const int cntW = font.MeasureText(countBuf, catFontPx).width;
+    font.DrawText(canvas, rightEdge, catRowY + (catH - catFontPx) / 2, countBuf, catFontPx,
+                  st.liveSearching ? theme::kLime : theme::kTextMuted, TextAlign::Right);
+    rightEdge -= cntW + sx(16);
 
-    const int gridTop = catRowY + catH + sy(16);
+    if (hasSearch) {
+        const char* clrLbl = en ? "[O] Clear" : "[O] Limpiar";
+        const int clrW = font.MeasureText(clrLbl, spPx).width + sx(22);
+        layout.clearSearchRect = Rect{rightEdge - clrW, catRowY, clrW, spH};
+        canvas.FillRoundedRect(layout.clearSearchRect, spH / 2, Rgba{18, 24, 30, 232});
+        canvas.DrawRoundedRectOutline(layout.clearSearchRect, spH / 2, 1, theme::kBorderStrong);
+        font.DrawText(canvas, layout.clearSearchRect.x + clrW / 2, layout.clearSearchRect.y + (spH - spPx) / 2,
+                      clrLbl, spPx, theme::kTextSecondary, TextAlign::Center);
+        rightEdge = layout.clearSearchRect.x - sx(8);
 
+        const int spW = std::min(sx(270), std::max(sx(140), rightEdge - cx - sx(10)));
+        layout.searchPillRect = Rect{rightEdge - spW, catRowY, spW, spH};
+        canvas.FillRoundedRect(layout.searchPillRect, spH / 2, Rgba{14, 22, 12, 238});
+        canvas.DrawRoundedRectOutline(layout.searchPillRect, spH / 2, 2, theme::kLime);
+        const int icS = std::max(14, sy(17));
+        DrawNavIcon(canvas, Rect{layout.searchPillRect.x + sx(12), layout.searchPillRect.y + (spH - icS) / 2, icS, icS},
+                    NavIcon::Search, theme::kLime);
+        const std::string qLabel = "[△] \"" + st.searchQuery + "\"";
+        font.DrawTextEllipsis(canvas, layout.searchPillRect.x + sx(12) + icS + sx(8),
+                              layout.searchPillRect.y + (spH - spPx) / 2,
+                              spW - icS - sx(28), qLabel.c_str(), spPx, theme::kTextPrimary);
+    } else {
+        const char* ph = en ? "[△] Search..." : "[△] Buscar...";
+        const int spW = std::min(sx(210), std::max(sx(130), rightEdge - cx - sx(10)));
+        if (rightEdge - spW > cx + sx(6)) {
+            layout.searchPillRect = Rect{rightEdge - spW, catRowY, spW, spH};
+            canvas.FillRoundedRect(layout.searchPillRect, spH / 2, Rgba{15, 20, 26, 224});
+            canvas.DrawRoundedRectOutline(layout.searchPillRect, spH / 2, 1, theme::kBorderStrong);
+            const int icS = std::max(14, sy(17));
+            DrawNavIcon(canvas, Rect{layout.searchPillRect.x + sx(12), layout.searchPillRect.y + (spH - icS) / 2, icS, icS},
+                        NavIcon::Search, theme::kLime);
+            font.DrawTextEllipsis(canvas, layout.searchPillRect.x + sx(12) + icS + sx(8),
+                                  layout.searchPillRect.y + (spH - spPx) / 2,
+                                  spW - icS - sx(26), ph, spPx, theme::kTextSecondary);
+        }
+    }
+
+    // =========================================================================
+    // Cuadricula de portadas (6 columnas x 2 filas con banner, 6x3 al bajar/buscar)
+    // =========================================================================
+    const int gridTop = catRowY + catH + sy(14);
     const int footerH = sy(theme::kFooterHeight);
     layout.footerRect = Rect{0, H - footerH, W, footerH};
     const int gridAvailH = std::max(120, layout.footerRect.y - gridTop - sy(10));
     layout.gridRect = Rect{marginX, gridTop, contentW, gridAvailH};
 
+    const int visRows = EffectiveStoreVisibleRows(st, static_cast<int>(games.size()));
     const int gapX = sx(20);
-    const int gapY = sy(16);
+    const int gapY = sy(14);
     const int cardW = (contentW - gapX * (kStoreGridCols - 1)) / kStoreGridCols;
     const int titleSpace = sy(24);
-    const int rowH = (gridAvailH - gapY) / kStoreGridVisibleRows;
-    const int cardH = std::max(sy(110), rowH - titleSpace);
+    const int rowH = (gridAvailH - gapY * (visRows - 1)) / visRows;
+    const int cardH = std::max(sy(108), rowH - titleSpace);
     const int cardRad = std::max(8, sy(12));
 
     if (!games.empty()) {
         const int totalCount = static_cast<int>(games.size());
         const int startIdx = std::clamp(st.scrollRow * kStoreGridCols, 0, std::max(0, totalCount - 1));
-        const int maxVisible = kStoreGridCols * kStoreGridVisibleRows;
+        const int maxVisible = kStoreGridCols * visRows;
         const int visible = std::min(maxVisible, totalCount - startIdx);
 
         if (imageCache) {
@@ -744,7 +853,7 @@ StoreLayout DrawStoreView(Canvas& canvas,
             const int baseX = marginX + cIdx * (cardW + gapX);
             const int baseY = gridTop + rIdx * (rowH + gapY);
             const int exX = isFocused ? sx(6) : 0;
-            const int exY = isFocused ? sy(6) : 0;
+            const int exY = isFocused ? sy(5) : 0;
             const Rect r{baseX - exX, baseY - exY, cardW + exX * 2, cardH + exY * 2};
             layout.visibleCardRects[static_cast<size_t>(slot)] = r;
             layout.visibleCardIndices[static_cast<size_t>(slot)] = gameIdx;
@@ -765,29 +874,38 @@ StoreLayout DrawStoreView(Canvas& canvas,
             } else {
                 canvas.FillRoundedGradientV(r, cardRad, theme::kSurfaceElevated, theme::kCardPlaceholder);
                 const std::string init = MakeInitials(item.title);
-                const int initPx = std::max(20, sy(36));
+                const int initPx = std::max(20, sy(34));
                 font.DrawText(canvas, r.x + r.w / 2, r.y + r.h / 2 - initPx / 2,
                               init.c_str(), initPx, isFocused ? theme::kLime : theme::kBorderStrong,
                               TextAlign::Center);
             }
 
-            const std::string stShort = ShortStoreLabel(item.store);
-            const int tagPx = std::max(9, sy(12));
-            const int tagH = sy(20);
+            // Logo de tienda + etiqueta + iconos de mando/teclado
+            std::string stShort = ShortStoreLabel(item.store);
+            if (item.availableStores.size() > 1) {
+                stShort += " +" + std::to_string(item.availableStores.size() - 1);
+            }
+            const int tagPx = std::max(9, sy(11));
+            const int tagH = sy(22);
+            const int logoS = std::max(12, sy(14));
             const bool hasPad = (item.supportedControls & kUiControlGamepad) != 0;
             const bool hasKbm = (item.supportedControls & kUiControlKeyboardMouse) != 0;
             const int ctrlIc = std::max(11, sy(14));
             const int ctrlCount = (hasPad ? 1 : 0) + (hasKbm ? 1 : 0);
             const int ctrlPillW = (ctrlCount > 0) ? (sx(8) + ctrlCount * ctrlIc + (ctrlCount > 1 ? sx(4) : 0)) : 0;
-            const int maxTagW = std::max(sx(34), r.w - sx(16) - (ctrlPillW > 0 ? (ctrlPillW + sx(5)) : 0));
-            const int tagW = std::min(font.MeasureText(stShort.c_str(), tagPx).width + sx(12), maxTagW);
+            const int maxTagW = std::max(sx(40), r.w - sx(16) - (ctrlPillW > 0 ? (ctrlPillW + sx(5)) : 0));
+            const int tagW = std::min(sx(8) + logoS + sx(4) + font.MeasureText(stShort.c_str(), tagPx).width + sx(8), maxTagW);
             const Rect tagR{r.x + sx(8), r.bottom() - tagH - sy(8), tagW, tagH};
-            canvas.FillRoundedRect(tagR, 5, Rgba{11, 14, 18, 215});
-            font.DrawTextEllipsis(canvas, tagR.x + sx(6), tagR.y + (tagH - tagPx) / 2,
-                                  tagR.w - sx(12), stShort.c_str(), tagPx, theme::kTextSecondary);
+            canvas.FillRoundedRect(tagR, 5, Rgba{11, 14, 18, 224});
+            DrawStoreLogo(canvas, Rect{tagR.x + sx(4), tagR.y + (tagH - logoS) / 2, logoS, logoS},
+                          ParseStoreLogo(item.store), theme::kTextPrimary);
+            if (tagR.w > logoS + sx(16)) {
+                font.DrawTextEllipsis(canvas, tagR.x + sx(4) + logoS + sx(4), tagR.y + (tagH - tagPx) / 2,
+                                      tagR.w - logoS - sx(12), stShort.c_str(), tagPx, theme::kTextSecondary);
+            }
             if (ctrlPillW > 0) {
                 const Rect cR{tagR.right() + sx(5), tagR.y, ctrlPillW, tagH};
-                canvas.FillRoundedRect(cR, 5, Rgba{11, 14, 18, 215});
+                canvas.FillRoundedRect(cR, 5, Rgba{11, 14, 18, 224});
                 int cxIcon = cR.x + sx(4);
                 const int cyIcon = cR.y + (tagH - ctrlIc) / 2;
                 if (hasPad) {
@@ -803,18 +921,26 @@ StoreLayout DrawStoreView(Canvas& canvas,
                 const char* own = en ? "OWNED" : "TUYO";
                 const int ow = font.MeasureText(own, tagPx).width + sx(12);
                 const Rect oR{r.x + sx(8), r.y + sy(8), ow, tagH};
-                canvas.FillRoundedRect(oR, 5, Rgba{22, 42, 12, 230});
+                canvas.FillRoundedRect(oR, 5, Rgba{22, 42, 12, 232});
                 canvas.DrawRoundedRectOutline(oR, 5, 1, theme::kLime);
                 font.DrawText(canvas, oR.x + oR.w / 2, oR.y + (tagH - tagPx) / 2,
                               own, tagPx, theme::kLime, TextAlign::Center);
+            } else if (item.isFreeToPlay) {
+                const char* fr = en ? "FREE" : "GRATIS";
+                const int fw = font.MeasureText(fr, tagPx).width + sx(12);
+                const Rect fR{r.x + sx(8), r.y + sy(8), fw, tagH};
+                canvas.FillRoundedRect(fR, 5, Rgba{16, 48, 30, 232});
+                canvas.DrawRoundedRectOutline(fR, 5, 1, theme::kOnline);
+                font.DrawText(canvas, fR.x + fR.w / 2, fR.y + (tagH - tagPx) / 2,
+                              fr, tagPx, theme::kOnline, TextAlign::Center);
             }
 
             if (item.favorite) {
                 const int favS = std::max(20, sy(24));
                 const Rect favR{r.right() - favS - sx(8), r.y + sy(8), favS, favS};
-                canvas.FillCircle(static_cast<float>(favR.x) + favS * 0.5f,
-                                  static_cast<float>(favR.y) + favS * 0.5f,
-                                  favS * 0.5f, Rgba{11, 14, 18, 215});
+                canvas.FillCircle(static_cast<float>(favR.x) + static_cast<float>(favS) * 0.5f,
+                                  static_cast<float>(favR.y) + static_cast<float>(favS) * 0.5f,
+                                  static_cast<float>(favS) * 0.5f, Rgba{11, 14, 18, 215});
                 DrawNavIcon(canvas, Rect{favR.x + 4, favR.y + 4, favS - 8, favS - 8}, NavIcon::Heart, theme::kLime);
             }
 
@@ -841,22 +967,24 @@ StoreLayout DrawStoreView(Canvas& canvas,
         if (focusedSlot >= 0) drawSlot(focusedSlot, true);
 
         const int totalRows = (totalCount + kStoreGridCols - 1) / kStoreGridCols;
-        if (totalRows > kStoreGridVisibleRows) {
+        if (totalRows > visRows) {
             const int sbX = W - marginX + sx(16);
             const int sbW = std::max(4, sx(5));
             const int sbH = gridAvailH - sy(12);
             canvas.FillRoundedRect(Rect{sbX, gridTop, sbW, sbH}, sbW / 2, theme::kSurfaceElevated);
-            const int thumbH = std::max(sy(36), (sbH * kStoreGridVisibleRows) / totalRows);
-            const int maxScroll = std::max(1, totalRows - kStoreGridVisibleRows);
-            const int thumbY = gridTop + ((sbH - thumbH) * st.scrollRow) / maxScroll;
+            const int thumbH = std::max(sy(36), (sbH * visRows) / totalRows);
+            const int maxScroll = std::max(1, totalRows - visRows);
+            const int thumbY = gridTop + ((sbH - thumbH) * std::min(st.scrollRow, maxScroll)) / maxScroll;
             canvas.FillRoundedRect(Rect{sbX, thumbY, sbW, thumbH}, sbW / 2, theme::kLime);
         }
     } else {
         const Rect emptyBox{marginX, gridTop, contentW, std::min(sy(220), gridAvailH)};
         canvas.FillRoundedRect(emptyBox, heroRad, theme::kSurface);
         canvas.DrawRoundedRectOutline(emptyBox, heroRad, 1, theme::kBorderSubtle);
-        const char* msg = st.catalogLoading
-                              ? (en ? "Loading GeForce NOW Store catalog..." : "Descargando catálogo completo de la Tienda...")
+        const char* msg = (st.catalogLoading || st.liveSearching)
+                              ? (st.liveSearching
+                                     ? (en ? "Searching GeForce NOW catalog..." : "Buscando en el catálogo de GeForce NOW...")
+                                     : (en ? "Loading GeForce NOW Store catalog..." : "Descargando catálogo completo de la Tienda..."))
                               : (st.catalogError
                                      ? (en ? "Could not load Store catalog. Press X to retry."
                                            : "No se pudo cargar la Tienda. Pulsa X para reintentar.")
@@ -866,25 +994,39 @@ StoreLayout DrawStoreView(Canvas& canvas,
                                             : (en ? "No games found in this category. Press □ to switch category."
                                                   : "No hay títulos en esta categoría. Pulsa □ para cambiar de categoría.")));
         const int msgPx = std::max(15, sy(21));
-        font.DrawText(canvas, emptyBox.x + emptyBox.w / 2, emptyBox.y + emptyBox.h / 2 - msgPx / 2,
+        font.DrawText(canvas, emptyBox.x + emptyBox.w / 2,
+                      emptyBox.y + emptyBox.h / 2 - msgPx / 2 - ((st.catalogLoading || st.liveSearching) ? sy(14) : 0),
                       msg, msgPx, theme::kTextSecondary, TextAlign::Center);
+        if (st.catalogLoading || st.liveSearching) {
+            // Barra unidireccional continua sin rebote
+            const int bw = sx(360);
+            const int bh = std::max(5, sy(6));
+            const Rect bg{emptyBox.x + (emptyBox.w - bw) / 2, emptyBox.y + emptyBox.h / 2 + sy(22), bw, bh};
+            canvas.FillRoundedRect(bg, bh / 2, theme::kSurfaceElevated);
+            const int sw = bw / 3;
+            const int span = bw + sw;
+            const int ox = static_cast<int>((nowMs / 3u) % static_cast<uint32_t>(span)) - sw;
+            canvas.PushClip(bg);
+            canvas.FillRoundedRect(Rect{bg.x + ox, bg.y, sw, bh}, bh / 2, theme::kLime);
+            canvas.PopClip();
+        }
     }
 
     const FooterHint hintsEs[] = {
-        {PadGlyph::Cross, (focused && focused->linked) ? "Jugar" : "Comprar (QR)"},
+        {PadGlyph::Cross, "Detalles"},
         {PadGlyph::Triangle, st.searchQuery.empty() ? "Buscar" : "Editar búsqueda"},
         {PadGlyph::Square, "Categoría"},
         {PadGlyph::L1, "Pestañas"},
         {PadGlyph::Options, "Perfil"},
     };
     const FooterHint hintsEn[] = {
-        {PadGlyph::Cross, (focused && focused->linked) ? "Play" : "Buy (QR)"},
+        {PadGlyph::Cross, "Details"},
         {PadGlyph::Triangle, st.searchQuery.empty() ? "Search" : "Edit Search"},
         {PadGlyph::Square, "Category"},
         {PadGlyph::L1, "Tabs"},
         {PadGlyph::Options, "Profile"},
     };
-    const std::string rightVer = "Play 4 Now — TIENDA v" + (st.appVersion.empty() ? std::string("1.24") : st.appVersion);
+    const std::string rightVer = "Play 4 Now — TIENDA v" + (st.appVersion.empty() ? std::string("1.27") : st.appVersion);
     DrawFooterHints(canvas, font, layout.footerRect, en ? hintsEn : hintsEs, 5, rightVer.c_str());
 
     if (st.profileMenuOpen) {
@@ -931,19 +1073,20 @@ StoreLayout DrawStoreView(Canvas& canvas,
         font.DrawTextEllipsis(canvas, leftX, modal.y + padY + sy(28), leftW,
                               st.qrModalItem.title.c_str(), std::max(22, sy(32)), theme::kTextPrimary);
 
-        const int stPillW = font.MeasureText(storeLabel.c_str(), std::max(12, sy(16))).width + sx(26);
+        const int stPillW = font.MeasureText(storeLabel.c_str(), std::max(12, sy(16))).width + sx(48);
         const Rect stPill{leftX, modal.y + padY + sy(76), stPillW, sy(34)};
         canvas.FillRoundedRect(stPill, stPill.h / 2, StoreBadgeBg(st.qrModalItem.store));
         canvas.DrawRoundedRectOutline(stPill, stPill.h / 2, 1, theme::kBorderStrong);
-        font.DrawText(canvas, stPill.x + stPill.w / 2, stPill.y + (stPill.h - std::max(12, sy(16))) / 2,
-                      storeLabel.c_str(), std::max(12, sy(16)), theme::kTextPrimary, TextAlign::Center);
+        DrawStoreLogo(canvas, Rect{stPill.x + sx(12), stPill.y + (stPill.h - sy(18)) / 2, sy(18), sy(18)},
+                      ParseStoreLogo(st.qrModalItem.store), theme::kTextPrimary);
+        font.DrawText(canvas, stPill.x + sx(36), stPill.y + (stPill.h - std::max(12, sy(16))) / 2,
+                      storeLabel.c_str(), std::max(12, sy(16)), theme::kTextPrimary);
 
-        const std::string desc = !st.qrModalItem.description.empty()
-                                     ? st.qrModalItem.description
-                                     : (en ? ("Scan the QR code with your phone to open " + storeLabel +
-                                              " and add this title to your linked account, then play it in GeForce NOW.")
-                                           : ("Escanea el código QR con tu móvil para abrir " + storeLabel +
-                                              ", añadir este juego a tu cuenta vinculada y jugarlo en GeForce NOW."));
+        const std::string desc = en
+            ? ("You don't own this game in your GeForce NOW library. Scan the QR code to acquire it on " +
+               storeLabel + " and sync your library to play.")
+            : ("No posees este juego en tu biblioteca. Escanea el código QR para adquirirlo en " +
+               storeLabel + " y sincroniza tu cuenta para jugarlo.");
         font.DrawTextWrapped(canvas, Rect{leftX, stPill.bottom() + sy(18), leftW, sy(126)},
                              desc.c_str(), std::max(13, sy(18)), theme::kTextSecondary, 4, sy(5));
 
@@ -981,17 +1124,7 @@ StoreLayout DrawStoreView(Canvas& canvas,
 
         const int footY = modal.bottom() - sy(54);
         const int btnH = sy(40);
-        int bx = leftX;
-        if (st.signedIn && st.qrModalItem.hasLaunchId) {
-            layout.qrLaunchBtnRect = Rect{bx, footY - btnH / 2, sx(236), btnH};
-            canvas.FillRoundedRect(layout.qrLaunchBtnRect, btnH / 2, theme::kLime);
-            font.DrawText(canvas, layout.qrLaunchBtnRect.x + layout.qrLaunchBtnRect.w / 2,
-                          layout.qrLaunchBtnRect.y + (btnH - std::max(13, sy(17))) / 2,
-                          en ? "[X] Launch on GFN" : "[X] Iniciar en GFN",
-                          std::max(13, sy(17)), theme::kTextOnLime, TextAlign::Center);
-            bx = layout.qrLaunchBtnRect.right() + sx(16);
-        }
-        layout.qrCloseBtnRect = Rect{bx, footY - btnH / 2, sx(176), btnH};
+        layout.qrCloseBtnRect = Rect{leftX, footY - btnH / 2, sx(190), btnH};
         canvas.FillRoundedRect(layout.qrCloseBtnRect, btnH / 2, theme::kSurface);
         canvas.DrawRoundedRectOutline(layout.qrCloseBtnRect, btnH / 2, 1, theme::kBorderStrong);
         font.DrawText(canvas, layout.qrCloseBtnRect.x + layout.qrCloseBtnRect.w / 2,
@@ -1010,9 +1143,6 @@ StoreCommand StoreHandleClick(StoreViewState& st,
     StoreCommand cmd{};
 
     if (st.qrModalOpen) {
-        if (!layout.qrLaunchBtnRect.empty() && layout.qrLaunchBtnRect.contains(x, y)) {
-            return StoreActivate(st, games);
-        }
         if (layout.qrCloseBtnRect.contains(x, y) || !layout.qrModalRect.contains(x, y)) {
             st.qrModalOpen = false;
             st.focusZone = StoreFocusZone::Grid;
@@ -1050,6 +1180,25 @@ StoreCommand StoreHandleClick(StoreViewState& st,
         return cmd;
     }
 
+    // Clics en el banner destacado (flecha siguiente, puntos o boton VER DETALLES)
+    if (!layout.heroNextBtnRect.empty() && layout.heroNextBtnRect.contains(x, y) && !layout.heroGameIndices.empty()) {
+        st.focusZone = StoreFocusZone::Hero;
+        const int n = static_cast<int>(layout.heroGameIndices.size());
+        st.heroIndex = (st.heroIndex + 1) % n;
+        return cmd;
+    }
+    for (size_t i = 0; i < layout.heroDotRects.size(); ++i) {
+        if (layout.heroDotRects[i].contains(x, y)) {
+            st.focusZone = StoreFocusZone::Hero;
+            st.heroIndex = static_cast<int>(i);
+            return cmd;
+        }
+    }
+    if (!layout.heroPrimaryBtnRect.empty() && layout.heroPrimaryBtnRect.contains(x, y) && !layout.heroGameIndices.empty()) {
+        st.focusZone = StoreFocusZone::Hero;
+        return StoreActivate(st, games);
+    }
+
     if (!layout.clearSearchRect.empty() && layout.clearSearchRect.contains(x, y)) {
         st.searchQuery.clear();
         st.selectedIndex = 0;
@@ -1063,24 +1212,18 @@ StoreCommand StoreHandleClick(StoreViewState& st,
         return cmd;
     }
 
-    if (layout.heroPrimaryBtnRect.contains(x, y)) {
-        st.focusZone = StoreFocusZone::Grid;
-        return StoreActivate(st, games);
-    }
-
     for (size_t i = 0; i < layout.categoryRects.size(); ++i) {
         if (layout.categoryRects[i].contains(x, y)) {
             st.activeCategory = static_cast<StoreCategory>(i);
             st.categoryCursor = static_cast<int>(i);
             st.selectedIndex = 0;
             st.scrollRow = 0;
+            st.heroIndex = 0;
             st.focusZone = StoreFocusZone::Grid;
             cmd.kind = StoreCommandKind::CategoryChanged;
             return cmd;
         }
     }
-
-
 
     for (size_t i = 0; i < layout.visibleCardRects.size() && i < layout.visibleCardIndices.size(); ++i) {
         if (layout.visibleCardRects[i].contains(x, y)) {

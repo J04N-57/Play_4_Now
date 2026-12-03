@@ -1,5 +1,6 @@
 #include "webrtc_session.hpp"
 #include "stream_diagnostics.hpp"
+#include "../stream_startup_diagnostics.hpp"
 #include "internal.hpp"
 
 #include <jansson.h>
@@ -242,7 +243,31 @@ bool WebRtcSession::send_gamepad_input(
     if (controller_id >= gamepad_sequences_.size())
         return false;
 
-    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    // v1.26.0: Evitar congelamientos de 5+ s en el hilo principal cuando el hilo de red
+    // retiene peer_mutex_ durante resolucion DNS de STUN o negociacion ICE.
+    if (!input_ready_atomic_.load(std::memory_order_acquire)) {
+        std::unique_lock<std::recursive_mutex> probe_lock(peer_mutex_, std::try_to_lock);
+        if (!probe_lock.owns_lock())
+            return false;
+        gamepad_input_attempt_count_++;
+        gamepad_input_blocked_count_++;
+        const PeerConnectionState peer_state = pc_ ? peer_connection_get_state(pc_) : PEER_CONNECTION_CLOSED;
+        if (opennow::StreamDiagnosticsEnabled() &&
+            (gamepad_input_blocked_count_ <= 8 || gamepad_input_blocked_count_ % 50 == 0)) {
+            AppendInputLog("PAD blocked attempt=" + std::to_string(gamepad_input_attempt_count_) +
+                           " pc=" + std::to_string(pc_ ? 1 : 0) +
+                           " peer=" + (pc_ ? std::string(peer_connection_state_to_string(peer_state)) : "none") +
+                           " sctpOpen=" + std::to_string(datachannel_opened_ ? 1 : 0) +
+                           " channelRequested=" + std::to_string(datachannel_open_requested_ ? 1 : 0) +
+                           " inputReady=0"
+                           " buttons=0x" + HexPreview(reinterpret_cast<const uint8_t*>(&buttons), sizeof(buttons), 2));
+        }
+        return false;
+    }
+
+    std::unique_lock<std::recursive_mutex> lock(peer_mutex_, std::try_to_lock);
+    if (!lock.owns_lock())
+        return false;
     gamepad_input_attempt_count_++;
     const PeerConnectionState peer_state = pc_ ? peer_connection_get_state(pc_) : PEER_CONNECTION_CLOSED;
     if (!pc_ || peer_state != PEER_CONNECTION_COMPLETED || !input_ready_) {
@@ -287,7 +312,10 @@ bool WebRtcSession::send_gamepad_input(
         left_trigger, right_trigger,
         lx_i16, ly_i16, rx_i16, ry_i16);
 
-    const bool use_partial = partial_input_channel_requested_ && input_protocol_version_ >= 3;
+    // v1.26.4: Enviar el primer reporte del mando por el canal fiable sid=0 para registrar
+    // de forma garantizada el mando 0 en input_channel_v1 antes de pasar al canal rapido sid=2.
+    const bool use_partial = partial_input_channel_requested_ && input_protocol_version_ >= 3 &&
+                             gamepad_tx_count_ > 0;
     std::vector<uint8_t> wire_payload = use_partial
         ? WrapPartiallyReliableGamepad(
             input_protocol_version_, timestamp_us, controller_id,
@@ -375,7 +403,11 @@ void WebRtcSession::send_mouse_move(int16_t dx, int16_t dy) {
     if (dx == 0 && dy == 0)
         return;
 
-    std::lock_guard<std::recursive_mutex> lock(peer_mutex_);
+    if (!input_ready_atomic_.load(std::memory_order_acquire))
+        return;
+    std::unique_lock<std::recursive_mutex> lock(peer_mutex_, std::try_to_lock);
+    if (!lock.owns_lock())
+        return;
     if (!pc_ || !input_ready_ || peer_connection_get_state(pc_) != PEER_CONNECTION_COMPLETED) {
         AppendInputLog("MOUSE_MOVE blocked dx=" + std::to_string(dx) +
                        " dy=" + std::to_string(dy));
@@ -439,24 +471,27 @@ void WebRtcSession::on_datachannel_message(const char* msg, size_t len, uint16_t
                    " bytes=" + std::to_string(len) +
                    " hex=" + HexPreview(reinterpret_cast<const uint8_t*>(msg), len, 24));
 
-    if (msg && len >= 2 && (label.empty() || label == "input_channel_v1" || sid == 0)) {
+    if (msg && len >= 2) {
         const auto* bytes = reinterpret_cast<const uint8_t*>(msg);
+        const bool is_reliable_input = (label.empty() || label == "input_channel_v1" || sid == 0);
         const uint16_t first_word = static_cast<uint16_t>(bytes[0] | (bytes[1] << 8));
         int version = 2;
         bool handshake = false;
 
-        if (first_word == 526) {
-            version = len >= 4 ? static_cast<int>(bytes[2] | (bytes[3] << 8)) : 2;
-            handshake = true;
-        } else if (bytes[0] == 0x0e) {
-            version = first_word;
-            handshake = true;
+        if (is_reliable_input) {
+            if (first_word == 526) {
+                version = len >= 4 ? static_cast<int>(bytes[2] | (bytes[3] << 8)) : 2;
+                handshake = true;
+            } else if (bytes[0] == 0x0e && len <= 8) {
+                version = first_word;
+                handshake = true;
+            }
         }
 
         if (handshake) {
             const int negotiated_version = std::max(2, version);
-            const bool duplicate = input_ready_ && input_protocol_version_ == negotiated_version;
-            input_ready_ = true;
+            const bool duplicate = (input_ready_ || input_handshake_ack_pending_) &&
+                                   input_protocol_version_ == negotiated_version;
             input_protocol_version_ = negotiated_version;
             AppendStreamLog("DATA input_handshake_" + std::string(duplicate ? "duplicate" : "complete") +
                             " version=" + std::to_string(input_protocol_version_) +
@@ -464,10 +499,127 @@ void WebRtcSession::on_datachannel_message(const char* msg, size_t len, uint16_t
             AppendInputLog("HANDSHAKE " + std::string(duplicate ? "duplicate" : "complete") +
                            " protocol=" + std::to_string(input_protocol_version_) +
                            " firstWord=" + std::to_string(first_word));
-            // Heartbeats are sent by the regular peer-poll loop. Avoid calling
-            // back into SCTP while libpeer is dispatching this data callback.
+            // v1.26.5: Retener input_ready_ hasta que maybe_send_input_handshake_ack() envie
+            // el eco de 4 bytes [0x0e, major, minor, flags] en sid=0, evitando que el primer
+            // reporte del mando salga antes que la confirmacion del handshake.
+            if (!input_handshake_ack_sent_) {
+                input_handshake_echo_[0] = bytes[0];
+                input_handshake_echo_[1] = bytes[1];
+                input_handshake_echo_[2] = (len >= 3) ? bytes[2] : 0x03;
+                input_handshake_echo_[3] = (len >= 4) ? bytes[3] : 0x00;
+                input_handshake_ack_pending_ = true;
+            } else {
+                input_ready_ = true;
+                input_ready_atomic_.store(true, std::memory_order_release);
+            }
+        } else {
+            // v1.26.2: Decodificacion de paquetes de vibracion (rumble/haptic) de GeForce NOW
+            // en CUALQUIER canal SCTP (sid=0, sid=2 o canal abierto por el servidor), directo o
+            // envuelto en cabecera v3 (0x23+ts+0x22 / 0x21 / 0x26).
+            const uint8_t* p = bytes;
+            size_t plen = len;
+            if (plen >= 14 && p[0] == 0x23 && p[9] == 0x22) {
+                p += 10; plen -= 10;
+            } else if (plen >= 16 && p[0] == 0x23 && p[9] == 0x21) {
+                p += 12; plen -= 12;
+            } else if (plen >= 20 && p[0] == 0x23 && p[9] == 0x26 && p[13] == 0x21) {
+                p += 16; plen -= 16;
+            }
+            auto readU16Le = [](const uint8_t* ptr) -> uint16_t {
+                return static_cast<uint16_t>(ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8));
+            };
+            bool parsed_rumble = false;
+            uint16_t low16 = 0, high16 = 0;
+            const bool is_rumble_opcode = (p[0] == 0x0b || p[0] == 0x06);
+            if (plen >= 10 && is_rumble_opcode && p[1] == 0x00 && p[2] == 0x00 && p[3] == 0x00) {
+                low16 = readU16Le(p + 6);
+                high16 = readU16Le(p + 8);
+                parsed_rumble = true;
+            } else if (plen == 8 && is_rumble_opcode && p[1] == 0x00 && p[2] == 0x00 && p[3] == 0x00) {
+                low16 = readU16Le(p + 4);
+                high16 = readU16Le(p + 6);
+                parsed_rumble = true;
+            } else if (plen >= 8 && is_rumble_opcode && p[1] == 0x00) {
+                low16 = readU16Le(p + 4);
+                high16 = readU16Le(p + 6);
+                parsed_rumble = true;
+            }
+            if (parsed_rumble) {
+                auto scaleMotor = [](uint16_t v) -> uint8_t {
+                    if (v == 0) return 0;
+                    const uint32_t s = (static_cast<uint32_t>(v) * 255u + 32767u) / 65535u;
+                    return static_cast<uint8_t>(std::clamp<uint32_t>(s, 1u, 255u));
+                };
+                const uint8_t lg = scaleMotor(low16);
+                const uint8_t sm = scaleMotor(high16);
+                const uint32_t now_ms = static_cast<uint32_t>(NowUs() / 1000ull);
+                const uint16_t seq = static_cast<uint16_t>(++rumble_rx_count_);
+                const uint64_t packed =
+                    static_cast<uint64_t>(lg) |
+                    (static_cast<uint64_t>(sm) << 8) |
+                    (static_cast<uint64_t>(seq) << 16) |
+                    (static_cast<uint64_t>(now_ms) << 32);
+                rumble_packed_.store(packed, std::memory_order_release);
+                if (rumble_rx_count_ <= 10 || (rumble_rx_count_ % 50) == 0) {
+                    const std::string det = "count=" + std::to_string(rumble_rx_count_) +
+                                            " sid=" + std::to_string(sid) +
+                                            " lg=" + std::to_string(lg) +
+                                            " sm=" + std::to_string(sm) +
+                                            " bytes=" + std::to_string(len);
+                    AppendInputLog("RUMBLE rx " + det);
+                    opennow::LogAppLifecycleEvent("RUMBLE_RX", det.c_str());
+                }
+            } else {
+                // v1.26.6: Inspeccionar mensajes de control_channel por palabras clave de haptica/mando
+                // y registrar siempre cualquier paquete no reconocido en canales distintos a control_channel.
+                const bool is_ctrl = (sid == 1 || label == "control_channel");
+                if (is_ctrl && msg && len > 0) {
+                    std::string lower;
+                    lower.reserve(std::min<size_t>(len, 1024));
+                    for (size_t i = 0; i < std::min<size_t>(len, 1024); ++i) {
+                        char ch = msg[i];
+                        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+                        lower.push_back(ch);
+                    }
+                    const bool haptic_hint =
+                        lower.find("haptic") != std::string::npos ||
+                        lower.find("rumble") != std::string::npos ||
+                        lower.find("vibrat") != std::string::npos ||
+                        lower.find("gamepad") != std::string::npos ||
+                        lower.find("controller") != std::string::npos ||
+                        lower.find("actuator") != std::string::npos ||
+                        lower.find("forcefeedback") != std::string::npos;
+                    if (haptic_hint) {
+                        std::string full_preview(msg, msg + std::min<size_t>(len, 640));
+                        const std::string hdet = "sid=" + std::to_string(sid) +
+                                                 " bytes=" + std::to_string(len) +
+                                                 " text=" + PreviewText(full_preview, 640);
+                        opennow::LogAppLifecycleEvent("CTRL_HAPTIC_RX", hdet.c_str());
+                    }
+                }
+                static uint32_t s_unknown_rx_count = 0;
+                ++s_unknown_rx_count;
+                if (!is_ctrl || s_unknown_rx_count <= 20 || (s_unknown_rx_count % 50) == 0) {
+                    const std::string det = "count=" + std::to_string(s_unknown_rx_count) +
+                                            " sid=" + std::to_string(sid) +
+                                            " label=" + (label.empty() ? std::string("unknown") : label) +
+                                            " bytes=" + std::to_string(len) +
+                                            " hex=" + HexPreview(bytes, len, is_ctrl ? 24 : 64);
+                    opennow::LogAppLifecycleEvent("DATA_RX_NON_HANDSHAKE", det.c_str());
+                }
+            }
         }
     }
+}
+
+GamepadRumbleState WebRtcSession::get_gamepad_rumble() const {
+    const uint64_t packed = rumble_packed_.load(std::memory_order_acquire);
+    GamepadRumbleState st{};
+    st.large_motor = static_cast<uint8_t>(packed & 0xffu);
+    st.small_motor = static_cast<uint8_t>((packed >> 8) & 0xffu);
+    st.sequence = static_cast<uint16_t>((packed >> 16) & 0xffffu);
+    st.updated_ms = static_cast<uint32_t>((packed >> 32) & 0xffffffffu);
+    return st;
 }
 
 void WebRtcSession::on_datachannel_open() {
@@ -673,7 +825,11 @@ void WebRtcSession::reset_input_channel_for_retry(const char* reason) {
     reliable_input_channel_requested_ = false;
     partial_input_channel_requested_ = false;
     input_ready_ = false;
+    input_ready_atomic_.store(false, std::memory_order_release);
+    rumble_packed_.store(0, std::memory_order_release);
     startup_control_sent_ = false;
+    input_handshake_ack_pending_ = false;
+    input_handshake_ack_sent_ = false;
     input_activation_due_ = {};
     last_datachannel_open_attempt_ = {};
     last_input_heartbeat_sent_ = {};
@@ -698,6 +854,8 @@ void WebRtcSession::note_input_send_result(int sent, const char* label) {
     // Do not keep acknowledging controller states locally while SCTP rejects
     // them. Pause briefly, then reactivate the negotiated reliable channel.
     input_ready_ = false;
+    input_ready_atomic_.store(false, std::memory_order_release);
+    rumble_packed_.store(0, std::memory_order_release);
     input_activation_due_ = std::chrono::steady_clock::now() +
                             std::chrono::milliseconds(250);
     AppendInputLog(std::string("RECOVERY input_send_failures label=") +
@@ -716,6 +874,7 @@ void WebRtcSession::maybe_activate_input() {
         return;
 
     input_ready_ = true;
+    input_ready_atomic_.store(true, std::memory_order_release);
     input_protocol_version_ = 2;
     AppendStreamLog("DATA input_ready fallback=v2 controller=xbox sidReliable=0 sidFast=2");
     AppendInputLog("HANDSHAKE fallback protocol=2 inputReady=1 controller=xbox sid=0");
@@ -756,6 +915,24 @@ int WebRtcSession::send_datachannel_binary(uint16_t sid, const std::string& labe
                         " hex=" + HexPreview(payload, size, 16));
     }
     return sent;
+}
+
+void WebRtcSession::maybe_send_input_handshake_ack() {
+    if (!pc_ || !datachannel_opened_ || !reliable_input_channel_requested_ || !input_handshake_ack_pending_)
+        return;
+
+    const int sent = send_datachannel_binary(
+        0, "input_handshake_ack", input_handshake_echo_.data(), input_handshake_echo_.size());
+    if (sent >= 0) {
+        input_handshake_ack_pending_ = false;
+        input_handshake_ack_sent_ = true;
+        input_ready_ = true;
+        input_ready_atomic_.store(true, std::memory_order_release);
+        const std::string hex = HexPreview(input_handshake_echo_.data(), input_handshake_echo_.size(), 4);
+        AppendStreamLog("DATA input_handshake_ack sent=" + std::to_string(sent) + " hex=" + hex);
+        AppendInputLog("HANDSHAKE_ACK tx sid=0 sent=" + std::to_string(sent) + " hex=" + hex);
+        opennow::LogAppLifecycleEvent("INPUT_HANDSHAKE_ACK_TX", ("sid=0 hex=" + hex).c_str());
+    }
 }
 
 void WebRtcSession::maybe_send_input_heartbeat() {

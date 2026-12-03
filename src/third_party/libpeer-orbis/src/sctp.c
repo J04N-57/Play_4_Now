@@ -62,6 +62,23 @@ void sctp_set_diagnostics_enabled(int enabled) {
 static void sctp_diag_log(const char* fmt, ...) {
   if (!sctp_diagnostics_enabled)
     return;
+#ifdef __ORBIS__
+  // v1.26.4: en PS4 registrar eventos DCEP/asociacion SCTP en diagnostic.log (no sdmc:/switch/).
+  if (strncmp(fmt, "dcep_", 5) != 0 && strncmp(fmt, "assoc ", 6) != 0 &&
+      strncmp(fmt, "internal_assoc", 14) != 0 &&
+      strncmp(fmt, "ppid_", 5) != 0 && strncmp(fmt, "sendv_failed", 12) != 0)
+    return;
+  FILE* diag = fopen("/data/p4ncloud/diagnostic.log", "a");
+  if (diag) {
+    va_list args;
+    va_start(args, fmt);
+    fputs("[SCTP] ", diag);
+    vfprintf(diag, fmt, args);
+    fputc('\n', diag);
+    va_end(args);
+    fclose(diag);
+  }
+#else
   FILE* file = fopen("sdmc:/switch/OpenNOWSwitch/signaling.log", "a");
   FILE* trace = fopen("sdmc:/switch/OpenNOWSwitch/stream_trace.log", "a");
   FILE* input = fopen("sdmc:/switch/OpenNOWSwitch/input.log", "a");
@@ -92,6 +109,7 @@ static void sctp_diag_log(const char* fmt, ...) {
     fclose(trace);
   }
   va_end(args);
+#endif
 }
 
 #if CONFIG_USE_USRSCTP
@@ -324,7 +342,18 @@ int sctp_outgoing_data(Sctp* sctp, char* buf, size_t len, SctpDataPpid ppid, uin
   size_t padding_len = 0;
   size_t payload_max = SCTP_MTU - sizeof(SctpPacket) - sizeof(SctpDataChunk);
   size_t pos = 0;
-  static uint16_t sqn = 0;
+
+  // v1.26.7: Registrar DCEP OPEN saliente y respetar modo ordenado (iube=0x03 + tx_sqn por SID)
+  // en canales fiables como sid=0 (input_channel_v1), dejando U=1 (0x07) solo para canales no ordenados (sid=2).
+  if (ppid == PPID_CONTROL && len >= 1 && (uint8_t)buf[0] == DATA_CHANNEL_OPEN) {
+    (void)sctp_record_open(sctp, sid, buf, len);
+  }
+  SctpStreamEntry* out_stream = sctp_stream(sctp, sid);
+  const int unordered = (ppid != PPID_CONTROL && out_stream && (out_stream->channel_type & 0x80) != 0);
+  uint16_t stream_sqn = 0;
+  if (!unordered && ppid != PPID_CONTROL && out_stream) {
+    stream_sqn = out_stream->tx_sqn++;
+  }
 
   SctpPacket* packet = (SctpPacket*)(sctp->buf);
   SctpDataChunk* chunk = (SctpDataChunk*)(packet->chunks);
@@ -334,9 +363,9 @@ int sctp_outgoing_data(Sctp* sctp, char* buf, size_t len, SctpDataPpid ppid, uin
   packet->header.verification_tag = sctp->verification_tag;
 
   chunk->type = SCTP_DATA;
-  chunk->iube = 0x06;
+  chunk->iube = unordered ? 0x06 : 0x02;
   chunk->sid = htons(sid);
-  chunk->sqn = htons(sqn++);
+  chunk->sqn = htons(stream_sqn);
   chunk->ppid = htonl(ppid);
 
   while (len > payload_max) {
@@ -351,14 +380,14 @@ int sctp_outgoing_data(Sctp* sctp, char* buf, size_t len, SctpDataPpid ppid, uin
       return -1;
     sctp->last_outbound_tsn = ntohl(chunk->tsn);
     sctp->last_outbound_sent_ms = ports_get_epoch_time();
-    chunk->iube = 0x04;
+    chunk->iube = unordered ? 0x04 : 0x00;
     len -= payload_max;
     pos += payload_max;
   }
 
   if (len > 0) {
     chunk->length = htons(len + sizeof(SctpDataChunk));
-    chunk->iube++;
+    chunk->iube |= 0x01;
     chunk->tsn = htonl(sctp->tsn++);
     memset(chunk->data, 0, payload_max);
     memcpy(chunk->data, buf + pos, len);
@@ -390,8 +419,10 @@ void sctp_add_stream_mapping(Sctp* sctp, const char* label, uint16_t sid) {
 }
 
 void sctp_parse_data_channel_open(Sctp* sctp, uint16_t sid, char* data, size_t length) {
-  if (sctp_record_open(sctp, sid, data, length) < 0)
+  if (sctp_record_open(sctp, sid, data, length) < 0) {
+    sctp_diag_log("dcep_open_rejected sid=%u bytes=%zu streams=%d", sid, length, sctp->stream_count);
     return;
+  }
   SctpStreamEntry* stream = sctp_stream(sctp, sid);
   sctp_diag_log("dcep_open sid=%u label=%s", sid, stream->label);
   char ack = DATA_CHANNEL_ACK;
@@ -470,13 +501,25 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
   }
 
   // prepare outgoing packet
-  memset(sctp->buf, 0, sizeof(sctp->buf));
-  while ((4 * (pos + 3) / 4) < len) {
+  while (pos + sizeof(SctpChunkCommon) <= len) {
     chunk_common = (SctpChunkCommon*)(buf + pos);
+    const size_t chunk_len = ntohs(chunk_common->length);
+    if (chunk_len < sizeof(SctpChunkCommon) || pos + chunk_len > len)
+      break;
+    length = 0;
+    memset(sctp->buf, 0, sizeof(sctp->buf));
+    char* pending_msg_data = NULL;
+    size_t pending_msg_len = 0;
+    uint16_t pending_msg_sid = 0;
 
     switch (chunk_common->type) {
       case SCTP_DATA: {
+        if (chunk_len < sizeof(SctpDataChunk))
+          break;
         SctpDataChunk* data_chunk = (SctpDataChunk*)(buf + pos);
+        const uint16_t in_sid = ntohs(data_chunk->sid);
+        const uint32_t in_ppid = ntohl(data_chunk->ppid);
+        const size_t payload_len = chunk_len - sizeof(SctpDataChunk);
         SctpSackChunk* sack_chunk = (SctpSackChunk*)out_packet->chunks;
 
         sack_chunk->common.type = SCTP_SACK;
@@ -488,25 +531,42 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         sack_chunk->a_rwnd = htonl(0x100000);
         length = ntohs(sack_chunk->common.length) + sizeof(SctpHeader);
 
-        LOGD("SCTP_DATA. ppid = %ld, data = %.2x", ntohl(data_chunk->ppid), data_chunk->data[0]);
-        if (ntohl(data_chunk->ppid) == DATA_CHANNEL_PPID_CONTROL && data_chunk->data[0] == DATA_CHANNEL_OPEN) {
-          data_chunk = (SctpDataChunk*)sack_chunk->blocks;
-          data_chunk->type = SCTP_DATA;
-          data_chunk->iube = 0x03;
-          data_chunk->tsn = htonl(sctp->tsn++);
-          data_chunk->sid = htons(0);
-          data_chunk->sqn = htons(0);
-          data_chunk->ppid = htonl(DATA_CHANNEL_PPID_CONTROL);
-          data_chunk->length = htons(1 + sizeof(SctpDataChunk));
-          data_chunk->data[0] = DATA_CHANNEL_ACK;
-          length += ntohs(data_chunk->length);
-        } else if (ntohl(data_chunk->ppid) == DATA_CHANNEL_PPID_DOMSTRING || ntohl(data_chunk->ppid) == DATA_CHANNEL_PPID_BINARY) {
-          if (sctp->onmessage) {
-            sctp->onmessage((char*)data_chunk->data, ntohs(data_chunk->length) - sizeof(SctpDataChunk),
-                            sctp->userdata, ntohs(data_chunk->sid));
+        LOGD("SCTP_DATA. ppid = %lu, sid = %u, bytes = %zu",
+             (unsigned long)in_ppid, (unsigned)in_sid, payload_len);
+        if (in_ppid == DATA_CHANNEL_PPID_CONTROL && payload_len >= 1) {
+          const uint8_t dcep_type = data_chunk->data[0];
+          if (dcep_type == DATA_CHANNEL_OPEN) {
+            const int rec_rc = sctp_record_open(sctp, in_sid, (const char*)data_chunk->data, payload_len);
+            SctpStreamEntry* st = sctp_stream(sctp, in_sid);
+            sctp_diag_log("dcep_open sid=%u rc=%d bytes=%zu label=%s",
+                          in_sid, rec_rc, payload_len, st ? st->label : "(none)");
+            SctpDataChunk* ack_chunk = (SctpDataChunk*)sack_chunk->blocks;
+            ack_chunk->type = SCTP_DATA;
+            ack_chunk->iube = 0x03;
+            ack_chunk->tsn = htonl(sctp->tsn++);
+            ack_chunk->sid = htons(in_sid);
+            ack_chunk->sqn = htons(0);
+            ack_chunk->ppid = htonl(DATA_CHANNEL_PPID_CONTROL);
+            ack_chunk->length = htons(1 + sizeof(SctpDataChunk));
+            ack_chunk->data[0] = DATA_CHANNEL_ACK;
+            length += ntohs(ack_chunk->length);
+          } else if (dcep_type == DATA_CHANNEL_ACK) {
+            sctp_diag_log("dcep_ack sid=%u", in_sid);
+          } else {
+            sctp_diag_log("dcep_control sid=%u type=%u bytes=%zu",
+                          in_sid, (unsigned)dcep_type, payload_len);
           }
+        } else if (in_ppid == DATA_CHANNEL_PPID_DOMSTRING ||
+                   in_ppid == DATA_CHANNEL_PPID_BINARY ||
+                   in_ppid == DATA_CHANNEL_PPID_DOMSTRING_PARTIAL ||
+                   in_ppid == DATA_CHANNEL_PPID_BINARY_PARTIAL) {
+          pending_msg_data = (char*)data_chunk->data;
+          pending_msg_len = payload_len;
+          pending_msg_sid = in_sid;
+        } else {
+          sctp_diag_log("ppid_unhandled sid=%u ppid=%u bytes=%zu",
+                        in_sid, in_ppid, payload_len);
         }
-        pos = len;  // Do not handle other msg
       } break;
       case SCTP_INIT: {
         LOGD("SCTP_INIT");
@@ -671,7 +731,10 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
       }
       // sctp_outgoing_data_cb(sctp, sctp->buf, SCTP_MTU, 0, 0);
     }
-    pos += ntohs(chunk_common->length);
+    if (pending_msg_data && sctp->onmessage) {
+      sctp->onmessage(pending_msg_data, pending_msg_len, sctp->userdata, pending_msg_sid);
+    }
+    pos += (chunk_len + 3u) & ~3u;
   }
 #endif
 }
@@ -704,6 +767,7 @@ static int sctp_handle_incoming_data(Sctp* sctp, char* data, size_t len, uint32_
       break;
 
     default:
+      sctp_diag_log("ppid_unhandled sid=%u ppid=%u bytes=%zu", sid, ppid, len);
       break;
   }
   return 0;
@@ -1174,3 +1238,4 @@ void sctp_onopen(Sctp* sctp, void (*onopen)(void* userdata)) {
 void sctp_onclose(Sctp* sctp, void (*onclose)(void* userdata)) {
   sctp->onclose = onclose;
 }
+

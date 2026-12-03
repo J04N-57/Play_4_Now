@@ -18,6 +18,8 @@ struct LaunchOverlayState {
     int launchState = 0;      // 1 = preparando, 2 = listo, 3 = error
     int cloudStatus = 0;      // 0 = validando, 1 = cola/preparando, 2/3 = listo
     int queuePosition = 0;
+    int rawQueuePosition = 0;
+    int serverSwitchCount = 0;
     int pollCount = 0;
     int elapsedSec = 0;
     int countdownSec = 0;
@@ -28,6 +30,19 @@ struct LaunchOverlayState {
     std::string serverHost;
     std::string profileLine;
     std::string errorMessage;
+};
+
+// v1.26.1: Suaviza fluctuaciones temporales de CloudMatch en el mismo nodo,
+// y reinicia limpiamente el contador cuando NVIDIA reasigna la sesion a otro servidor.
+struct QueuePositionSmoother {
+    int displayedQueue = 0;
+    int rawQueue = 0;
+    int upwardStreak = 0;
+    int serverSwitchCount = 0;
+    std::string lastServerHost;
+
+    void Reset();
+    bool Update(int newRawQueue, const std::string& serverHost);
 };
 
 Rect ComputeLaunchModalRect(int canvasWidth, int canvasHeight);

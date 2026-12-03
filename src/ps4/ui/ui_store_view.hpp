@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * Play 4 Now — Vista modular de Tienda (Fase 3, v1.20)
+ * Play 4 Now — Vista modular de Tienda (v1.26.12)
  *
- * Catalogo independiente de Biblioteca con categorias de GeForce NOW
- * (GFN Jueves, Mas vendidos, Mas populares, Nuevos lanzamientos, Juegos gratuitos,
- * Proximamente y Generos), banner destacado dinamico, cuadricula de portadas
- * verticales 2x7 y modal con codigo QR de compra hacia Steam / Epic / Ubisoft / Xbox.
+ * Catalogo independiente de Biblioteca con:
+ *   - Banner destacado rotativo estilo GeForce NOW (juegos nuevos / destacados,
+ *     boton verde VER DETALLES, flecha lateral y puntos indicadores).
+ *   - Categorias rapidas + busqueda instantanea en vivo (sin esperar portadas).
+ *   - Logos vectoriales de tienda e iconos de mando/teclado en caratulas.
+ *   - Modal QR multi-tienda sin permitir cola en juegos que no se poseen.
  */
 #pragma once
 
@@ -48,10 +50,11 @@ enum class StoreGenre : int {
 
 enum class StoreFocusZone : int {
     TopBar      = 0,
-    Categories  = 1,
-    Grid        = 2,
-    ProfileMenu = 3,
-    QrModal     = 4,
+    Hero        = 1,
+    Categories  = 2,
+    Grid        = 3,
+    ProfileMenu = 4,
+    QrModal     = 5,
 };
 
 struct QrMatrix {
@@ -74,6 +77,7 @@ struct StoreGameItem {
     std::string title;
     std::string description;
     std::string store;
+    std::vector<std::string> availableStores;
     std::string publisher;
     std::string imageUrl;
     std::string heroImageUrl;
@@ -97,6 +101,7 @@ struct StoreViewState {
     bool catalogLoading = false;
     bool catalogError = false;
     bool fullCatalogLoaded = false;
+    bool liveSearching = false;
     std::string userName;
     std::string userSubtitle;
     std::string linkedSummary;
@@ -110,6 +115,9 @@ struct StoreViewState {
     int categoryCursor = 0;
     StoreGenre activeGenre = StoreGenre::All;
     int genreCursor = 0;
+
+    int heroIndex = 0;
+    int heroCount = 0;
 
     int selectedIndex = 0;
     int scrollRow = 0;
@@ -130,6 +138,9 @@ struct StoreLayout {
     Rect heroRect{};
     Rect heroPrimaryBtnRect{};
     Rect heroSecondaryBtnRect{};
+    Rect heroNextBtnRect{};
+    std::vector<Rect> heroDotRects;
+    std::vector<int> heroGameIndices;
     Rect searchPillRect{};
     Rect clearSearchRect{};
     std::array<Rect, static_cast<size_t>(StoreCategory::Count)> categoryRects{};
@@ -149,6 +160,7 @@ struct StoreLayout {
 enum class StoreCommandKind : int {
     None = 0,
     OpenTab,
+    OpenGameDetail,
     LaunchGame,
     CategoryChanged,
     RefreshStore,
@@ -165,8 +177,9 @@ struct StoreCommand {
     ProfileAction profileAction = ProfileAction::AccountLogin;
 };
 
-inline constexpr int kStoreGridCols = 7;
-inline constexpr int kStoreGridVisibleRows = 2;
+inline constexpr int kStoreGridCols = 6;
+inline constexpr int kStoreGridVisibleRows = 3;
+inline constexpr int kStoreHeroMaxSlides = 7;
 
 const char* StoreCategoryLabel(StoreCategory cat, int language);
 const char* StoreGenreLabel(StoreGenre genre, int language);
@@ -175,6 +188,7 @@ void ClassifyStoreGame(StoreGameItem& item, int indexInCatalog, int totalCatalog
 bool StoreItemMatchesCategory(const StoreGameItem& item, StoreCategory cat, StoreGenre genre = StoreGenre::All);
 bool StoreItemMatchesSearch(const StoreGameItem& item, const std::string& query);
 std::string BuildStorePurchaseUrl(const std::string& title, const std::string& store, const std::string& explicitUrl);
+std::vector<int> BuildStoreHeroSlides(const std::vector<StoreGameItem>& games);
 
 void ClampStoreState(StoreViewState& st, int gameCount);
 StoreCommand StoreMoveHorizontal(StoreViewState& st, int gameCount, int dir);

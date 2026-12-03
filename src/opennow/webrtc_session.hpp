@@ -31,6 +31,7 @@
 #include "stream/OpenGL/GLVideoRenderer.hpp"
 #endif
 #include "stream/audio/AudioPipeline.hpp"
+#include "stream/audio/AudioInputPipeline.hpp"
 
 typedef struct json_t json_t;
 
@@ -47,6 +48,14 @@ struct VideoPerformanceCounters {
     uint64_t render_us_max = 0;
     size_t decode_queue_size = 0;
     size_t decode_queue_high_water = 0;
+    uint64_t decode_queue_drops = 0;
+};
+
+struct GamepadRumbleState {
+    uint8_t large_motor = 0;
+    uint8_t small_motor = 0;
+    uint16_t sequence = 0;
+    uint32_t updated_ms = 0;
 };
 
 struct StreamTransportHealth {
@@ -124,6 +133,12 @@ public:
     int get_network_rtt_ms() const;
     StreamNetworkCounters get_network_counters() const;
     StreamTransportHealth get_transport_health() const;
+    GamepadRumbleState get_gamepad_rumble() const;
+    void set_microphone_enabled(bool enabled);
+    bool is_microphone_enabled() const;
+    bool is_microphone_device_open() const;
+    int get_microphone_level() const;
+    uint32_t get_microphone_rate() const;
     std::string get_debug_info() const;
     std::string get_audio_debug_info() const;
     bool is_terminal() const { return peer_terminal_.load(std::memory_order_acquire); }
@@ -161,6 +176,10 @@ private:
     std::atomic<int> rendered_video_width_ {0};
     std::atomic<int> rendered_video_height_ {0};
     std::unique_ptr<AudioPipeline> audio_;
+    std::unique_ptr<AudioInputPipeline> mic_;
+    std::atomic<bool> mic_enabled_{false};
+    std::atomic<uint64_t> mic_srtp_ok_{0};
+    std::atomic<uint64_t> mic_srtp_fail_{0};
     int decoder_setup_result_ = -1;
     bool decoder_fallback_used_ = false;
     bool auto_safe_mode_used_ = false;
@@ -241,9 +260,16 @@ private:
     bool reliable_input_channel_requested_ = false;
     bool partial_input_channel_requested_ = false;
     bool input_ready_ = false;
+    std::atomic<bool> input_ready_atomic_{false};
+    // Empaquetado lock-free de vibracion DS4: [0..7]=lg, [8..15]=sm, [16..31]=seq, [32..63]=updated_ms
+    std::atomic<uint64_t> rumble_packed_{0};
+    uint32_t rumble_rx_count_ = 0;
     bool startup_control_sent_ = false;
     int datachannel_open_attempts_ = 0;
     int input_protocol_version_ = 2;
+    bool input_handshake_ack_pending_ = false;
+    bool input_handshake_ack_sent_ = false;
+    std::array<uint8_t, 4> input_handshake_echo_ {0x0e, 0x02, 0x03, 0x00};
     int partial_reliable_threshold_ms_ = 16;
     int input_heartbeat_tx_count_ = 0;
     int gamepad_tx_count_ = 0;
@@ -336,6 +362,7 @@ private:
     void maybe_send_startup_control_messages();
     void send_datachannel_text(const std::string& label, const std::string& payload);
     int send_datachannel_binary(uint16_t sid, const std::string& label, const uint8_t* payload, size_t size);
+    void maybe_send_input_handshake_ack();
     void maybe_send_input_heartbeat();
     void maybe_activate_input();
     void maybe_request_startup_keyframe_retry();
@@ -343,5 +370,6 @@ private:
     void maybe_recover_rtp_damage();
     void log_stream_summary(const char* reason);
     void request_keyframe(const char* reason);
+    void send_microphone_opus(const uint8_t* data, size_t size);
     int next_ack_id();
 };

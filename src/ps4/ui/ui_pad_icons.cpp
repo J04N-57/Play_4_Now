@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <math.h>
 
 namespace p4n::ui {
 
@@ -137,10 +138,10 @@ void DrawNavIcon(Canvas& canvas, Rect b, NavIcon icon, Rgba color) {
         canvas.DrawCircleOutline(cx, cy, outerR * 0.76f, 2.2f, color);
         for (int i = 0; i < 8; ++i) {
             const float ang = static_cast<float>(i) * (3.14159265f * 0.25f);
-            const float x0 = cx + std::cos(ang) * (outerR * 0.72f);
-            const float y0 = cy + std::sin(ang) * (outerR * 0.72f);
-            const float x1 = cx + std::cos(ang) * (outerR * 1.12f);
-            const float y1 = cy + std::sin(ang) * (outerR * 1.12f);
+            const float x0 = cx + cosf(ang) * (outerR * 0.72f);
+            const float y0 = cy + sinf(ang) * (outerR * 0.72f);
+            const float x1 = cx + cosf(ang) * (outerR * 1.12f);
+            const float y1 = cy + sinf(ang) * (outerR * 1.12f);
             canvas.DrawLine(x0, y0, x1, y1, 2.6f, color);
         }
         canvas.DrawCircleOutline(cx, cy, innerR, 1.5f, color);
@@ -226,6 +227,111 @@ void DrawNavIcon(Canvas& canvas, Rect b, NavIcon icon, Rgba color) {
             canvas.FillRect(Rect{kx + padX + i * step, row1Y, std::max(1, step - 1), 2}, color);
         }
         canvas.FillRect(Rect{kx + padX + innerW / 5, row2Y, std::max(3, (innerW * 3) / 5), 2}, color);
+        break;
+    }
+    }
+}
+
+
+StoreLogo ParseStoreLogo(const std::string& store) {
+    if (store.empty()) return StoreLogo::Unknown;
+    std::string up = store;
+    for (char& c : up) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    }
+    if (up.find("STEAM") != std::string::npos) return StoreLogo::Steam;
+    if (up.find("EPIC") != std::string::npos) return StoreLogo::Epic;
+    if (up.find("UBI") != std::string::npos || up.find("UPLAY") != std::string::npos) return StoreLogo::Ubisoft;
+    if (up.find("XBOX") != std::string::npos || up.find("MICROSOFT") != std::string::npos) return StoreLogo::Xbox;
+    if (up.find("GOG") != std::string::npos) return StoreLogo::Gog;
+    if (up.find("EA") == 0 || up.find("ORIGIN") != std::string::npos || up.find("ELECTRONIC") != std::string::npos) return StoreLogo::Ea;
+    if (up.find("BATTLE") != std::string::npos || up.find("B.NET") != std::string::npos) return StoreLogo::BattleNet;
+    return StoreLogo::Unknown;
+}
+
+void DrawStoreLogo(Canvas& canvas, Rect b, StoreLogo logo, Rgba color) {
+    if (b.empty() || color.a == 0) return;
+    const float cx = static_cast<float>(b.x) + static_cast<float>(b.w) * 0.5f;
+    const float cy = static_cast<float>(b.y) + static_cast<float>(b.h) * 0.5f;
+    const float u = static_cast<float>(std::min(b.w, b.h));
+    const float r = u * 0.44f;
+
+    switch (logo) {
+    case StoreLogo::Steam: {
+        canvas.DrawCircleOutline(cx, cy, r, std::max<float>(1.4f, u * 0.10f), color);
+        const float rBig = std::max<float>(2.0f, u * 0.17f);
+        const float rSmall = std::max<float>(1.6f, u * 0.12f);
+        const float x1 = cx + r * 0.28f;
+        const float y1 = cy - r * 0.22f;
+        const float x2 = cx - r * 0.26f;
+        const float y2 = cy + r * 0.26f;
+        canvas.DrawLine(x2, y2, x1, y1, std::max<float>(1.6f, u * 0.14f), color);
+        canvas.FillCircle(x1, y1, rBig, color);
+        canvas.FillCircle(x2, y2, rSmall, color);
+        break;
+    }
+    case StoreLogo::Epic: {
+        const int sw = std::max(8, (b.w * 74) / 100);
+        const int sh = std::max(10, (b.h * 84) / 100);
+        const int sx0 = static_cast<int>(cx) - sw / 2;
+        const int sy0 = static_cast<int>(cy) - sh / 2;
+        canvas.DrawRoundedRectOutline(Rect{sx0, sy0, sw, sh}, std::max(2, sw / 5), 1, color);
+        const int barX = sx0 + std::max(2, sw / 4);
+        const int barW = std::max(3, sw / 2);
+        const int barH = std::max(1, sh / 8);
+        canvas.FillRect(Rect{barX, sy0 + sh / 5, barW, barH}, color);
+        canvas.FillRect(Rect{barX, sy0 + (sh * 44) / 100, std::max(2, (barW * 4) / 5), barH}, color);
+        canvas.FillRect(Rect{barX, sy0 + (sh * 68) / 100, barW, barH}, color);
+        canvas.FillRect(Rect{barX, sy0 + sh / 5, barH, (sh * 56) / 100}, color);
+        break;
+    }
+    case StoreLogo::Ubisoft: {
+        const float sw = std::max<float>(1.4f, u * 0.11f);
+        canvas.DrawCircleOutline(cx, cy, r, sw, color);
+        canvas.DrawCircleOutline(cx + r * 0.08f, cy + r * 0.08f, r * 0.56f, sw * 0.85f, color);
+        canvas.FillCircle(cx - r * 0.06f, cy + r * 0.14f, std::max<float>(1.4f, r * 0.22f), color);
+        break;
+    }
+    case StoreLogo::Xbox: {
+        const float sw = std::max<float>(1.4f, u * 0.11f);
+        canvas.DrawCircleOutline(cx, cy, r, sw, color);
+        const float d = r * 0.62f;
+        canvas.DrawLine(cx - d, cy - d, cx + d, cy + d, sw * 1.1f, color);
+        canvas.DrawLine(cx + d, cy - d, cx - d, cy + d, sw * 1.1f, color);
+        break;
+    }
+    case StoreLogo::Gog: {
+        const int gw = std::max(9, (b.w * 82) / 100);
+        const int gx0 = static_cast<int>(cx) - gw / 2;
+        const int gy0 = static_cast<int>(cy) - gw / 2;
+        canvas.DrawRoundedRectOutline(Rect{gx0, gy0, gw, gw}, std::max(2, gw / 4), 1, color);
+        const int dot = std::max(2, gw / 4);
+        canvas.FillRect(Rect{gx0 + gw / 5, gy0 + gw / 5, dot, dot}, color);
+        canvas.FillRect(Rect{gx0 + gw - gw / 5 - dot, gy0 + gw / 5, dot, dot}, color);
+        canvas.FillRect(Rect{gx0 + gw / 5, gy0 + gw - gw / 5 - dot, gw - (gw * 2) / 5, dot}, color);
+        break;
+    }
+    case StoreLogo::Ea: {
+        const float sw = std::max<float>(1.5f, u * 0.11f);
+        const float dx = r * 0.78f;
+        const float dy = r * 0.52f;
+        canvas.DrawLine(cx - dx, cy - dy, cx - r * 0.08f, cy - dy, sw, color);
+        canvas.DrawLine(cx - dx * 0.85f, cy, cx - r * 0.12f, cy, sw, color);
+        canvas.DrawLine(cx - dx, cy + dy, cx - r * 0.05f, cy + dy, sw, color);
+        canvas.DrawLine(cx + r * 0.04f, cy + dy, cx + r * 0.42f, cy - dy, sw, color);
+        canvas.DrawLine(cx + r * 0.42f, cy - dy, cx + dx, cy + dy, sw, color);
+        break;
+    }
+    case StoreLogo::BattleNet: {
+        const float sw = std::max<float>(1.3f, u * 0.10f);
+        canvas.FillCircle(cx, cy, std::max<float>(1.8f, r * 0.30f), color);
+        canvas.DrawCircleOutline(cx, cy, r * 0.88f, sw * 0.9f, color);
+        canvas.DrawLine(cx - r * 0.85f, cy - r * 0.38f, cx + r * 0.85f, cy + r * 0.38f, sw, color);
+        canvas.DrawLine(cx - r * 0.85f, cy + r * 0.38f, cx + r * 0.85f, cy - r * 0.38f, sw, color);
+        break;
+    }
+    default: {
+        DrawNavIcon(canvas, b, NavIcon::Play, color);
         break;
     }
     }

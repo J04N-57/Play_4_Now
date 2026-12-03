@@ -22,6 +22,9 @@ class GfnClient
   public:
     GfnClient();
 
+    static void SetCatalogLocale(const std::string& locale);
+    static std::string CatalogLocale();
+
     std::vector<LoginProvider> FetchLoginProviders() const;
     std::vector<PublicGame> FetchPublicGames() const;
     CatalogPage FetchCatalogPage(

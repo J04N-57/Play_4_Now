@@ -14,6 +14,7 @@
 #include "ui_pad_icons.hpp"
 #include "ui_profile_menu.hpp"
 #include "ui_topbar.hpp"
+#include "../gyro_aim.hpp"
 
 #include <array>
 #include <cstdint>
@@ -27,7 +28,8 @@ enum class SettingsBlock : int {
     AudioLang       = 1,  // Idioma interfaz, Idioma del juego, Buffer de audio
     Network         = 2,  // Región GFN, Velocidad Cloudflare, Prueba de conexión
     ControlsAccount = 3,  // Dispositivo entrada, Mantener sesión, Cuenta, Mando, Aviso, Acerca de
-    Count           = 4,
+    Gyro            = 4,  // Apuntado por giroscopio DualShock 4 (v1.26.9)
+    Count           = 5,
 };
 
 enum class SettingsFocusZone : int {
@@ -62,6 +64,15 @@ enum class SettingItemId : int {
     AccountLogin,
     AboutApp,
 
+    // Bloque 4: Giroscopio DualShock 4 (v1.26.9)
+    GyroEnabled,
+    GyroActivationButton,
+    GyroOutputMode,
+    GyroSensitivity,
+    GyroAcceleration,
+    GyroAxisMode,
+    GyroCalibrate,
+
     Count,
 };
 
@@ -92,6 +103,20 @@ struct SettingsValues {
     int speedTestState = 0;     // 0 idle, 1 running, 2 ok, 3 error
     int speedTestMbps10 = 0;
     int speedTestHttpStatus = 0;
+
+    // Giroscopio DualShock 4 (v1.26.9)
+    bool gyroEnabled = false;
+    p4n::gyro::GyroButtonId gyroButton = p4n::gyro::GyroButtonId::L2;
+    p4n::gyro::GyroOutputMode gyroOutputMode = p4n::gyro::GyroOutputMode::RightStick;
+    int gyroSensitivityPct = 100;
+    p4n::gyro::GyroAccelMode gyroAccelMode = p4n::gyro::GyroAccelMode::Low;
+    p4n::gyro::GyroAxisMode gyroAxisMode = p4n::gyro::GyroAxisMode::Combined;
+    bool gyroListeningButton = false;
+    bool gyroCalibrating = false;
+    int gyroCalibProgressPct = 0;
+    int gyroLiveMotionPct = 0;
+    int gyroCalibResult = 0;    // 0 neutro, 1 calibrado OK, -1 reintentar
+    bool gyroHasBias = false;
 
     bool hasUnsavedChanges = false;
     int saveResult = 0;         // 0 neutral, >0 guardado, <0 error
@@ -149,6 +174,8 @@ enum class SettingsCommandKind : int {
     SaveSettings,
     DiscardAndLeave,
     ProfileMenuAction,
+    StartGyroButtonListen,
+    StartGyroCalibration,
 };
 
 struct SettingsCommand {

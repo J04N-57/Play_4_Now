@@ -2,176 +2,249 @@
 #include "ui_library_view.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 
 namespace p4n::ui {
 
 namespace {
 
-std::string UpperShortStore(const std::string& raw) {
-    if (raw.empty()) return "GFN";
-    std::string up = raw;
-    for (char& ch : up) {
-        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - ('a' - 'A'));
+std::string LibUpperAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
     }
+    return s;
+}
+
+std::string LibShortStore(const std::string& raw) {
+    if (raw.empty()) return "GFN";
+    const std::string up = LibUpperAscii(raw);
     if (up.find("STEAM") != std::string::npos) return "STEAM";
-    if (up.find("EPIC") != std::string::npos) return "EPIC GAMES";
+    if (up.find("EPIC") != std::string::npos) return "EPIC";
     if (up.find("UBI") != std::string::npos || up.find("UPLAY") != std::string::npos) return "UBISOFT";
     if (up.find("XBOX") != std::string::npos || up.find("MICROSOFT") != std::string::npos) return "XBOX";
-    if (up.find("EA") == 0 || up.find("ORIGIN") != std::string::npos) return "EA APP";
+    if (up.find("EA") == 0 || up.find("ORIGIN") != std::string::npos) return "EA";
     if (up.find("GOG") != std::string::npos) return "GOG";
-    if (up.find("BATTLE") != std::string::npos) return "BATTLE.NET";
-    if (up.size() > 12) up.resize(12);
-    return up;
+    if (up.find("BATTLE") != std::string::npos) return "B.NET";
+    return up.size() > 8 ? up.substr(0, 8) : up;
 }
 
-std::string MakeInitials(const std::string& title) {
-    std::string out;
-    bool nextWord = true;
-    for (unsigned char c : title) {
-        if (std::isalnum(c)) {
-            if (nextWord) {
-                out.push_back(static_cast<char>(std::toupper(c)));
-                nextWord = false;
-                if (out.size() >= 2) break;
-            }
-        } else {
-            nextWord = true;
-        }
+Rgba LibStoreBg(const std::string& store) {
+    const std::string up = LibShortStore(store);
+    if (up == "STEAM") return Rgba{32, 58, 82, 232};
+    if (up == "EPIC") return Rgba{38, 42, 50, 232};
+    if (up == "UBISOFT") return Rgba{36, 58, 112, 232};
+    if (up == "XBOX") return Rgba{22, 102, 40, 232};
+    if (up == "GOG") return Rgba{92, 42, 118, 232};
+    if (up == "EA") return Rgba{122, 34, 42, 232};
+    if (up == "B.NET") return Rgba{22, 74, 128, 232};
+    return Rgba{24, 32, 42, 232};
+}
+
+void DrawLibraryCard(Canvas& canvas,
+                     const FontRenderer& font,
+                     const Rect& r,
+                     const LibraryGameItem& item,
+                     bool focused,
+                     const std::shared_ptr<const RgbaImage>& coverImg,
+                     int W, int H) {
+    const auto sx = [W](int v) { return theme::ScaleX(v, W); };
+    const auto sy = [H](int v) { return theme::ScaleY(v, H); };
+    const int rad = std::max(8, sy(13));
+
+    if (focused) {
+        canvas.DrawRoundedGlow(r, rad, std::max(5, sx(10)), theme::kLimeGlow);
     }
-    return out.empty() ? std::string("P4") : out;
-}
 
-Rgba StoreAccentColor(const std::string& store) {
-    const std::string up = UpperShortStore(store);
-    if (up == "STEAM") return Rgba{42, 71, 94, 255};
-    if (up == "EPIC GAMES") return Rgba{54, 58, 66, 255};
-    if (up == "UBISOFT") return Rgba{44, 68, 124, 255};
-    if (up == "XBOX") return Rgba{28, 118, 48, 255};
-    return Rgba{36, 44, 54, 255};
+    canvas.FillRoundedRect(r, rad, theme::kSurfaceElevated);
+
+    if (coverImg && coverImg->valid()) {
+        canvas.BlitImageCover(*coverImg, r, rad, 255);
+    } else {
+        canvas.FillRoundedGradientV(r, rad, Rgba{26, 35, 44, 255}, Rgba{14, 19, 25, 255});
+        const int phPx = std::max(12, sy(17));
+        font.DrawTextWrapped(canvas, Rect{r.x + sx(12), r.y + r.h / 2 - sy(28), r.w - sx(24), sy(64)},
+                             item.title.c_str(), phPx, theme::kTextSecondary, 3, sy(4));
+    }
+
+    const int gradH = std::max(sy(54), (r.h * 34) / 100);
+    canvas.FillGradientV(Rect{r.x, r.bottom() - gradH, r.w, gradH},
+                         Rgba{8, 11, 15, 0}, Rgba{8, 11, 15, 236});
+
+    // Logo vectorial de la tienda + etiqueta compacta en esquina superior izquierda (v1.26.12)
+    const int pad = sx(9);
+    const int badgeH = sy(24);
+    const int logoS = std::max(13, sy(16));
+    const int badgePx = std::max(9, sy(11));
+    const std::string stLbl = LibShortStore(item.store);
+    const StoreLogo sLogo = ParseStoreLogo(item.store);
+    const int txtW = font.MeasureText(stLbl.c_str(), badgePx).width;
+    const int stW = std::min(r.w - pad * 2 - (item.favorite ? sx(30) : 0),
+                             sx(8) + logoS + sx(5) + txtW + sx(8));
+    const Rect stR{r.x + pad, r.y + pad, std::max(logoS + sx(10), stW), badgeH};
+    canvas.FillRoundedRect(stR, sy(7), LibStoreBg(item.store));
+    canvas.DrawRoundedRectOutline(stR, sy(7), 1, Rgba{255, 255, 255, 42});
+    DrawStoreLogo(canvas, Rect{stR.x + sx(5), stR.y + (badgeH - logoS) / 2, logoS, logoS},
+                  sLogo, theme::kTextPrimary);
+    if (stR.w > logoS + sx(18)) {
+        font.DrawTextEllipsis(canvas, stR.x + sx(5) + logoS + sx(4), stR.y + (badgeH - badgePx) / 2,
+                              stR.w - logoS - sx(14), stLbl.c_str(), badgePx, theme::kTextPrimary);
+    }
+
+    if (item.favorite) {
+        const int hs = std::max(13, sy(17));
+        const Rect hBg{r.right() - pad - hs - sx(6), r.y + pad, hs + sx(6), badgeH};
+        canvas.FillRoundedRect(hBg, sy(7), Rgba{12, 16, 22, 205});
+        DrawNavIcon(canvas, Rect{hBg.x + sx(3), hBg.y + (badgeH - hs) / 2, hs, hs}, NavIcon::Heart, theme::kLime);
+    }
+
+    const int titlePx = std::max(11, sy(15));
+    font.DrawTextEllipsis(canvas, r.x + pad, r.bottom() - sy(27), r.w - pad * 2,
+                          item.title.c_str(), titlePx,
+                          focused ? Rgba{255, 255, 255, 255} : theme::kTextPrimary);
+
+    if (focused) {
+        canvas.DrawRoundedRectOutline(r, rad, 3, theme::kLime);
+    } else {
+        canvas.DrawRoundedRectOutline(r, rad, 1, theme::kBorderSubtle);
+    }
 }
 
 }  // namespace
 
-const char* LibraryFilterLabel(LibraryFilter filter, int language) {
-    static const char* const kEs[7] = {
-        "Todos los juegos", "Recientes", "Favoritos", "Steam", "Epic", "Ubisoft", "Otros"
-    };
-    static const char* const kEn[7] = {
-        "All Games", "Recently Added", "Favorites", "Steam", "Epic", "Ubisoft", "Other"
-    };
-    const int idx = std::clamp(static_cast<int>(filter), 0, static_cast<int>(LibraryFilter::Count) - 1);
-    return (language == 1) ? kEn[idx] : kEs[idx];
-}
-
-void ClampLibraryState(LibraryViewState& st, int gameCount) {
+void ClampLibraryState(LibraryViewState& st, int recentCount, int allCount) {
+    (void)recentCount;
     st.topBarSelection = std::clamp(st.topBarSelection, 0, 3);
-    st.filterCursor = std::clamp(st.filterCursor, 0, static_cast<int>(LibraryFilter::Count) - 1);
-
-    const auto profActions = BuildProfileMenuActions(st.signedIn);
-    if (profActions.empty()) {
+    const auto pActions = BuildProfileMenuActions(st.signedIn);
+    if (pActions.empty()) {
         st.profileSelection = 0;
     } else {
-        st.profileSelection = std::clamp(st.profileSelection, 0, static_cast<int>(profActions.size()) - 1);
+        st.profileSelection = std::clamp(st.profileSelection, 0, static_cast<int>(pActions.size()) - 1);
     }
 
-    if (gameCount <= 0) {
-        st.selectedCard = 0;
-        st.scrollOffset = 0;
-        return;
-    }
-    st.selectedCard = std::clamp(st.selectedCard, 0, gameCount - 1);
-    const int maxOffset = std::max(0, gameCount - kLibraryVisibleCards);
-    st.scrollOffset = std::clamp(st.scrollOffset, 0, maxOffset);
-    if (st.selectedCard < st.scrollOffset) {
-        st.scrollOffset = st.selectedCard;
-    } else if (st.selectedCard >= st.scrollOffset + kLibraryVisibleCards) {
-        st.scrollOffset = st.selectedCard - kLibraryVisibleCards + 1;
-    }
-}
+    st.recentSelected = 0;
+    st.recentScroll = 0;
 
-void LibraryToggleProfileMenu(LibraryViewState& st) {
-    st.profileMenuOpen = !st.profileMenuOpen;
+    if (allCount <= 0) {
+        st.gridSelected = 0;
+        st.gridScrollRow = 0;
+    } else {
+        st.gridSelected = std::clamp(st.gridSelected, 0, allCount - 1);
+        const int totalRows = (allCount + kLibraryGridCols - 1) / kLibraryGridCols;
+        const int curRow = st.gridSelected / kLibraryGridCols;
+        if (curRow < st.gridScrollRow) st.gridScrollRow = curRow;
+        if (curRow >= st.gridScrollRow + kLibraryGridVisibleRows) {
+            st.gridScrollRow = curRow - kLibraryGridVisibleRows + 1;
+        }
+        const int maxRowScroll = std::max(0, totalRows - kLibraryGridVisibleRows);
+        st.gridScrollRow = std::clamp(st.gridScrollRow, 0, maxRowScroll);
+    }
+
     if (st.profileMenuOpen) {
         st.focusZone = LibraryFocusZone::ProfileMenu;
-        st.profileSelection = 0;
     } else {
-        st.focusZone = LibraryFocusZone::Cards;
+        if (st.focusZone == LibraryFocusZone::ProfileMenu || st.focusZone == LibraryFocusZone::RecentRow) {
+            st.focusZone = (allCount > 0) ? LibraryFocusZone::LibraryGrid : LibraryFocusZone::TopBar;
+        } else if (st.focusZone == LibraryFocusZone::LibraryGrid && allCount <= 0) {
+            st.focusZone = LibraryFocusZone::TopBar;
+        }
     }
 }
 
-LibraryCommand LibraryMoveHorizontal(LibraryViewState& st, int gameCount, int dir) {
+int LibraryFocusedCatalogIndex(const LibraryViewState& st,
+                               const std::vector<LibraryGameItem>& recentGames,
+                               const std::vector<LibraryGameItem>& allGames) {
+    (void)recentGames;
+    if (!allGames.empty()) {
+        const int idx = std::clamp(st.gridSelected, 0, static_cast<int>(allGames.size()) - 1);
+        return allGames[static_cast<size_t>(idx)].catalogIndex;
+    }
+    return -1;
+}
+
+LibraryCommand LibraryMoveHorizontal(LibraryViewState& st, int recentCount, int allCount, int dir) {
     LibraryCommand cmd{};
     if (dir == 0 || st.profileMenuOpen) return cmd;
+    ClampLibraryState(st, recentCount, allCount);
     const int step = (dir > 0) ? 1 : -1;
 
-    if (st.focusZone == LibraryFocusZone::TopBar) {
-        st.topBarSelection = (st.topBarSelection + step + 4) % 4;
-        return cmd;
-    }
-
-    if (st.focusZone == LibraryFocusZone::Filters) {
-        constexpr int kFilters = static_cast<int>(LibraryFilter::Count);
-        st.filterCursor = (st.filterCursor + step + kFilters) % kFilters;
-        st.activeFilter = static_cast<LibraryFilter>(st.filterCursor);
-        st.selectedCard = 0;
-        st.scrollOffset = 0;
-        cmd.kind = LibraryCommandKind::FilterChanged;
-        return cmd;
-    }
-
-    if (gameCount > 0) {
-        st.selectedCard = (st.selectedCard + step + gameCount) % gameCount;
-        ClampLibraryState(st, gameCount);
+    switch (st.focusZone) {
+        case LibraryFocusZone::TopBar:
+            st.topBarSelection = (st.topBarSelection + step + 4) % 4;
+            break;
+        case LibraryFocusZone::RecentRow:
+        case LibraryFocusZone::LibraryGrid:
+            if (allCount > 0) {
+                const int row = st.gridSelected / kLibraryGridCols;
+                const int col = st.gridSelected % kLibraryGridCols;
+                const int rowStart = row * kLibraryGridCols;
+                const int rowEnd = std::min(allCount - 1, rowStart + kLibraryGridCols - 1);
+                st.gridSelected = rowStart + std::clamp(col + step, 0, rowEnd - rowStart);
+                ClampLibraryState(st, recentCount, allCount);
+            }
+            break;
+        case LibraryFocusZone::ProfileMenu:
+            break;
     }
     return cmd;
 }
 
-LibraryCommand LibraryMoveVertical(LibraryViewState& st, int gameCount, int dir) {
+LibraryCommand LibraryMoveVertical(LibraryViewState& st, int recentCount, int allCount, int dir) {
     LibraryCommand cmd{};
     if (dir == 0) return cmd;
+    ClampLibraryState(st, recentCount, allCount);
     const int step = (dir > 0) ? 1 : -1;
 
     if (st.profileMenuOpen) {
-        const auto actions = BuildProfileMenuActions(st.signedIn);
-        if (!actions.empty()) {
-            const int n = static_cast<int>(actions.size());
+        const auto pActions = BuildProfileMenuActions(st.signedIn);
+        if (!pActions.empty()) {
+            const int n = static_cast<int>(pActions.size());
             st.profileSelection = (st.profileSelection + step + n) % n;
         }
         return cmd;
     }
 
-    if (step < 0) {
-        if (st.focusZone == LibraryFocusZone::Cards) {
-            st.focusZone = LibraryFocusZone::Filters;
-            st.filterCursor = static_cast<int>(st.activeFilter);
-        } else if (st.focusZone == LibraryFocusZone::Filters) {
-            st.focusZone = LibraryFocusZone::TopBar;
+    if (dir > 0) {
+        if (st.focusZone == LibraryFocusZone::TopBar) {
+            if (allCount > 0) st.focusZone = LibraryFocusZone::LibraryGrid;
+        } else if (st.focusZone == LibraryFocusZone::LibraryGrid && allCount > 0) {
+            const int next = st.gridSelected + kLibraryGridCols;
+            if (next < allCount) {
+                st.gridSelected = next;
+            } else {
+                const int curRow = st.gridSelected / kLibraryGridCols;
+                const int lastRow = (allCount - 1) / kLibraryGridCols;
+                if (curRow < lastRow) st.gridSelected = allCount - 1;
+            }
         }
     } else {
-        if (st.focusZone == LibraryFocusZone::TopBar) {
-            st.focusZone = LibraryFocusZone::Filters;
-            st.filterCursor = static_cast<int>(st.activeFilter);
-        } else if (st.focusZone == LibraryFocusZone::Filters) {
-            st.focusZone = LibraryFocusZone::Cards;
-            ClampLibraryState(st, gameCount);
+        if (st.focusZone == LibraryFocusZone::LibraryGrid && allCount > 0) {
+            if (st.gridSelected >= kLibraryGridCols) {
+                st.gridSelected -= kLibraryGridCols;
+            } else {
+                st.focusZone = LibraryFocusZone::TopBar;
+                st.topBarSelection = static_cast<int>(UiTab::Library);
+            }
         }
     }
+
+    ClampLibraryState(st, recentCount, allCount);
     return cmd;
 }
 
-LibraryCommand LibraryActivate(LibraryViewState& st, const std::vector<LibraryGameItem>& games) {
+LibraryCommand LibraryActivate(LibraryViewState& st,
+                               const std::vector<LibraryGameItem>& recentGames,
+                               const std::vector<LibraryGameItem>& allGames) {
     LibraryCommand cmd{};
+    ClampLibraryState(st, static_cast<int>(recentGames.size()), static_cast<int>(allGames.size()));
 
     if (st.profileMenuOpen) {
-        const auto actions = BuildProfileMenuActions(st.signedIn);
-        if (!actions.empty()) {
-            const int idx = std::clamp(st.profileSelection, 0, static_cast<int>(actions.size()) - 1);
+        const auto pActions = BuildProfileMenuActions(st.signedIn);
+        if (!pActions.empty()) {
+            const int idx = std::clamp(st.profileSelection, 0, static_cast<int>(pActions.size()) - 1);
             st.profileMenuOpen = false;
-            st.focusZone = LibraryFocusZone::Cards;
+            st.focusZone = !allGames.empty() ? LibraryFocusZone::LibraryGrid : LibraryFocusZone::TopBar;
             cmd.kind = LibraryCommandKind::ProfileMenuAction;
-            cmd.profileAction = actions[static_cast<size_t>(idx)];
+            cmd.profileAction = pActions[static_cast<size_t>(idx)];
         }
         return cmd;
     }
@@ -184,34 +257,27 @@ LibraryCommand LibraryActivate(LibraryViewState& st, const std::vector<LibraryGa
         cmd.kind = LibraryCommandKind::OpenTab;
         cmd.tab = static_cast<UiTab>(std::clamp(st.topBarSelection, 0, 2));
         if (cmd.tab == UiTab::Library) {
-            st.focusZone = LibraryFocusZone::Cards;
+            if (allGames.empty()) {
+                cmd.kind = st.signedIn ? LibraryCommandKind::RefreshLibrary : LibraryCommandKind::OpenLogin;
+                return cmd;
+            }
+            st.focusZone = LibraryFocusZone::LibraryGrid;
             cmd.kind = LibraryCommandKind::None;
         }
         return cmd;
     }
 
-    if (st.focusZone == LibraryFocusZone::Filters) {
-        st.activeFilter = static_cast<LibraryFilter>(st.filterCursor);
-        st.selectedCard = 0;
-        st.scrollOffset = 0;
-        st.focusZone = LibraryFocusZone::Cards;
-        cmd.kind = LibraryCommandKind::FilterChanged;
+    if (st.focusZone == LibraryFocusZone::LibraryGrid &&
+        st.gridSelected >= 0 && st.gridSelected < static_cast<int>(allGames.size())) {
+        cmd.kind = LibraryCommandKind::OpenGameDetail;
+        cmd.catalogIndex = allGames[static_cast<size_t>(st.gridSelected)].catalogIndex;
         return cmd;
     }
 
     if (!st.signedIn) {
         cmd.kind = LibraryCommandKind::OpenLogin;
-        return cmd;
-    }
-    if (st.catalogError) {
+    } else {
         cmd.kind = LibraryCommandKind::RefreshLibrary;
-        return cmd;
-    }
-    if (!games.empty()) {
-        const int idx = std::clamp(st.selectedCard, 0, static_cast<int>(games.size()) - 1);
-        cmd.kind = LibraryCommandKind::LaunchGame;
-        cmd.catalogIndex = games[static_cast<size_t>(idx)].catalogIndex;
-        return cmd;
     }
     return cmd;
 }
@@ -219,37 +285,35 @@ LibraryCommand LibraryActivate(LibraryViewState& st, const std::vector<LibraryGa
 bool LibraryCancel(LibraryViewState& st) {
     if (st.profileMenuOpen) {
         st.profileMenuOpen = false;
-        st.focusZone = LibraryFocusZone::Cards;
+        st.focusZone = LibraryFocusZone::LibraryGrid;
         return true;
     }
-    if (st.focusZone != LibraryFocusZone::Cards) {
-        st.focusZone = LibraryFocusZone::Cards;
+    if (st.focusZone == LibraryFocusZone::TopBar) {
+        st.focusZone = LibraryFocusZone::LibraryGrid;
         return true;
     }
     return false;
 }
 
-LibraryCommand LibraryCycleFilter(LibraryViewState& st, int gameCount, int dir) {
-    LibraryCommand cmd{};
-    constexpr int kFilters = static_cast<int>(LibraryFilter::Count);
-    const int step = (dir >= 0) ? 1 : -1;
-    const int next = (static_cast<int>(st.activeFilter) + step + kFilters) % kFilters;
-    st.activeFilter = static_cast<LibraryFilter>(next);
-    st.filterCursor = next;
-    st.selectedCard = 0;
-    st.scrollOffset = 0;
-    ClampLibraryState(st, gameCount);
-    cmd.kind = LibraryCommandKind::FilterChanged;
-    return cmd;
+void LibraryToggleProfileMenu(LibraryViewState& st) {
+    st.profileMenuOpen = !st.profileMenuOpen;
+    if (st.profileMenuOpen) {
+        st.profileSelection = 0;
+        st.focusZone = LibraryFocusZone::ProfileMenu;
+    } else {
+        st.focusZone = LibraryFocusZone::LibraryGrid;
+    }
 }
 
 LibraryLayout DrawLibraryView(Canvas& canvas,
                               const FontRenderer& font,
                               const LibraryViewState& st,
-                              const std::vector<LibraryGameItem>& games,
+                              const std::vector<LibraryGameItem>& recentGames,
+                              const std::vector<LibraryGameItem>& allGames,
                               UiImageCache* imageCache,
                               const RgbaImage* brandLogo,
                               uint32_t nowMs) {
+    (void)recentGames;
     LibraryLayout layout{};
     const int W = canvas.Width();
     const int H = canvas.Height();
@@ -257,13 +321,42 @@ LibraryLayout DrawLibraryView(Canvas& canvas,
     const auto sy = [H](int v) { return theme::ScaleY(v, H); };
     const bool en = (st.language == 1);
 
-    canvas.FillCachedMatteBackground(theme::kBgBase, Rgba{8, 11, 14, 255});
+    // Fondo dinamico segun la portada enfocada en Biblioteca (v1.26.12), cacheado en Canvas
+    std::shared_ptr<const RgbaImage> dynBg;
+    if (imageCache && !allGames.empty()) {
+        const int fIdx = std::clamp(st.gridSelected, 0, static_cast<int>(allGames.size()) - 1);
+        const auto& focusedGame = allGames[static_cast<size_t>(fIdx)];
+        const std::string& heroUrl = !focusedGame.heroImageUrl.empty() ? focusedGame.heroImageUrl : focusedGame.imageUrl;
+        if (!heroUrl.empty()) {
+            dynBg = imageCache->RequestHeroDebounced(heroUrl, nowMs, 140);
+            if (!dynBg && !focusedGame.imageUrl.empty()) {
+                dynBg = imageCache->RequestCover(focusedGame.imageUrl, false);
+            }
+        }
+    }
+    const RgbaImage* bgPtr = (dynBg && dynBg->valid()) ? dynBg.get() : nullptr;
+    if (bgPtr) {
+        static Canvas s_cachedLibBg;
+        static const RgbaImage* s_cachedLibPtr = nullptr;
+        static int s_cachedLibW = 0, s_cachedLibH = 0;
+        if (s_cachedLibW != W || s_cachedLibH != H || s_cachedLibPtr != bgPtr || s_cachedLibBg.Empty()) {
+            s_cachedLibBg.Resize(W, H);
+            s_cachedLibBg.BlitImageCover(*bgPtr, Rect{0, 0, W, H}, 0, 255);
+            s_cachedLibBg.FillGradientV(Rect{0, 0, W, H}, Rgba{8, 11, 15, 198}, Rgba{8, 11, 14, 244});
+            s_cachedLibPtr = bgPtr;
+            s_cachedLibW = W;
+            s_cachedLibH = H;
+        }
+        canvas.BlitRawCanvas(s_cachedLibBg);
+    } else {
+        canvas.FillCachedMatteBackground(theme::kBgBase, Rgba{8, 11, 14, 255});
+    }
 
     TopBarState tb{};
     tb.activeTab = (st.focusZone == LibraryFocusZone::TopBar)
                        ? static_cast<UiTab>(std::clamp(st.topBarSelection, 0, 3))
                        : UiTab::Library;
-    tb.topBarFocused = (st.focusZone == LibraryFocusZone::TopBar);
+    tb.topBarFocused = (st.focusZone == LibraryFocusZone::TopBar && !st.profileMenuOpen);
     tb.profileMenuOpen = st.profileMenuOpen;
     tb.signedIn = st.signedIn;
     tb.hasRecoverableSession = st.hasRecoverableSession;
@@ -273,455 +366,169 @@ LibraryLayout DrawLibraryView(Canvas& canvas,
 
     const int marginX = sx(theme::kMarginX);
     const int contentW = W - marginX * 2;
-
-    const int heroY = layout.topBar.barRect.bottom() + sy(18);
-    const int heroH = sy(theme::kHeroHeight);
-    const int heroRad = std::max(10, sy(theme::kHeroRadius));
-    layout.heroRect = Rect{marginX, heroY, contentW, heroH};
-
-    const LibraryGameItem* focusedGame = nullptr;
-    if (!games.empty()) {
-        const int idx = std::clamp(st.selectedCard, 0, static_cast<int>(games.size()) - 1);
-        focusedGame = &games[static_cast<size_t>(idx)];
-    }
-
-    canvas.FillRoundedGradientH(layout.heroRect, heroRad, theme::kSurface, theme::kSurfaceElevated);
-
-    std::shared_ptr<const RgbaImage> heroImg;
-    if (focusedGame && imageCache) {
-        const std::string& heroUrl = !focusedGame->heroImageUrl.empty()
-                                         ? focusedGame->heroImageUrl
-                                         : focusedGame->imageUrl;
-        if (!heroUrl.empty()) {
-            heroImg = imageCache->RequestHeroDebounced(heroUrl, nowMs, 150);
-            if (!heroImg && !focusedGame->imageUrl.empty()) {
-                heroImg = imageCache->RequestCover(focusedGame->imageUrl);
-            }
-        }
-    }
-
-    if (heroImg && heroImg->valid()) {
-        canvas.BlitImageCover(*heroImg, layout.heroRect, heroRad, 255);
-        const int leftFadeW = (layout.heroRect.w * 64) / 100;
-        canvas.FillRoundedGradientH(
-            Rect{layout.heroRect.x, layout.heroRect.y, leftFadeW, layout.heroRect.h},
-            heroRad, Rgba{10, 13, 17, 248}, Rgba{10, 13, 17, 24});
-        canvas.FillRoundedGradientV(
-            Rect{layout.heroRect.x, layout.heroRect.y + layout.heroRect.h / 2,
-                 layout.heroRect.w, layout.heroRect.h - layout.heroRect.h / 2},
-            heroRad, Rgba{10, 13, 17, 0}, Rgba{10, 13, 17, 210});
-    } else {
-        canvas.FillRoundedGradientH(layout.heroRect, heroRad,
-                                    Rgba{18, 24, 30, 255}, Rgba{24, 33, 40, 255});
-    }
-
-    canvas.DrawRoundedRectOutline(layout.heroRect, heroRad, 1, theme::kBorderSubtle);
-    canvas.FillRoundedRect(
-        Rect{layout.heroRect.x + sx(4), layout.heroRect.y + sy(24), std::max(4, sx(5)), layout.heroRect.h - sy(48)},
-        3, theme::kLime);
-
-    const int infoX = layout.heroRect.x + sx(44);
-    const int maxInfoW = (layout.heroRect.w * 54) / 100;
-    const int tagY = layout.heroRect.y + sy(34);
-    canvas.FillRoundedRect(Rect{infoX, tagY, sx(36), std::max(3, sy(4))}, 2, theme::kLime);
-
-    if (focusedGame) {
-        const int titlePx = std::max(24, sy(42));
-        const int titleY = tagY + sy(16);
-        font.DrawTextEllipsis(canvas, infoX, titleY, maxInfoW,
-                              focusedGame->title.c_str(), titlePx, theme::kTextPrimary, TextAlign::Left);
-
-        const int descPx = std::max(14, sy(20));
-        const int descY = titleY + titlePx + sy(14);
-        std::string descText = focusedGame->description;
-        if (descText.empty()) {
-            const std::string storeName = UpperShortStore(focusedGame->store);
-            descText = en ? ("Available in your GeForce NOW library via " + storeName +
-                             ". Press X to launch directly on PS4.")
-                          : ("Disponible en tu biblioteca de GeForce NOW mediante " + storeName +
-                             ". Pulsa X para iniciar en streaming desde tu PS4.");
-        }
-        font.DrawTextWrapped(canvas, Rect{infoX, descY, maxInfoW, sy(78)},
-                             descText.c_str(), descPx, theme::kTextSecondary, 2, sy(6));
-
-        const int btnY = layout.heroRect.bottom() - sy(88);
-        const int btnW = sx(214);
-        const int btnH = sy(54);
-        const int btnRad = btnH / 2;
-        layout.playButtonRect = Rect{infoX, btnY, btnW, btnH};
-
-        const bool cardsFocused = (st.focusZone == LibraryFocusZone::Cards && !st.profileMenuOpen);
-        if (cardsFocused) {
-            canvas.DrawRoundedGlow(layout.playButtonRect, btnRad, std::max(4, sx(8)), theme::kLimeGlow);
-        }
-        canvas.FillRoundedRect(layout.playButtonRect, btnRad, theme::kLime);
-        const int playIconS = std::max(16, sy(22));
-        DrawNavIcon(canvas, Rect{infoX + sx(26), btnY + (btnH - playIconS) / 2, playIconS, playIconS},
-                    NavIcon::Play, theme::kTextOnLime);
-        const int btnFontPx = std::max(15, sy(22));
-        font.DrawText(canvas, infoX + sx(58), btnY + (btnH - btnFontPx) / 2,
-                      en ? "PLAY" : "JUGAR", btnFontPx, theme::kTextOnLime, TextAlign::Left);
-
-        int metaX = layout.playButtonRect.right() + sx(22);
-        canvas.FillRect(Rect{metaX, btnY + sy(10), 1, btnH - sy(20)}, theme::kBorderStrong);
-        metaX += sx(20);
-
-        const std::string storeBadge = UpperShortStore(focusedGame->store);
-        const int badgePx = std::max(13, sy(17));
-        const int badgeTextW = font.MeasureText(storeBadge.c_str(), badgePx).width;
-        const int badgeW = badgeTextW + sx(26);
-        const int badgeH = sy(36);
-        const Rect storeRect{metaX, btnY + (btnH - badgeH) / 2, badgeW, badgeH};
-        canvas.FillRoundedRect(storeRect, badgeH / 2, StoreAccentColor(focusedGame->store));
-        canvas.DrawRoundedRectOutline(storeRect, badgeH / 2, 1, theme::kBorderStrong);
-        font.DrawText(canvas, storeRect.x + storeRect.w / 2, storeRect.y + (storeRect.h - badgePx) / 2,
-                      storeBadge.c_str(), badgePx, theme::kTextPrimary, TextAlign::Center);
-
-        metaX = storeRect.right() + sx(12);
-        if (focusedGame->supportedControls != 0) {
-            const bool hasPad = (focusedGame->supportedControls & kUiControlGamepad) != 0;
-            const bool hasKbm = (focusedGame->supportedControls & kUiControlKeyboardMouse) != 0;
-            const int icS = std::max(16, sy(20));
-            const int ctrlPadX = sx(10);
-            const int ctrlGap = sx(8);
-            const int ctrlCount = (hasPad ? 1 : 0) + (hasKbm ? 1 : 0);
-            const int ctrlW = ctrlPadX * 2 + ctrlCount * icS + (ctrlCount > 1 ? ctrlGap : 0);
-            const Rect ctrlR{metaX, btnY + (btnH - badgeH) / 2, ctrlW, badgeH};
-            canvas.FillRoundedRect(ctrlR, badgeH / 2, Rgba{20, 26, 34, 235});
-            canvas.DrawRoundedRectOutline(ctrlR, badgeH / 2, 1, theme::kBorderStrong);
-            int ix = ctrlR.x + ctrlPadX;
-            const int iy = ctrlR.y + (badgeH - icS) / 2;
-            if (hasPad) {
-                DrawNavIcon(canvas, Rect{ix, iy, icS, icS}, NavIcon::Gamepad, theme::kLime);
-                ix += icS + ctrlGap;
-            }
-            if (hasKbm) {
-                DrawNavIcon(canvas, Rect{ix, iy, icS, icS}, NavIcon::Keyboard, theme::kTextPrimary);
-            }
-            metaX = ctrlR.right() + sx(16);
-        } else {
-            metaX += sx(8);
-        }
-        canvas.FillRect(Rect{metaX, btnY + sy(10), 1, btnH - sy(20)}, theme::kBorderStrong);
-        metaX += sx(20);
-
-        const int chkS = std::max(16, sy(22));
-        const int chkY = btnY + (btnH - chkS) / 2;
-        canvas.FillCircle(static_cast<float>(metaX) + chkS * 0.5f,
-                          static_cast<float>(chkY) + chkS * 0.5f,
-                          chkS * 0.5f, st.signedIn ? theme::kLime : theme::kTextMuted);
-        DrawNavIcon(canvas, Rect{metaX + 3, chkY + 3, chkS - 6, chkS - 6}, NavIcon::Check, theme::kTextOnLime);
-        const char* statusTxt = st.signedIn
-                                    ? (en ? "Connected to GeForce NOW" : "Conectado a GeForce NOW")
-                                    : (en ? "Sign in to GeForce NOW" : "Sin sesión en GeForce NOW");
-        const int stPx = std::max(13, sy(18));
-        font.DrawText(canvas, metaX + chkS + sx(10), btnY + (btnH - stPx) / 2,
-                      statusTxt, stPx, theme::kTextPrimary, TextAlign::Left);
-    } else {
-        const int titlePx = std::max(24, sy(40));
-        const int titleY = tagY + sy(18);
-        const char* heroTitle = !st.signedIn
-                                    ? (en ? "Welcome to Play 4 Now" : "Bienvenido a Play 4 Now")
-                                    : (st.catalogLoading
-                                           ? (en ? "Syncing Your Library..." : "Sincronizando tu Biblioteca...")
-                                           : (en ? "No Games in This Filter" : "Sin juegos en este filtro"));
-        font.DrawText(canvas, infoX, titleY, heroTitle, titlePx, theme::kTextPrimary);
-
-        const int descPx = std::max(14, sy(20));
-        const char* heroDesc = !st.signedIn
-                                   ? (en ? "Sign in with your NVIDIA GeForce NOW account to load your linked PC library and stream directly on PlayStation 4."
-                                         : "Inicia sesión con tu cuenta de NVIDIA GeForce NOW para ver tus juegos vinculados y jugar en streaming desde tu PlayStation 4.")
-                                   : (st.catalogLoading
-                                          ? (en ? "Fetching your linked games, vertical covers and panoramic artwork..."
-                                                : "Descargando tus juegos vinculados, portadas verticales y artes panorámicos...")
-                                          : (en ? "Try another platform filter or press L1/R1 to explore the full Store catalog."
-                                                : "Cambia el filtro de plataforma o pulsa L1/R1 para explorar el catálogo completo en Tienda."));
-        font.DrawTextWrapped(canvas, Rect{infoX, titleY + titlePx + sy(16), maxInfoW, sy(90)},
-                             heroDesc, descPx, theme::kTextSecondary, 2, sy(6));
-
-        if (!st.signedIn) {
-            const int btnY = layout.heroRect.bottom() - sy(88);
-            layout.playButtonRect = Rect{infoX, btnY, sx(286), sy(54)};
-            canvas.DrawRoundedGlow(layout.playButtonRect, sy(27), std::max(4, sx(8)), theme::kLimeGlow);
-            canvas.FillRoundedRect(layout.playButtonRect, sy(27), theme::kLime);
-            const int btnPx = std::max(15, sy(21));
-            font.DrawText(canvas, layout.playButtonRect.x + layout.playButtonRect.w / 2,
-                          layout.playButtonRect.y + (layout.playButtonRect.h - btnPx) / 2,
-                          en ? "SIGN IN (QR)" : "INICIAR SESIÓN (QR)",
-                          btnPx, theme::kTextOnLime, TextAlign::Center);
-        }
-    }
-
-    if (st.hasRecoverableSession) {
-        const int pillW = sx(440);
-        const int pillH = sy(44);
-        layout.resumePillRect = Rect{layout.heroRect.right() - pillW - sx(24),
-                                     layout.heroRect.y + sy(22), pillW, pillH};
-        canvas.FillRoundedRect(layout.resumePillRect, pillH / 2, Rgba{28, 34, 20, 236});
-        canvas.DrawRoundedRectOutline(layout.resumePillRect, pillH / 2, 2, theme::kWarning);
-        canvas.FillCircle(static_cast<float>(layout.resumePillRect.x + sx(20)),
-                          static_cast<float>(layout.resumePillRect.y + pillH / 2),
-                          std::max(4.0f, static_cast<float>(sy(6))), theme::kWarning);
-        std::string recLabel = (en ? "ACTIVE: " : "SESIÓN ACTIVA: ") + st.recoverableTitle +
-                               (en ? "  [△ Resume]" : "  [△ Reanudar]");
-        const int recPx = std::max(12, sy(16));
-        font.DrawTextEllipsis(canvas, layout.resumePillRect.x + sx(34),
-                              layout.resumePillRect.y + (pillH - recPx) / 2,
-                              pillW - sx(48), recLabel.c_str(), recPx, theme::kTextPrimary, TextAlign::Left);
-    }
-
-    const int filterRowY = layout.heroRect.bottom() + sy(22);
-    const int filterRowH = sy(44);
-
-    canvas.FillRoundedRect(Rect{marginX, filterRowY + sy(7), std::max(4, sx(5)), filterRowH - sy(14)}, 2, theme::kLime);
-    const int secPx = std::max(18, sy(26));
-    const int secW = font.DrawText(canvas, marginX + sx(16), filterRowY + (filterRowH - secPx) / 2,
-                                   en ? "Your Library" : "Tu Biblioteca", secPx, theme::kTextPrimary);
-
-    char countBuf[32];
-    std::snprintf(countBuf, sizeof(countBuf), "%zu", games.size());
-    const int cntPx = std::max(12, sy(16));
-    const int cntW = font.MeasureText(countBuf, cntPx).width + sx(20);
-    const Rect cntRect{marginX + sx(26) + secW, filterRowY + sy(8), cntW, filterRowH - sy(16)};
-    canvas.FillRoundedRect(cntRect, cntRect.h / 2, theme::kSurfaceElevated);
-    font.DrawText(canvas, cntRect.x + cntRect.w / 2, cntRect.y + (cntRect.h - cntPx) / 2,
-                  countBuf, cntPx, theme::kTextSecondary, TextAlign::Center);
-
-    const int pillFontPx = std::max(12, sy(17));
-    const int pillH = sy(38);
-    const int pillY = filterRowY + (filterRowH - pillH) / 2;
-    const int pillGap = sx(10);
-    int fx = cntRect.right() + sx(28);
-    for (int i = 0; i < static_cast<int>(LibraryFilter::Count); ++i) {
-        const auto f = static_cast<LibraryFilter>(i);
-        const char* lbl = LibraryFilterLabel(f, st.language);
-        const int tw = font.MeasureText(lbl, pillFontPx).width;
-        const int pw = tw + sx(28);
-        const Rect pr{fx, pillY, pw, pillH};
-        layout.filterRects[static_cast<size_t>(i)] = pr;
-
-        const bool isActive = (st.activeFilter == f);
-        const bool isFocused = (st.focusZone == LibraryFocusZone::Filters && st.filterCursor == i && !st.profileMenuOpen);
-        if (isFocused) {
-            canvas.DrawRoundedGlow(pr, pillH / 2, std::max(3, sx(6)), theme::kLimeGlow);
-            canvas.FillRoundedRect(pr, pillH / 2, theme::kLime);
-            canvas.DrawRoundedRectOutline(pr, pillH / 2, 2, theme::kLimeBright);
-        } else if (isActive) {
-            canvas.FillRoundedRect(pr, pillH / 2, theme::kLimeSoftFill);
-            canvas.DrawRoundedRectOutline(pr, pillH / 2, 1, theme::kLime);
-        } else {
-            canvas.FillRoundedRect(pr, pillH / 2, theme::kSurface);
-            canvas.DrawRoundedRectOutline(pr, pillH / 2, 1, theme::kBorderSubtle);
-        }
-        const Rgba fg = isFocused ? theme::kTextOnLime : (isActive ? theme::kLime : theme::kTextSecondary);
-        font.DrawText(canvas, pr.x + pr.w / 2, pr.y + (pr.h - pillFontPx) / 2,
-                      lbl, pillFontPx, fg, TextAlign::Center);
-        fx += pw + pillGap;
-    }
-
-    if (!games.empty()) {
-        char posBuf[40];
-        std::snprintf(posBuf, sizeof(posBuf), "%d / %zu",
-                      std::clamp(st.selectedCard, 0, static_cast<int>(games.size()) - 1) + 1,
-                      games.size());
-        const int posPx = std::max(13, sy(17));
-        font.DrawText(canvas, W - marginX, filterRowY + (filterRowH - posPx) / 2,
-                      posBuf, posPx, theme::kTextMuted, TextAlign::Right);
-    }
-
+    const int topY = layout.topBar.barRect.bottom() + sy(18);
     const int footerH = sy(theme::kFooterHeight);
     layout.footerRect = Rect{0, H - footerH, W, footerH};
 
-    const int rowTop = filterRowY + filterRowH + sy(22);
-    const int rowAvailH = layout.footerRect.y - rowTop - sy(12);
-    layout.cardsRowRect = Rect{marginX, rowTop, contentW, std::max(120, rowAvailH)};
+    int curY = topY;
 
-    const int gap = sx(22);
-    const int cardW = (contentW - gap * (kLibraryVisibleCards - 1)) / kLibraryVisibleCards;
-    const int cardH = std::min(sy(334), std::max(sy(180), rowAvailH - sy(64)));
-    const int cardY = rowTop + sy(10);
-    const int cardRad = std::max(8, sy(theme::kCardRadius));
+    if (st.hasRecoverableSession) {
+        const int pillH = sy(42);
+        layout.resumePillRect = Rect{marginX, curY, contentW, pillH};
+        canvas.FillRoundedRect(layout.resumePillRect, sy(10), Rgba{42, 34, 14, 232});
+        canvas.DrawRoundedRectOutline(layout.resumePillRect, sy(10), 1, theme::kWarning);
+        const int pPx = std::max(12, sy(16));
+        const std::string recMsg = (en ? "ACTIVE SESSION READY TO RESUME: " : "SESIÓN ACTIVA LISTA PARA REANUDAR: ") +
+                                   (!st.recoverableTitle.empty() ? st.recoverableTitle : "GeForce NOW");
+        font.DrawTextEllipsis(canvas, layout.resumePillRect.x + sx(18), curY + (pillH - pPx) / 2,
+                              contentW - sx(240), recMsg.c_str(), pPx, theme::kWarning);
+        font.DrawText(canvas, layout.resumePillRect.right() - sx(18), curY + (pillH - pPx) / 2,
+                      en ? "[△] Resume" : "[△] Reanudar", pPx, theme::kTextPrimary, TextAlign::Right);
+        curY += pillH + sy(14);
+    }
 
-    if (!games.empty()) {
-        const int count = static_cast<int>(games.size());
-        const int start = std::clamp(st.scrollOffset, 0, std::max(0, count - 1));
-        const int visible = std::min(kLibraryVisibleCards, count - start);
+    if (allGames.empty()) {
+        const Rect box{marginX, curY + sy(80), contentW, sy(320)};
+        canvas.FillRoundedRect(box, sy(18), theme::kSurface);
+        canvas.DrawRoundedRectOutline(box, sy(18), 1, theme::kBorderSubtle);
 
-        if (imageCache) {
-            const int preEnd = std::min(count, start + visible + 2);
-            for (int idx = start; idx < preEnd; ++idx) {
-                if (!games[static_cast<size_t>(idx)].imageUrl.empty()) {
-                    (void)imageCache->RequestCover(games[static_cast<size_t>(idx)].imageUrl);
-                }
+        if (st.catalogLoading) {
+            font.DrawText(canvas, W / 2, box.y + sy(76),
+                          en ? "Loading your GeForce NOW library..." : "Cargando tu biblioteca de GeForce NOW...",
+                          std::max(18, sy(28)), theme::kTextPrimary, TextAlign::Center);
+            const int barW = sx(380);
+            const int barH = std::max(5, sy(7));
+            const Rect barBg{(W - barW) / 2, box.y + sy(146), barW, barH};
+            canvas.FillRoundedRect(barBg, barH / 2, theme::kSurfaceElevated);
+            const int segW = barW / 3;
+            const int span = barW + segW;
+            const int pos = static_cast<int>((nowMs / 3u) % static_cast<uint32_t>(span)) - segW;
+            canvas.PushClip(barBg);
+            canvas.FillRoundedRect(Rect{barBg.x + pos, barBg.y, segW, barH}, barH / 2, theme::kLime);
+            canvas.PopClip();
+        } else if (!st.signedIn) {
+            font.DrawText(canvas, W / 2, box.y + sy(66),
+                          en ? "Sign in to GeForce NOW" : "Inicia sesión en GeForce NOW",
+                          std::max(20, sy(30)), theme::kTextPrimary, TextAlign::Center);
+            font.DrawText(canvas, W / 2, box.y + sy(118),
+                          en ? "Connect your NVIDIA account to view your library and play in the cloud."
+                             : "Conecta tu cuenta NVIDIA para ver tus juegos vinculados y jugar en la nube.",
+                          std::max(13, sy(19)), theme::kTextSecondary, TextAlign::Center);
+            const Rect cta{(W - sx(280)) / 2, box.y + sy(186), sx(280), sy(52)};
+            layout.emptyCtaRect = cta;
+            const bool ctaReady = (st.focusZone == LibraryFocusZone::TopBar && st.topBarSelection == 0 && !st.profileMenuOpen);
+            if (ctaReady) {
+                canvas.DrawRoundedGlow(cta, cta.h / 2, std::max(5, sx(9)), theme::kLimeGlow);
             }
-        }
-
-        int focusedSlot = -1;
-        layout.visibleCardRects.resize(static_cast<size_t>(visible));
-        layout.visibleCardIndices.resize(static_cast<size_t>(visible));
-
-        auto drawCardAt = [&](int slot, bool isFocused) {
-            const int gameIdx = start + slot;
-            const auto& item = games[static_cast<size_t>(gameIdx)];
-            const int baseX = marginX + slot * (cardW + gap);
-            const int expandX = isFocused ? sx(7) : 0;
-            const int expandY = isFocused ? sy(9) : 0;
-            const Rect r{baseX - expandX, cardY - expandY, cardW + expandX * 2, cardH + expandY * 2};
-            layout.visibleCardRects[static_cast<size_t>(slot)] = r;
-            layout.visibleCardIndices[static_cast<size_t>(slot)] = gameIdx;
-
-            if (isFocused) {
-                canvas.DrawRoundedGlow(r, cardRad, std::max(5, sx(10)), theme::kLimeGlow);
+            canvas.FillRoundedRect(cta, cta.h / 2, theme::kLime);
+            if (ctaReady) {
+                canvas.DrawRoundedRectOutline(cta, cta.h / 2, 2, Rgba{255, 255, 255, 225});
             }
-
-            std::shared_ptr<const RgbaImage> cover;
-            if (imageCache && !item.imageUrl.empty()) {
-                cover = imageCache->RequestCover(item.imageUrl, true);
-            }
-            if (cover && cover->valid()) {
-                canvas.BlitImageCover(*cover, r, cardRad, 255);
-                const int scrimH = r.h / 4;
-                canvas.FillRoundedGradientV(Rect{r.x, r.bottom() - scrimH, r.w, scrimH},
-                                            cardRad, Rgba{10, 14, 18, 0}, Rgba{10, 14, 18, 170});
-            } else {
-                canvas.FillRoundedGradientV(r, cardRad, theme::kSurfaceElevated, theme::kCardPlaceholder);
-                const std::string init = MakeInitials(item.title);
-                const int initPx = std::max(24, sy(46));
-                font.DrawText(canvas, r.x + r.w / 2, r.y + r.h / 2 - initPx / 2 - sy(10),
-                              init.c_str(), initPx, isFocused ? theme::kLime : theme::kBorderStrong,
-                              TextAlign::Center);
-            }
-
-            const std::string stShort = UpperShortStore(item.store);
-            const int tagPx = std::max(10, sy(13));
-            const int tagH = sy(22);
-            const bool hasPad = (item.supportedControls & kUiControlGamepad) != 0;
-            const bool hasKbm = (item.supportedControls & kUiControlKeyboardMouse) != 0;
-            const int ctrlIc = std::max(12, sy(15));
-            const int ctrlCount = (hasPad ? 1 : 0) + (hasKbm ? 1 : 0);
-            const int ctrlPillW = (ctrlCount > 0) ? (sx(10) + ctrlCount * ctrlIc + (ctrlCount > 1 ? sx(5) : 0)) : 0;
-            const int maxTagW = std::max(sx(36), r.w - sx(20) - (ctrlPillW > 0 ? (ctrlPillW + sx(6)) : 0));
-            const int tagW = std::min(font.MeasureText(stShort.c_str(), tagPx).width + sx(14), maxTagW);
-            const Rect tagR{r.x + sx(10), r.bottom() - tagH - sy(10), tagW, tagH};
-            canvas.FillRoundedRect(tagR, 6, Rgba{11, 14, 18, 215});
-            font.DrawTextEllipsis(canvas, tagR.x + sx(7), tagR.y + (tagH - tagPx) / 2,
-                                  tagR.w - sx(14), stShort.c_str(), tagPx, theme::kTextSecondary, TextAlign::Left);
-            if (ctrlPillW > 0) {
-                const Rect cR{tagR.right() + sx(6), tagR.y, ctrlPillW, tagH};
-                canvas.FillRoundedRect(cR, 6, Rgba{11, 14, 18, 215});
-                int cxIcon = cR.x + sx(5);
-                const int cyIcon = cR.y + (tagH - ctrlIc) / 2;
-                if (hasPad) {
-                    DrawNavIcon(canvas, Rect{cxIcon, cyIcon, ctrlIc, ctrlIc}, NavIcon::Gamepad, theme::kLime);
-                    cxIcon += ctrlIc + sx(5);
-                }
-                if (hasKbm) {
-                    DrawNavIcon(canvas, Rect{cxIcon, cyIcon, ctrlIc, ctrlIc}, NavIcon::Keyboard, theme::kTextPrimary);
-                }
-            }
-
-            if (item.favorite) {
-                const int favS = std::max(22, sy(28));
-                const Rect favR{r.right() - favS - sx(10), r.y + sy(10), favS, favS};
-                canvas.FillCircle(static_cast<float>(favR.x) + favS * 0.5f,
-                                  static_cast<float>(favR.y) + favS * 0.5f,
-                                  favS * 0.5f, Rgba{11, 14, 18, 215});
-                DrawNavIcon(canvas, Rect{favR.x + 5, favR.y + 5, favS - 10, favS - 10}, NavIcon::Heart, theme::kLime);
-            }
-
-            if (isFocused) {
-                canvas.DrawRoundedRectOutline(r, cardRad, std::max(2, sx(3)), theme::kLime);
-            } else {
-                canvas.DrawRoundedRectOutline(r, cardRad, 1, theme::kBorderSubtle);
-            }
-
-            const int namePx = std::max(13, sy(17));
-            const int nameY = cardY + cardH + sy(14);
-            font.DrawTextEllipsis(canvas, baseX + sx(2), nameY, cardW - sx(4),
-                                  item.title.c_str(), namePx,
-                                  isFocused ? theme::kTextPrimary : theme::kTextSecondary,
-                                  TextAlign::Left);
-        };
-
-        for (int slot = 0; slot < visible; ++slot) {
-            const int gameIdx = start + slot;
-            const bool isFocused = (st.focusZone == LibraryFocusZone::Cards && !st.profileMenuOpen &&
-                                    gameIdx == st.selectedCard);
-            if (isFocused) {
-                focusedSlot = slot;
-                continue;
-            }
-            drawCardAt(slot, false);
-        }
-        if (focusedSlot >= 0) {
-            drawCardAt(focusedSlot, true);
-        }
-
-        if (start > 0) {
-            const int chS = std::max(18, sy(26));
-            canvas.FillCircle(static_cast<float>(marginX - sx(24)), static_cast<float>(cardY + cardH / 2),
-                              static_cast<float>(chS) * 0.65f, theme::kSurfaceElevated);
-            font.DrawText(canvas, marginX - sx(24), cardY + cardH / 2 - sy(10),
-                          "<", std::max(14, sy(20)), theme::kLime, TextAlign::Center);
-        }
-        if (start + visible < count) {
-            const int chS = std::max(18, sy(26));
-            canvas.FillCircle(static_cast<float>(W - marginX + sx(24)), static_cast<float>(cardY + cardH / 2),
-                              static_cast<float>(chS) * 0.65f, theme::kSurfaceElevated);
-            DrawNavIcon(canvas, Rect{W - marginX + sx(24) - chS / 2, cardY + cardH / 2 - chS / 2, chS, chS},
-                        NavIcon::ChevronRight, theme::kLime);
+            font.DrawText(canvas, cta.x + cta.w / 2, cta.y + (cta.h - std::max(14, sy(19))) / 2,
+                          en ? "[X] Sign In" : "[X] Iniciar sesión",
+                          std::max(14, sy(19)), theme::kTextOnLime, TextAlign::Center);
+        } else {
+            font.DrawText(canvas, W / 2, box.y + sy(72),
+                          st.catalogError
+                              ? (en ? "Could not load your library" : "No se pudo cargar tu biblioteca")
+                              : (en ? "Your library is empty" : "Tu biblioteca está vacía"),
+                          std::max(18, sy(28)), theme::kTextPrimary, TextAlign::Center);
+            font.DrawText(canvas, W / 2, box.y + sy(124),
+                          en ? "Open Store to browse games or press Cross to refresh."
+                             : "Abre Tienda para explorar el catálogo o pulsa X para actualizar.",
+                          std::max(13, sy(19)), theme::kTextSecondary, TextAlign::Center);
+            const Rect cta{(W - sx(260)) / 2, box.y + sy(188), sx(260), sy(50)};
+            layout.emptyCtaRect = cta;
+            canvas.FillRoundedRect(cta, cta.h / 2, theme::kLime);
+            font.DrawText(canvas, cta.x + cta.w / 2, cta.y + (cta.h - std::max(14, sy(19))) / 2,
+                          en ? "Refresh Library" : "Actualizar biblioteca",
+                          std::max(14, sy(19)), theme::kTextOnLime, TextAlign::Center);
         }
     } else {
-        if (st.catalogLoading) {
-            for (int slot = 0; slot < kLibraryVisibleCards; ++slot) {
-                const int bx = marginX + slot * (cardW + gap);
-                canvas.FillRoundedRect(Rect{bx, cardY, cardW, cardH}, cardRad, theme::kSurface);
-                canvas.DrawRoundedRectOutline(Rect{bx, cardY, cardW, cardH}, cardRad, 1, theme::kDivider);
+        const int secTitlePx = std::max(18, sy(26));
+        const int secCountPx = std::max(12, sy(16));
+        const char* libHdr = en ? "Your Library" : "Tu Biblioteca";
+        const int hw = font.DrawText(canvas, marginX, curY, libHdr, secTitlePx, theme::kTextPrimary);
+        char cntBuf[72];
+        std::snprintf(cntBuf, sizeof(cntBuf), "%d / %zu %s",
+                      std::clamp(st.gridSelected, 0, static_cast<int>(allGames.size()) - 1) + 1,
+                      allGames.size(), en ? "games" : "juegos");
+        font.DrawText(canvas, marginX + hw + sx(16), curY + sy(7), cntBuf, secCountPx, theme::kTextSecondary);
+
+        const int fIdx = std::clamp(st.gridSelected, 0, static_cast<int>(allGames.size()) - 1);
+        const auto& selItem = allGames[static_cast<size_t>(fIdx)];
+        if (st.focusZone == LibraryFocusZone::LibraryGrid && !selItem.title.empty()) {
+            font.DrawTextEllipsis(canvas, W - marginX, curY + sy(7), contentW / 2,
+                                  selItem.title.c_str(), secCountPx, theme::kLime, TextAlign::Right);
+        }
+        curY += sy(42);
+
+        const int gapX = sx(18);
+        const int gapY = sy(20);
+        const int cardW = (contentW - gapX * (kLibraryVisibleCards - 1)) / kLibraryVisibleCards;
+        const int availH = std::max(sy(220), layout.footerRect.y - curY - sy(16));
+        const int visRows = kLibraryGridVisibleRows;
+        const int gridCardH = std::min(sy(374), (availH - gapY * (visRows - 1)) / visRows);
+
+        const int totalRows = (static_cast<int>(allGames.size()) + kLibraryGridCols - 1) / kLibraryGridCols;
+        const int startRow = st.gridScrollRow;
+
+        for (int rIdx = 0; rIdx < visRows; ++rIdx) {
+            const int row = startRow + rIdx;
+            if (row >= totalRows) break;
+            const int rowY = curY + rIdx * (gridCardH + gapY);
+            for (int col = 0; col < kLibraryGridCols; ++col) {
+                const int idx = row * kLibraryGridCols + col;
+                if (idx >= static_cast<int>(allGames.size())) break;
+                const auto& g = allGames[static_cast<size_t>(idx)];
+                const Rect cr{marginX + col * (cardW + gapX), rowY, cardW, gridCardH};
+                const bool focused = (st.focusZone == LibraryFocusZone::LibraryGrid &&
+                                      !st.profileMenuOpen && idx == st.gridSelected);
+                std::shared_ptr<const RgbaImage> img;
+                if (imageCache && !g.imageUrl.empty()) {
+                    img = imageCache->RequestCover(g.imageUrl, focused || rIdx == 0);
+                }
+                DrawLibraryCard(canvas, font, cr, g, focused, img, W, H);
+                layout.gridCardRects.push_back(cr);
+                layout.gridCardIndices.push_back(idx);
             }
-            const int barW = sx(420);
-            const int barH = std::max(5, sy(7));
-            const int barX = (W - barW) / 2;
-            const int barY = cardY + cardH / 2;
-            canvas.FillRoundedRect(Rect{barX, barY, barW, barH}, barH / 2, theme::kSurfaceElevated);
-            const int segW = barW / 3;
-            const int travel = std::max(1, barW - segW);
-            const int phase = static_cast<int>((nowMs / 4u) % static_cast<uint32_t>(2 * travel));
-            const int segX = barX + (phase <= travel ? phase : 2 * travel - phase);
-            canvas.FillRoundedRect(Rect{segX, barY, segW, barH}, barH / 2, theme::kLime);
-        } else {
-            const Rect emptyBox{marginX, cardY, contentW, std::min(sy(230), cardH)};
-            canvas.FillRoundedRect(emptyBox, heroRad, theme::kSurface);
-            canvas.DrawRoundedRectOutline(emptyBox, heroRad, 1, theme::kBorderSubtle);
-            const char* msg = !st.signedIn
-                                  ? (en ? "Press X to sign in to GeForce NOW and load your games"
-                                        : "Pulsa X para iniciar sesión en GeForce NOW y cargar tu biblioteca")
-                                  : (st.catalogError
-                                         ? (en ? "Could not load your library. Press X to retry."
-                                               : "No se pudo cargar tu biblioteca. Pulsa X para reintentar.")
-                                         : (en ? "No games match this filter. Press □ to switch filter or R1 for Store."
-                                               : "No hay juegos en este filtro. Pulsa □ para cambiar filtro o R1 para Tienda."));
-            const int msgPx = std::max(15, sy(22));
-            font.DrawText(canvas, emptyBox.x + emptyBox.w / 2, emptyBox.y + emptyBox.h / 2 - msgPx / 2,
-                          msg, msgPx, theme::kTextSecondary, TextAlign::Center);
+        }
+
+        if (imageCache) {
+            const int preStart = (startRow + visRows) * kLibraryGridCols;
+            const int preEnd = std::min(static_cast<int>(allGames.size()), preStart + kLibraryGridCols);
+            for (int i = preStart; i < preEnd; ++i) {
+                const auto& g = allGames[static_cast<size_t>(i)];
+                if (!g.imageUrl.empty()) (void)imageCache->RequestCover(g.imageUrl, false);
+            }
+        }
+
+        if (totalRows > visRows) {
+            const int sbX = W - marginX + sx(16);
+            const int sbW = std::max(4, sx(5));
+            const int sbH = visRows * gridCardH + (visRows - 1) * gapY;
+            canvas.FillRoundedRect(Rect{sbX, curY, sbW, sbH}, sbW / 2, Rgba{24, 30, 38, 200});
+            const int thumbH = std::max(sy(40), (sbH * visRows) / totalRows);
+            const int maxScroll = std::max(1, totalRows - visRows);
+            const int thumbY = curY + ((sbH - thumbH) * startRow) / maxScroll;
+            canvas.FillRoundedRect(Rect{sbX, thumbY, sbW, thumbH}, sbW / 2, theme::kLime);
         }
     }
 
     const FooterHint hintsEs[] = {
-        {PadGlyph::Cross, st.signedIn ? "Jugar" : "Iniciar sesión"},
-        {PadGlyph::Square, "Filtro"},
-        {PadGlyph::Triangle, st.hasRecoverableSession ? "Reanudar sesión" : "Buscar en Tienda"},
+        {PadGlyph::Cross, "Detalles"},
+        {PadGlyph::Triangle, st.hasRecoverableSession ? "Reanudar" : "Buscar"},
         {PadGlyph::L1, "Pestañas"},
         {PadGlyph::Options, "Perfil"},
     };
     const FooterHint hintsEn[] = {
-        {PadGlyph::Cross, st.signedIn ? "Play" : "Sign In"},
-        {PadGlyph::Square, "Filter"},
-        {PadGlyph::Triangle, st.hasRecoverableSession ? "Resume Session" : "Search Store"},
+        {PadGlyph::Cross, "Details"},
+        {PadGlyph::Triangle, st.hasRecoverableSession ? "Resume" : "Search"},
         {PadGlyph::L1, "Tabs"},
         {PadGlyph::Options, "Profile"},
     };
-    const std::string rightVer = "Play 4 Now — VERSION " + (st.appVersion.empty() ? std::string("1.24") : st.appVersion);
-    DrawFooterHints(canvas, font, layout.footerRect, en ? hintsEn : hintsEs, 5, rightVer.c_str());
+    const std::string rightVer = "Play 4 Now — BIBLIOTECA v" + (st.appVersion.empty() ? std::string("1.27") : st.appVersion);
+    DrawFooterHints(canvas, font, layout.footerRect, en ? hintsEn : hintsEs, 4, rightVer.c_str());
 
     if (st.profileMenuOpen) {
         ProfileMenuState pm{};
@@ -743,77 +550,48 @@ LibraryLayout DrawLibraryView(Canvas& canvas,
 
 LibraryCommand LibraryHandleClick(LibraryViewState& st,
                                   const LibraryLayout& layout,
-                                  const std::vector<LibraryGameItem>& games,
+                                  const std::vector<LibraryGameItem>& recentGames,
+                                  const std::vector<LibraryGameItem>& allGames,
                                   int x, int y) {
     LibraryCommand cmd{};
-
     if (st.profileMenuOpen) {
-        for (size_t i = 0; i < layout.profileItemRects.size() && i < layout.profileItemActions.size(); ++i) {
-            if (layout.profileItemRects[i].contains(x, y)) {
-                st.profileSelection = static_cast<int>(i);
-                st.profileMenuOpen = false;
-                st.focusZone = LibraryFocusZone::Cards;
-                cmd.kind = LibraryCommandKind::ProfileMenuAction;
-                cmd.profileAction = layout.profileItemActions[i];
-                return cmd;
-            }
+        ProfileMenuLayout pml{};
+        pml.panelRect = layout.profilePanelRect;
+        pml.itemRects = layout.profileItemRects;
+        pml.itemActions = layout.profileItemActions;
+        const int hit = HitTestProfileDropdown(pml, x, y);
+        if (hit >= 0) {
+            st.profileSelection = hit;
+            return LibraryActivate(st, recentGames, allGames);
         }
         st.profileMenuOpen = false;
-        st.focusZone = LibraryFocusZone::Cards;
+        st.focusZone = LibraryFocusZone::LibraryGrid;
         return cmd;
     }
 
-    const int topHit = HitTestTopBar(layout.topBar, x, y);
-    if (topHit >= 0) {
-        st.topBarSelection = topHit;
-        if (topHit == static_cast<int>(UiTab::Profile)) {
-            LibraryToggleProfileMenu(st);
-            return cmd;
-        }
-        if (topHit != static_cast<int>(UiTab::Library)) {
-            cmd.kind = LibraryCommandKind::OpenTab;
-            cmd.tab = static_cast<UiTab>(topHit);
-        }
-        return cmd;
+    const int tbHit = HitTestTopBar(layout.topBar, x, y);
+    if (tbHit >= 0) {
+        st.focusZone = LibraryFocusZone::TopBar;
+        st.topBarSelection = tbHit;
+        return LibraryActivate(st, recentGames, allGames);
     }
 
-    if (st.hasRecoverableSession && layout.resumePillRect.contains(x, y)) {
+    if (!layout.resumePillRect.empty() && layout.resumePillRect.contains(x, y)) {
         cmd.kind = LibraryCommandKind::ResumeActiveSession;
         return cmd;
     }
 
-    if (layout.playButtonRect.contains(x, y)) {
-        st.focusZone = LibraryFocusZone::Cards;
-        return LibraryActivate(st, games);
-    }
-
-    for (size_t i = 0; i < layout.filterRects.size(); ++i) {
-        if (layout.filterRects[i].contains(x, y)) {
-            st.activeFilter = static_cast<LibraryFilter>(i);
-            st.filterCursor = static_cast<int>(i);
-            st.selectedCard = 0;
-            st.scrollOffset = 0;
-            st.focusZone = LibraryFocusZone::Cards;
-            cmd.kind = LibraryCommandKind::FilterChanged;
-            return cmd;
+    for (size_t i = 0; i < layout.gridCardRects.size(); ++i) {
+        if (layout.gridCardRects[i].contains(x, y)) {
+            st.focusZone = LibraryFocusZone::LibraryGrid;
+            st.gridSelected = layout.gridCardIndices[i];
+            return LibraryActivate(st, recentGames, allGames);
         }
     }
-
-    for (size_t i = 0; i < layout.visibleCardRects.size() && i < layout.visibleCardIndices.size(); ++i) {
-        if (layout.visibleCardRects[i].contains(x, y)) {
-            const int gameIdx = layout.visibleCardIndices[i];
-            st.focusZone = LibraryFocusZone::Cards;
-            if (st.selectedCard == gameIdx && st.signedIn &&
-                gameIdx >= 0 && gameIdx < static_cast<int>(games.size())) {
-                cmd.kind = LibraryCommandKind::LaunchGame;
-                cmd.catalogIndex = games[static_cast<size_t>(gameIdx)].catalogIndex;
-            } else {
-                st.selectedCard = gameIdx;
-            }
-            return cmd;
-        }
+    if (!layout.emptyCtaRect.empty() && layout.emptyCtaRect.contains(x, y)) {
+        cmd.kind = st.signedIn ? LibraryCommandKind::RefreshLibrary : LibraryCommandKind::OpenLogin;
+        return cmd;
     }
-
     return cmd;
 }
 

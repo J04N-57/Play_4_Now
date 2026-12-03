@@ -140,17 +140,18 @@ typedef enum SctpDataPpid {
 
 } SctpDataPpid;
 
-#define SCTP_MAX_STREAMS 5
+#define SCTP_MAX_STREAMS 16
 #define SCTP_SEND_BUFFER_SIZE (16 * 1024)
 #define SCTP_RECEIVE_BUFFER_SIZE (64 * 1024)
 #define SCTP_MAX_MESSAGE_SIZE SCTP_RECEIVE_BUFFER_SIZE
 
 typedef struct {
-  char label[32];  // Stream label
+  char label[64];  // Stream label
   uint16_t sid;    // Stream ID
   uint8_t channel_type;
   uint32_t reliability;
   int ack_pending;
+  uint16_t tx_sqn;
 } SctpStreamEntry;
 
 typedef struct Sctp {
@@ -215,3 +216,4 @@ void sctp_onopen(Sctp* sctp, void (*onopen)(void* userdata));
 void sctp_onclose(Sctp* sctp, void (*onclose)(void* userdata));
 
 #endif  // SCTP_H_
+

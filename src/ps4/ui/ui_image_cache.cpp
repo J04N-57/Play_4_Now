@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #if defined(__ORBIS__)
 #include <orbis/Http.h>
@@ -14,6 +15,7 @@
 #endif
 
 #if defined(__ORBIS__) || defined(__unix__) || defined(__APPLE__)
+#include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -27,6 +29,8 @@
 namespace p4n::ui {
 
 namespace {
+
+constexpr uint32_t kThumbMagic = 0x354E3450u;  // "P4N5"
 
 uint64_t Fnv1a64(const std::string& s) {
     uint64_t h = 1469598103934665603ULL;
@@ -77,17 +81,21 @@ bool ReadFileBytes(const std::string& path, std::string& out) {
     return true;
 }
 
-void WriteFileBytes(const std::string& dir, const std::string& path, const std::string& bytes) {
-    if (dir.empty() || path.empty() || bytes.empty()) return;
+void EnsureDir(const std::string& dir) {
+    if (dir.empty()) return;
 #if P4N_CACHE_POSIX_THREADS
     mkdir("/data/p4ncloud", 0777);
     mkdir(dir.c_str(), 0777);
 #endif
+}
+
+void WriteFileBytes(const std::string& dir, const std::string& path, const void* data, size_t size) {
+    if (dir.empty() || path.empty() || !data || size == 0) return;
+    EnsureDir(dir);
     const std::string tmp = path + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return;
-    const bool ok = (std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size()) &&
-                    (std::fflush(f) == 0);
+    const bool ok = (std::fwrite(data, 1, size, f) == size) && (std::fflush(f) == 0);
     std::fclose(f);
     if (ok) {
         if (std::rename(tmp.c_str(), path.c_str()) != 0) {
@@ -107,8 +115,6 @@ std::string ExtractUrlHost(const std::string& url) {
     return (slash == std::string::npos) ? url.substr(start) : url.substr(start, slash - start);
 }
 
-// Cliente HTTP Keep-Alive dedicado por hilo de descarga en PS4.
-// Reutiliza la conexion TLS contra img.nvidiagrid.net / steamstatic sin competir con HttpMutex().
 class Ps4KeepAliveFetcher {
   public:
     explicit Ps4KeepAliveFetcher(int32_t httpCtx) : httpCtx_(httpCtx) {}
@@ -122,7 +128,6 @@ class Ps4KeepAliveFetcher {
         const std::string host = ExtractUrlHost(url);
         if (host.empty()) return false;
 
-        // Reintento unico si la conexion keep-alive reciclada fue cerrada por el CDN
         for (int attempt = 0; attempt < 2 && running.load(std::memory_order_acquire); ++attempt) {
             if (connId_ < 0 || connHost_ != host) {
                 ResetConnection();
@@ -190,7 +195,7 @@ class Ps4KeepAliveFetcher {
   private:
     bool EnsureTemplate() {
         if (tmplId_ >= 0) return true;
-        tmplId_ = sceHttpCreateTemplate(httpCtx_, "Play4Now-UI/1.20", ORBIS_HTTP_VERSION_1_1, 0);
+        tmplId_ = sceHttpCreateTemplate(httpCtx_, "Play4Now-UI/1.25", ORBIS_HTTP_VERSION_1_1, 0);
         if (tmplId_ < 0) {
             tmplId_ = -1;
             return false;
@@ -245,6 +250,123 @@ std::string UiImageCache::DiskPathFor(const std::string& dir, const std::string&
     return dir + buf;
 }
 
+std::string UiImageCache::ThumbPathFor(const std::string& dir, const std::string& url, ImageSlotKind kind) {
+    if (dir.empty() || url.empty()) return {};
+    char buf[64];
+    const char tag = (kind == ImageSlotKind::Hero) ? 'h' : ((kind == ImageSlotKind::StoreCover) ? 's' : 'c');
+    std::snprintf(buf, sizeof(buf), "/%016llx_%c.t565",
+                  static_cast<unsigned long long>(Fnv1a64(url)), tag);
+    return dir + buf;
+}
+
+bool UiImageCache::SaveRgb565Thumb(const std::string& dir, const std::string& path, const RgbaImage& img) {
+    if (dir.empty() || path.empty() || !img.valid()) return false;
+    if (img.width > 1920 || img.height > 1080) return false;
+    const size_t pxCount = static_cast<size_t>(img.width) * static_cast<size_t>(img.height);
+    std::vector<uint8_t> out(8u + pxCount * 2u);
+    const uint32_t magic = kThumbMagic;
+    const uint16_t w16 = static_cast<uint16_t>(img.width);
+    const uint16_t h16 = static_cast<uint16_t>(img.height);
+    std::memcpy(out.data() + 0, &magic, 4);
+    std::memcpy(out.data() + 4, &w16, 2);
+    std::memcpy(out.data() + 6, &h16, 2);
+    uint16_t* dst = reinterpret_cast<uint16_t*>(out.data() + 8);
+    const uint8_t* src = img.pixels.data();
+    for (size_t i = 0; i < pxCount; ++i) {
+        const uint16_t r = static_cast<uint16_t>(src[0] >> 3);
+        const uint16_t g = static_cast<uint16_t>(src[1] >> 2);
+        const uint16_t b = static_cast<uint16_t>(src[2] >> 3);
+        dst[i] = static_cast<uint16_t>((r << 11) | (g << 5) | b);
+        src += 4;
+    }
+    WriteFileBytes(dir, path, out.data(), out.size());
+    return true;
+}
+
+bool UiImageCache::LoadRgb565Thumb(const std::string& path, int expectedW, int expectedH, RgbaImage& out) {
+    out.clear();
+    if (path.empty() || expectedW <= 0 || expectedH <= 0) return false;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t hdr[8]{};
+    if (std::fread(hdr, 1, 8, f) != 8) {
+        std::fclose(f);
+        return false;
+    }
+    uint32_t magic = 0;
+    uint16_t w16 = 0, h16 = 0;
+    std::memcpy(&magic, hdr + 0, 4);
+    std::memcpy(&w16, hdr + 4, 2);
+    std::memcpy(&h16, hdr + 6, 2);
+    if (magic != kThumbMagic || static_cast<int>(w16) != expectedW || static_cast<int>(h16) != expectedH) {
+        std::fclose(f);
+        return false;
+    }
+    const size_t pxCount = static_cast<size_t>(w16) * static_cast<size_t>(h16);
+    std::vector<uint16_t> raw(pxCount);
+    const size_t got = std::fread(raw.data(), 2, pxCount, f);
+    std::fclose(f);
+    if (got != pxCount) return false;
+
+    out.width = static_cast<int>(w16);
+    out.height = static_cast<int>(h16);
+    out.pixels.resize(pxCount * 4u);
+    uint8_t* dst = out.pixels.data();
+    for (size_t i = 0; i < pxCount; ++i) {
+        const uint16_t v = raw[i];
+        const uint8_t r5 = static_cast<uint8_t>((v >> 11) & 0x1Fu);
+        const uint8_t g6 = static_cast<uint8_t>((v >> 5) & 0x3Fu);
+        const uint8_t b5 = static_cast<uint8_t>(v & 0x1Fu);
+        dst[0] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+        dst[1] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4));
+        dst[2] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
+        dst[3] = 255u;
+        dst += 4;
+    }
+    return true;
+}
+
+void UiImageCache::PruneDiskCache(const std::string& dir, uint64_t maxBytes) {
+#if P4N_CACHE_POSIX_THREADS
+    if (dir.empty() || maxBytes == 0) return;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    struct DiskEntry {
+        std::string path;
+        uint64_t size = 0;
+        time_t mtime = 0;
+    };
+    std::vector<DiskEntry> files;
+    uint64_t totalBytes = 0;
+    while (dirent* ent = readdir(d)) {
+        const std::string name = ent->d_name;
+        if (name.empty() || name[0] == '.') continue;
+        const std::string full = dir + "/" + name;
+        struct stat st{};
+        if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        const uint64_t sz = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
+        totalBytes += sz;
+        files.push_back(DiskEntry{full, sz, st.st_mtime});
+    }
+    closedir(d);
+    if (totalBytes <= maxBytes) return;
+
+    std::sort(files.begin(), files.end(), [](const DiskEntry& a, const DiskEntry& b) {
+        return a.mtime < b.mtime;
+    });
+    const uint64_t targetBytes = (maxBytes * 85ULL) / 100ULL;
+    for (const auto& f : files) {
+        if (totalBytes <= targetBytes) break;
+        if (std::remove(f.path.c_str()) == 0) {
+            totalBytes = (totalBytes > f.size) ? (totalBytes - f.size) : 0;
+        }
+    }
+#else
+    (void)dir;
+    (void)maxBytes;
+#endif
+}
+
 void UiImageCache::SetTargetSizes(int coverW, int coverH, int heroW, int heroH) {
     if (coverW > 32 && coverH > 32) {
         coverTargetW_.store(std::clamp(coverW, 64, 512), std::memory_order_relaxed);
@@ -252,7 +374,7 @@ void UiImageCache::SetTargetSizes(int coverW, int coverH, int heroW, int heroH) 
     }
     if (heroW > 64 && heroH > 64) {
         heroTargetW_.store(std::clamp(heroW, 320, 1920), std::memory_order_relaxed);
-        heroTargetH_.store(std::clamp(heroH, 120, 720), std::memory_order_relaxed);
+        heroTargetH_.store(std::clamp(heroH, 120, 1080), std::memory_order_relaxed);
     }
 }
 
@@ -340,7 +462,6 @@ void UiImageCache::Stop() {
         (void)sceHttpTerm(ps4HttpCtx_);
         ps4HttpCtx_ = -1;
     }
-    // No llamamos a sceSslTerm() porque en OpenOrbis es global y lo usa HttpClient principal.
     ps4SslCtx_ = -1;
     if (ps4NetPool_ >= 0) {
         sceNetPoolDestroy(ps4NetPool_);
@@ -500,6 +621,10 @@ void UiImageCache::WorkerLoop(ImageSlotKind kind) {
 #ifdef __ORBIS__
     Ps4KeepAliveFetcher ps4Fetcher(ps4HttpCtx_);
 #endif
+    if (kind == ImageSlotKind::Cover && !diskDir_.empty()) {
+        PruneDiskCache(diskDir_, kMaxDiskCacheBytes);
+    }
+
     while (running_.load(std::memory_order_acquire)) {
         PendingJob job{};
         bool hasJob = false;
@@ -518,29 +643,8 @@ void UiImageCache::WorkerLoop(ImageSlotKind kind) {
         }
 
         if (!hasJob) {
-            SleepMs(18);
+            SleepMs(14);
             continue;
-        }
-
-        std::string encoded;
-        bool fromNetwork = false;
-        const std::string diskPath = DiskPathFor(diskDir_, job.url, job.kind);
-        if (!diskPath.empty()) {
-            ReadFileBytes(diskPath, encoded);
-        }
-        if (encoded.empty() && running_.load(std::memory_order_acquire)) {
-            if (fetcher_) {
-                if (fetcher_(job.url, encoded) && !encoded.empty()) {
-                    fromNetwork = true;
-                }
-            }
-#ifdef __ORBIS__
-            else if (ps4HttpCtx_ >= 0) {
-                if (ps4Fetcher.Get(job.url, encoded, running_) && !encoded.empty()) {
-                    fromNetwork = true;
-                }
-            }
-#endif
         }
 
         const int targetW = (job.kind == ImageSlotKind::Hero)
@@ -556,14 +660,50 @@ void UiImageCache::WorkerLoop(ImageSlotKind kind) {
 
         RgbaImage decoded{};
         bool ok = false;
-        if (!encoded.empty()) {
-            ok = DecodeImageToRgbaCover(encoded.data(), encoded.size(), targetW, targetH,
-                                        decoded.pixels, decoded.width, decoded.height);
+
+        // 1. Ruta ultrarrapida (<1 ms): miniatura RGB565 pre-escalada en disco (portadas)
+        const std::string thumbPath = (job.kind != ImageSlotKind::Hero)
+                                          ? ThumbPathFor(diskDir_, job.url, job.kind)
+                                          : std::string();
+        if (!thumbPath.empty() && LoadRgb565Thumb(thumbPath, targetW, targetH, decoded)) {
+            ok = true;
         }
-        if (ok && fromNetwork && !diskPath.empty()) {
-            WriteFileBytes(diskDir_, diskPath, encoded);
-        } else if (!ok && !fromNetwork && !diskPath.empty() && !encoded.empty()) {
-            std::remove(diskPath.c_str());
+
+        // 2. Ruta disco comprimido (.img) o red con Keep-Alive
+        if (!ok) {
+            std::string encoded;
+            bool fromNetwork = false;
+            const std::string diskPath = DiskPathFor(diskDir_, job.url, job.kind);
+            if (!diskPath.empty()) {
+                ReadFileBytes(diskPath, encoded);
+            }
+            if (encoded.empty() && running_.load(std::memory_order_acquire)) {
+                if (fetcher_) {
+                    if (fetcher_(job.url, encoded) && !encoded.empty()) {
+                        fromNetwork = true;
+                    }
+                }
+#ifdef __ORBIS__
+                else if (ps4HttpCtx_ >= 0) {
+                    if (ps4Fetcher.Get(job.url, encoded, running_) && !encoded.empty()) {
+                        fromNetwork = true;
+                    }
+                }
+#endif
+            }
+
+            if (!encoded.empty()) {
+                ok = DecodeImageToRgbaCover(encoded.data(), encoded.size(), targetW, targetH,
+                                            decoded.pixels, decoded.width, decoded.height);
+            }
+            if (ok && fromNetwork && !diskPath.empty()) {
+                WriteFileBytes(diskDir_, diskPath, encoded.data(), encoded.size());
+            } else if (!ok && !fromNetwork && !diskPath.empty() && !encoded.empty()) {
+                std::remove(diskPath.c_str());
+            }
+            if (ok && !thumbPath.empty() && decoded.valid()) {
+                (void)SaveRgb565Thumb(diskDir_, thumbPath, decoded);
+            }
         }
 
         if (!running_.load(std::memory_order_acquire)) break;

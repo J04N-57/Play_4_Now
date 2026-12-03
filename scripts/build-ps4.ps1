@@ -14,7 +14,9 @@ $objDir = Join-Path $build 'obj'
 $nativeDist = Join-Path $root 'build\libpeer-ps4\dist'
 $gfnArchive = Join-Path $root 'build\gfn-client-ps4\libgfn_client_ps4.a'
 $peerArchive = Join-Path $root 'build\libpeer-ps4\src\libpeer.a'
-$appVersion = '1.24'  # UI v1.24: About/Perfil modulares (sin 3 QR), autoguardado audio, iconos controles GFN, Tienda 6 cat. rapida, sin pantalla preparando equipo
+$appVersion = '1.27'  # v1.27: lanzamiento publico unificado (microfono nativo PS4, teclado virtual ES/EN, giroscopio DS4 estilo PSBox, rediseño Biblioteca 7 cols + Tienda con banner GFN + F2P + Cola limpia)
+$sfoVersion = '01.27'   # Formato estricto XX.XX exigido por PS4 param.sfo (APP_VER / VERSION) para evitar crasheo en Opciones -> Informacion
+if ($sfoVersion -notmatch '^\d{2}\.\d{2}$') { throw "Invalid PS4 SFO version: $sfoVersion (esperado formato XX.XX, p. ej. 01.26)" }
 $titleId = 'JOAN00001'
 $contentId = 'IV0000-JOAN00001_00-PLAY4NOWPS400001'
 # Sony permite letras Y digitos en el Title ID (A-Z0-9), 9 caracteres. La validacion
@@ -99,7 +101,7 @@ $compileArgs = @(
 )
 Invoke-Checked $clang $compileArgs
 # Modulos de la nueva interfaz modular (Fase 1, v1.18: motor grafico PSBox en RAM + barra superior + stb_image).
-$uiSources = @('ui_canvas.cpp','ui_font.cpp','ui_pad_icons.cpp','ui_topbar.cpp','ui_image_decode.cpp','ui_image_cache.cpp','ui_profile_menu.cpp','ui_library_view.cpp','ui_store_view.cpp','ui_search_view.cpp','ui_settings_view.cpp','ui_stream_menu.cpp','ui_launch_overlay.cpp','ui_about_view.cpp','ui_account_view.cpp')
+$uiSources = @('ui_canvas.cpp','ui_font.cpp','ui_pad_icons.cpp','ui_topbar.cpp','ui_image_decode.cpp','ui_image_cache.cpp','ui_profile_menu.cpp','ui_library_view.cpp','ui_store_view.cpp','ui_search_view.cpp','ui_settings_view.cpp','ui_stream_menu.cpp','ui_launch_overlay.cpp','ui_about_view.cpp','ui_account_view.cpp','ui_game_detail_view.cpp','ui_stats_hud.cpp','ui_virtual_keyboard.cpp')
 foreach ($uiFile in $uiSources) {
     $uiSrc = Join-Path $root ('src\ps4\ui\' + $uiFile)
     $uiObj = Join-Path $objDir ([System.IO.Path]::GetFileNameWithoutExtension($uiFile) + '.o')
@@ -113,6 +115,13 @@ foreach ($uiFile in $uiSources) {
         $uiSrc,'-o',$uiObj
     )
 }
+Invoke-Checked $clang @(
+    '--target=x86_64-pc-freebsd12-elf','-std=c++20','-D__ORBIS__=1','-D_POSIX_C_SOURCE=200809L','-fPIC','-funwind-tables','-O3','-march=btver2','-c',
+    '-isysroot',$tc,'-isystem',(Join-Path $tc 'include'),
+    '-isystem',(Join-Path $tc 'include\c++\v1'),
+    '-I',(Join-Path $root 'src\ps4'),
+    (Join-Path $root 'src\ps4\gyro_aim.cpp'),'-o',(Join-Path $objDir 'gyro_aim.o')
+)
 Invoke-Checked $clangC @(
     '--target=x86_64-pc-freebsd12-elf','-fPIC','-funwind-tables','-O3','-march=btver2','-c',
     '-isysroot',$tc,'-isystem',(Join-Path $tc 'include'),
@@ -147,7 +156,7 @@ $ldArgs = @(
     (Join-Path $objDir 'main.o'),
     (Join-Path $objDir 'ui_canvas.o'),(Join-Path $objDir 'ui_font.o'),(Join-Path $objDir 'ui_pad_icons.o'),
     (Join-Path $objDir 'ui_topbar.o'),(Join-Path $objDir 'ui_image_decode.o'),
-    (Join-Path $objDir 'ui_image_cache.o'),(Join-Path $objDir 'ui_profile_menu.o'),(Join-Path $objDir 'ui_library_view.o'),(Join-Path $objDir 'ui_store_view.o'),(Join-Path $objDir 'ui_search_view.o'),(Join-Path $objDir 'ui_settings_view.o'),(Join-Path $objDir 'ui_stream_menu.o'),(Join-Path $objDir 'ui_launch_overlay.o'),(Join-Path $objDir 'ui_about_view.o'),(Join-Path $objDir 'ui_account_view.o'),
+    (Join-Path $objDir 'ui_image_cache.o'),(Join-Path $objDir 'ui_profile_menu.o'),(Join-Path $objDir 'ui_library_view.o'),(Join-Path $objDir 'ui_store_view.o'),(Join-Path $objDir 'ui_search_view.o'),(Join-Path $objDir 'ui_settings_view.o'),(Join-Path $objDir 'ui_stream_menu.o'),(Join-Path $objDir 'ui_launch_overlay.o'),(Join-Path $objDir 'ui_about_view.o'),(Join-Path $objDir 'ui_account_view.o'),(Join-Path $objDir 'ui_game_detail_view.o'),(Join-Path $objDir 'ui_stats_hud.o'),(Join-Path $objDir 'ui_virtual_keyboard.o'),(Join-Path $objDir 'gyro_aim.o'),
     (Join-Path $objDir 'qrcodegen.o'),(Join-Path $objDir 'cJSON.o'),
     (Join-Path $objDir 'videodec_abi_check.o'),(Join-Path $objDir 'ps4_runtime_abi.o'),
     '--start-group',$gfnArchive,$peerArchive,
@@ -157,7 +166,7 @@ $ldArgs = @(
     (Join-Path $nativeDist 'lib\libavutil.a'),(Join-Path $nativeDist 'lib\libopus.a'),
     (Join-Path $nativeDist 'lib\libjansson.a'),(Join-Path $nativeDist 'lib\libcjson.a'),'--end-group',
     '-lc','-lkernel','-lc++','-lm','-lSceUserService',
-    '-lSceVideoOut','-lSceGnmDriver','-lSceAudioOut','-lScePad','-lSceSysmodule',
+    '-lSceVideoOut','-lSceGnmDriver','-lSceAudioOut','-lSceAudioIn','-lScePad','-lSceSysmodule',
     '-lScePigletv2VSH','-lScePrecompiledShaders',
     '-lSceNet','-lSceHttp','-lSceSsl','-lSceRandom','-lSceKeyboard','-lSceMouse','-lSceImeDialog','-lSceCommonDialog','-lSDL2',
     # Decodificador v2 (H.264 por hardware) + ARBITRACION del decodificador.
@@ -251,11 +260,11 @@ try {
 $sfo = Join-Path $stage 'sce_sys\param.sfo'
 Invoke-Checked $pkgTool @('sfo_new',$sfo)
 $entries = @(
-    @('APP_TYPE','Integer','4','1'), @('APP_VER','Utf8','8',$appVersion),
+    @('APP_TYPE','Integer','4','1'), @('APP_VER','Utf8','8',$sfoVersion),
     @('ATTRIBUTE','Integer','4','0'), @('CATEGORY','Utf8','4','gd'),
     @('CONTENT_ID','Utf8','48',$contentId), @('DOWNLOAD_DATA_SIZE','Integer','4','0'),
     @('SYSTEM_VER','Integer','4','0'), @('TITLE','Utf8','128','Play 4 Now'),
-    @('TITLE_ID','Utf8','12',$titleId), @('VERSION','Utf8','8',$appVersion)
+    @('TITLE_ID','Utf8','12',$titleId), @('VERSION','Utf8','8',$sfoVersion)
 )
 foreach ($entry in $entries) {
     Invoke-Checked $pkgTool @('sfo_setentry',$sfo,$entry[0],'--type',$entry[1],'--maxsize',$entry[2],'--value',$entry[3])
@@ -326,3 +335,4 @@ if (Test-Path $hostTests) {
         throw "Las pruebas de host fallaron ($LASTEXITCODE). La logica de la interfaz no es correcta."
     }
 }
+

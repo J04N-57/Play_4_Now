@@ -6,12 +6,54 @@
 
 namespace p4n::ui {
 
+void QueuePositionSmoother::Reset() {
+    displayedQueue = 0;
+    rawQueue = 0;
+    upwardStreak = 0;
+    serverSwitchCount = 0;
+    lastServerHost.clear();
+}
+
+bool QueuePositionSmoother::Update(int newRawQueue, const std::string& serverHost) {
+    rawQueue = newRawQueue;
+    const bool serverChanged = !serverHost.empty() && !lastServerHost.empty() && serverHost != lastServerHost;
+    if (!serverHost.empty()) {
+        lastServerHost = serverHost;
+    }
+    if (serverChanged) {
+        ++serverSwitchCount;
+        upwardStreak = 0;
+        if (newRawQueue > 0) {
+            displayedQueue = newRawQueue;
+        }
+        return true;
+    }
+    if (newRawQueue <= 0) {
+        return false;
+    }
+    if (displayedQueue <= 0 || newRawQueue <= displayedQueue) {
+        displayedQueue = newRawQueue;
+        upwardStreak = 0;
+        return false;
+    }
+    ++upwardStreak;
+    if (upwardStreak >= 3) {
+        const int delta = newRawQueue - displayedQueue;
+        displayedQueue += std::max(1, (delta + 2) / 3);
+        upwardStreak = 0;
+    }
+    return false;
+}
+
 Rect ComputeLaunchModalRect(int canvasWidth, int canvasHeight) {
     const int w = std::max(320, canvasWidth);
     const int h = std::max(240, canvasHeight);
-    const int mw = theme::ScaleX(880, w);
-    const int mh = theme::ScaleY(450, h);
-    return Rect{(w - mw) / 2, (h - mh) / 2, mw, mh};
+    // Panel limpio anclado a la izquierda con detalles ordenados (v1.26.12)
+    const int mw = theme::ScaleX(860, w);
+    const int mh = theme::ScaleY(470, h);
+    const int mx = theme::ScaleX(74, w);
+    const int my = (h - mh) / 2;
+    return Rect{mx, my, mw, mh};
 }
 
 Rect DrawLaunchOverlay(Canvas& canvas,
@@ -28,7 +70,8 @@ Rect DrawLaunchOverlay(Canvas& canvas,
 
     if (heroImage && heroImage->valid()) {
         canvas.BlitImageCover(*heroImage, Rect{0, 0, W, H}, 0, 255);
-        canvas.FillGradientV(Rect{0, 0, W, H}, Rgba{8, 11, 15, 168}, Rgba{8, 11, 15, 232});
+        canvas.FillGradientH(Rect{0, 0, (W * 72) / 100, H}, Rgba{7, 10, 14, 240}, Rgba{7, 10, 14, 48});
+        canvas.FillGradientV(Rect{0, 0, W, H}, Rgba{8, 11, 15, 110}, Rgba{8, 11, 15, 224});
     } else if (drawScrim) {
         canvas.FillRect(Rect{0, 0, W, H}, theme::kOverlayScrim);
     }
@@ -37,19 +80,21 @@ Rect DrawLaunchOverlay(Canvas& canvas,
     const int rad = std::max(12, sy(20));
 
     canvas.FillRoundedRect(Rect{modal.x + 6, modal.y + 8, modal.w, modal.h}, rad, Rgba{0, 0, 0, 150});
-    canvas.FillRoundedRect(modal, rad, theme::kSurfaceElevated);
+    canvas.FillRoundedRect(modal, rad, theme::kSurfaceElevated.withAlpha(242));
     const Rgba borderCol = (st.launchState == 3) ? theme::kDanger : theme::kBorderStrong;
     canvas.DrawRoundedRectOutline(modal, rad, 2, borderCol);
 
+    // Barra superior de acento
     canvas.FillRoundedRect(Rect{modal.x + sx(28), modal.y + sy(4), modal.w - sx(56), std::max(3, sy(4))},
                            2, (st.launchState == 3) ? theme::kDanger : theme::kLime);
 
-    const int padX = sx(36);
+    const int padX = sx(34);
     const int padY = sy(30);
 
-    const int thumbW = sx(104);
-    const int thumbH = sy(144);
-    const Rect thumbRect{modal.x + padX, modal.y + padY, thumbW, thumbH};
+    // Caratula a la derecha del panel; todos los detalles alineados a la IZQUIERDA (v1.26.12)
+    const int thumbW = sx(112);
+    const int thumbH = sy(154);
+    const Rect thumbRect{modal.right() - padX - thumbW, modal.y + padY, thumbW, thumbH};
     if (coverImage && coverImage->valid()) {
         canvas.BlitImageCover(*coverImage, thumbRect, sy(10), 255);
     } else {
@@ -59,28 +104,16 @@ Rect DrawLaunchOverlay(Canvas& canvas,
     }
     canvas.DrawRoundedRectOutline(thumbRect, sy(10), 1, theme::kBorderSubtle);
 
-    const int textX = thumbRect.right() + sx(24);
-    const int textMaxW = modal.right() - padX - textX;
+    const int textX = modal.x + padX;
+    const int textMaxW = thumbRect.x - textX - sx(24);
 
     const int badgePx = std::max(11, sy(15));
-    font.DrawText(canvas, textX, thumbRect.y + sy(6),
+    font.DrawText(canvas, textX, modal.y + padY + sy(4),
                   en ? "GEFORCE NOW CLOUD SESSION" : "SESIÓN EN LA NUBE • GEFORCE NOW",
                   badgePx, (st.launchState == 3) ? theme::kDanger : theme::kLime);
 
-    if (!st.serverHost.empty()) {
-        const std::string srvText = (en ? "SERVER: " : "SERVIDOR: ") + st.serverHost;
-        const int srvPx = std::max(11, sy(14));
-        const int srvW = std::min(sx(260), font.MeasureText(srvText.c_str(), srvPx).width + sx(22));
-        const int srvH = sy(28);
-        const Rect srvRect{modal.right() - padX - srvW, thumbRect.y + sy(1), srvW, srvH};
-        canvas.FillRoundedRect(srvRect, srvH / 2, theme::kLimeSoftFill);
-        canvas.DrawRoundedRectOutline(srvRect, srvH / 2, 1, theme::kLime);
-        font.DrawTextEllipsis(canvas, srvRect.x + srvRect.w / 2, srvRect.y + (srvH - srvPx) / 2,
-                              srvW - sx(16), srvText.c_str(), srvPx, theme::kLime, TextAlign::Center);
-    }
-
-    const int titlePx = std::max(20, sy(32));
-    font.DrawTextEllipsis(canvas, textX, thumbRect.y + sy(34), textMaxW,
+    const int titlePx = std::max(22, sy(34));
+    font.DrawTextEllipsis(canvas, textX, modal.y + padY + sy(32), textMaxW,
                           st.gameTitle.empty() ? "Play 4 Now" : st.gameTitle.c_str(),
                           titlePx, theme::kTextPrimary, TextAlign::Left);
 
@@ -89,7 +122,7 @@ Rect DrawLaunchOverlay(Canvas& canvas,
     if (!st.storeName.empty()) {
         subLine = st.storeName + (subLine.empty() ? "" : ("  •  " + subLine));
     }
-    font.DrawTextEllipsis(canvas, textX, thumbRect.y + sy(78), textMaxW,
+    font.DrawTextEllipsis(canvas, textX, modal.y + padY + sy(78), textMaxW,
                           subLine.c_str(), subPx, theme::kTextSecondary, TextAlign::Left);
 
     const char* stageTitle = nullptr;
@@ -97,12 +130,14 @@ Rect DrawLaunchOverlay(Canvas& canvas,
         stageTitle = en ? "Connection Failed" : "No se pudo iniciar la sesión";
     } else if (st.launchState == 2) {
         stageTitle = en ? "Starting Game..." : "Iniciando juego...";
+    } else if (st.queuePosition > 0) {
+        stageTitle = en ? "Waiting in Queue..." : "En cola de espera...";
     } else if (st.cloudStatus == 0) {
         stageTitle = en ? "Connecting to GeForce NOW..." : "Conectando con GeForce NOW...";
     } else {
         stageTitle = en ? "Preparing Cloud Session..." : "Preparando sesión...";
     }
-    const int stagePx = std::max(15, sy(21));
+    const int stagePx = std::max(15, sy(22));
     font.DrawText(canvas, textX, thumbRect.bottom() - stagePx - sy(4),
                   stageTitle, stagePx, (st.launchState == 3) ? theme::kDanger : theme::kTextPrimary);
 
@@ -113,7 +148,7 @@ Rect DrawLaunchOverlay(Canvas& canvas,
     const int bodyW = modal.w - padX * 2;
 
     if (st.launchState == 3) {
-        const Rect errBox{modal.x + padX, bodyY, bodyW, sy(118)};
+        const Rect errBox{modal.x + padX, bodyY, bodyW, sy(124)};
         canvas.FillRoundedRect(errBox, sy(12), Rgba{42, 18, 20, 255});
         canvas.DrawRoundedRectOutline(errBox, sy(12), 1, theme::kDanger);
         const std::string err = st.errorMessage.empty()
@@ -141,7 +176,7 @@ Rect DrawLaunchOverlay(Canvas& canvas,
 
             const float dotCx = static_cast<float>(sr.x + sx(18));
             const float dotCy = static_cast<float>(sr.y + sr.h / 2);
-            const float dotR = std::max(4.0f, static_cast<float>(sy(6)));
+            const float dotR = std::max<float>(4.0f, static_cast<float>(sy(6)));
             canvas.FillCircle(dotCx, dotCy, dotR,
                               done ? theme::kOnline : (active ? theme::kLime : theme::kTextMuted));
             font.DrawTextEllipsis(canvas, sr.x + sx(32), sr.y + (sr.h - stepPx) / 2,
@@ -149,45 +184,52 @@ Rect DrawLaunchOverlay(Canvas& canvas,
                                   stepPx, (done || active) ? theme::kTextPrimary : theme::kTextMuted);
         }
 
+        // Linea de estado limpia: SIN "Consultas" y SIN el nombre del servidor junto a la cola (v1.26.12)
         char detail[192]{};
         const int mins = st.elapsedSec / 60;
         const int secs = st.elapsedSec % 60;
         if (st.launchState == 2) {
             std::snprintf(detail, sizeof(detail),
-                          en ? "Rig ready! Connecting to WebRTC stream now..."
-                             : "¡Equipo listo! Conectando directamente al stream...");
+                          en ? "Rig ready! Connecting to stream now..."
+                             : "¡Equipo listo! Conectando al juego...");
         } else if (st.queuePosition > 0) {
             std::snprintf(detail, sizeof(detail),
-                          en ? "Queue position: #%d   •   Polls: %d   •   Elapsed: %02d:%02d"
-                             : "Posición en cola: #%d   •   Consultas: %d   •   Tiempo: %02d:%02d",
-                          st.queuePosition, st.pollCount, mins, secs);
+                          en ? "Queue position: #%d   •   Elapsed: %02d:%02d"
+                             : "Posición en cola: #%d   •   Tiempo: %02d:%02d",
+                          st.queuePosition, mins, secs);
         } else if (st.cloudStatus == 0) {
             std::snprintf(detail, sizeof(detail),
-                          en ? "Validating account and locating nearest NVIDIA region... (%02d:%02d)"
-                             : "Validando cuenta y buscando servidor de NVIDIA disponible... (%02d:%02d)",
+                          en ? "Validating account and starting session...   •   Elapsed: %02d:%02d"
+                             : "Validando cuenta e iniciando sesión...   •   Tiempo: %02d:%02d",
                           mins, secs);
         } else {
             std::snprintf(detail, sizeof(detail),
-                          en ? "Assigning cloud rig and setting up WebRTC stream...   •   Elapsed: %02d:%02d"
+                          en ? "Assigning cloud rig and preparing stream...   •   Elapsed: %02d:%02d"
                              : "Asignando equipo en la nube y preparando transmisión...   •   Tiempo: %02d:%02d",
                           mins, secs);
         }
-        const int detPx = std::max(13, sy(18));
-        font.DrawTextEllipsis(canvas, modal.x + padX, bodyY + stepH + sy(20), bodyW,
-                              detail, detPx, theme::kTextSecondary);
+        const int detPx = std::max(14, sy(19));
+        font.DrawTextEllipsis(canvas, modal.x + padX, bodyY + stepH + sy(22), bodyW,
+                              detail, detPx, theme::kTextPrimary);
 
-        const int barY = bodyY + stepH + sy(62);
+        // Barra de carga continua UNIDIRECCIONAL de izquierda a derecha (SIN rebote, v1.26.12)
+        const int barY = bodyY + stepH + sy(66);
         const int barH = std::max(6, sy(10));
         const Rect track{modal.x + padX, barY, bodyW, barH};
         canvas.FillRoundedRect(track, barH / 2, theme::kSurface);
         if (st.launchState == 2) {
             canvas.FillRoundedRect(track, barH / 2, theme::kLime);
         } else {
-            const int segW = std::max(sx(120), bodyW / 4);
-            const int travel = std::max(1, bodyW - segW);
-            const int phase = static_cast<int>((st.animMs / 4u) % static_cast<uint32_t>(2 * travel));
-            const int segX = track.x + (phase <= travel ? phase : 2 * travel - phase);
-            canvas.FillRoundedRect(Rect{segX, barY, segW, barH}, barH / 2, theme::kLime);
+            // Progreso base por fase + barrido unidireccional suave dentro de la pista
+            const int basePct = (st.cloudStatus == 0) ? 24 : ((st.queuePosition > 0) ? 58 : 78);
+            const int fillW = std::max(barH * 2, (bodyW * basePct) / 100);
+            canvas.PushClip(track);
+            canvas.FillRoundedRect(Rect{track.x, barY, fillW, barH}, barH / 2, theme::kLimeDark);
+            const int sweepW = std::max(sx(120), bodyW / 4);
+            const int span = bodyW + sweepW;
+            const int sweepX = track.x + static_cast<int>((st.animMs / 3u) % static_cast<uint32_t>(span)) - sweepW;
+            canvas.FillRoundedRect(Rect{sweepX, barY, sweepW, barH}, barH / 2, theme::kLime);
+            canvas.PopClip();
         }
     }
 
