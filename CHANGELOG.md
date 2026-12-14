@@ -1,6 +1,23 @@
 # Historial de cambios (Changelog) — Play 4 Now
 
-Todos los cambios relevantes de **Play 4 Now** desde la publicación inicial en GitHub (`v1.24.1`) hasta **`v1.27`**.
+Todos los cambios relevantes de **Play 4 Now** desde la publicación inicial en GitHub (`v1.24.1`) hasta **`v1.28`**.
+
+---
+
+## [v1.28] — 2026-12-14
+
+Actualización centrada en la fluidez de la interfaz en PS4, la navegación con DualShock 4 y el rediseño de la Ficha de Detalle al estilo GeForce NOW (`IV0000-JOAN00001_00-PLAY4NOWPS400001.pkg`, `param.sfo` `01.28`).
+
+### Nueva Ficha de Detalle de juegos
+* **Descripción oficial del juego:** consulta GraphQL dedicada (`GfnClient::FetchGameDetail`) para mostrar la sinopsis del título (`longDescription` / `shortDescription`) bajo sus etiquetas de tienda y controles.
+* **Franja de capturas de pantalla + Lightbox:** nueva sección inferior **"Capturas del juego"** con descarga/caché dedicada (`ImageSlotKind::Screenshot`) y visor ampliado a pantalla completa.
+* **Sombreado y espaciado pulidos:** degradado de fondo continuo en todo el ancho de la pantalla sin cortes verticales visibles, mayor separación entre la descripción y los botones **Jugar / En favoritos**, y franja de capturas elevada respecto a la barra inferior.
+
+### Fluidez de interfaz y navegación en PS4
+* **Auto-repetición progresiva en cruceta y stick izquierdo:** soporte tanto en `scePad` como en el respaldo SDL (`230 ms` inicial, `80 ms` continuo) para desplazarse de forma fluida por cuadrículas y listas.
+* **Menor latencia de desplazamiento:** reducido el *debounce* vertical y horizontal en `src/ps4/main.cpp` (`lastNavAt` y `lastHorizontalAt` a `45 ms`).
+* **Navegación de pestañas con `L1` / `R1` corregida:** `L1` (izquierda) y `R1` (derecha) alternan de forma consistente entre Biblioteca, Tienda, Ajustes, Cuenta y Acerca de.
+* **Optimizaciones de renderizado 1:1:** ajustes en `ui_canvas`, `ui_font`, `ui_library_view` y `ui_store_view`, con compilación limpia bajo `-Wdouble-promotion -Werror`.
 
 ---
 
