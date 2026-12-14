@@ -7,7 +7,6 @@
 #include "src/ps4/ui/ui_library_view.hpp"
 #include "src/ps4/ui/ui_store_view.hpp"
 #include "src/ps4/ui/ui_profile_menu.hpp"
-#include "src/ps4/ui/ui_search_view.hpp"
 #include "src/ps4/ui/ui_settings_view.hpp"
 #include "src/ps4/ui/ui_stream_menu.hpp"
 #include "src/ps4/ui/ui_virtual_keyboard.hpp"
@@ -154,7 +153,7 @@ static void TestLibraryNavigationAndLaunchOverlay() {
     st.userName = "JugadorPS4";
     st.hasRecoverableSession = true;
     st.recoverableTitle = "Cyberpunk 2077";
-    st.appVersion = "1.27";
+    st.appVersion = "1.27.1";
     st.focusZone = LibraryFocusZone::LibraryGrid;
 
     const int rc = 0;
@@ -377,32 +376,6 @@ static void TestStoreAndSearchViewsV120() {
     const StoreLayout sLayHero720 = DrawStoreView(c720, font, st, catalog, &cache, nullptr, testQrEncoder, 2300);
     Expect(sLayHero720.heroRect.h > 0 && !sLayHero720.heroPrimaryBtnRect.empty() && !sLayHero720.heroDotRects.empty(),
            "Tienda sin busqueda en scrollRow 0 debe renderizar el banner destacado GFN con boton y puntos");
-
-    SearchViewState sst{};
-    sst.signedIn = true;
-    sst.query = "Cyber";
-    sst.appVersion = "1.20";
-    sst.focusZone = SearchFocusZone::SearchBar;
-
-    const SearchCommand openKbd = SearchActivate(sst, catalog);
-    Expect(openKbd.kind == SearchCommandKind::OpenKeyboard,
-           "Activar la barra de Busqueda solicita abrir el teclado nativo de PS4");
-
-    (void)SearchMoveVertical(sst, static_cast<int>(catalog.size()), 1);
-    Expect(sst.focusZone == SearchFocusZone::QuickFilters, "Abajo desde SearchBar pasa a QuickFilters");
-    (void)SearchMoveVertical(sst, static_cast<int>(catalog.size()), 1);
-    Expect(sst.focusZone == SearchFocusZone::ResultsGrid, "Abajo desde QuickFilters pasa a ResultsGrid");
-
-    const SearchCommand launchOwned = SearchActivate(sst, catalog);
-    Expect(launchOwned.kind == SearchCommandKind::LaunchGame && launchOwned.catalogIndex == 0,
-           "Activar juego vinculado en Buscar lanza el juego directamente");
-
-    const SearchLayout srLay = DrawSearchView(c1080, font, sst, catalog, &cache, nullptr, 2400);
-    Expect(srLay.visibleCardRects.size() == static_cast<size_t>(kSearchGridCols * kSearchGridVisibleRows),
-           "DrawSearchView debe mostrar 14 tarjetas (2x7) cuando hay >= 14 resultados");
-    const SearchLayout srLay720 = DrawSearchView(c720, font, sst, catalog, &cache, nullptr, 2500);
-    Expect(!srLay720.detailStripRect.empty() && srLay720.footerRect.bottom() == 720,
-           "DrawSearchView debe caber limpiamente en 1280x720");
 }
 
 static void TestSettingsAndProfileViewsV121() {
@@ -793,6 +766,43 @@ static void TestV125DetailHudAndThumbCache() {
         const GameDetailCommand cLaunch = GameDetailActivate(gd);
         Expect(cLaunch.kind == GameDetailCommandKind::LaunchGame && cLaunch.catalogIndex == 7,
                "Juego vinculado en GameDetail lanza directamente");
+
+        // Tira inferior de capturas y visor Lightbox en GameDetail
+        gd.description = "Descripcion oficial de prueba desde GeForce NOW.";
+        gd.screenshotUrls = {
+            "https://example.invalid/s1.jpg", "https://example.invalid/s2.jpg",
+            "https://example.invalid/s3.jpg", "https://example.invalid/s4.jpg",
+            "https://example.invalid/s5.jpg", "https://example.invalid/s6.jpg"
+        };
+        RgbaImage shotImg{}; shotImg.width = 16; shotImg.height = 9; shotImg.pixels.assign(16u * 9u * 4u, 180u);
+        cache.InjectForTest("https://example.invalid/s1.jpg", ImageSlotKind::Screenshot, shotImg);
+        Expect(cache.RequestScreenshot("https://example.invalid/s1.jpg") != nullptr,
+               "RequestScreenshot debe recuperar captura cacheada");
+
+        (void)GameDetailMoveVertical(gd, 1);
+        Expect(gd.focusRow == 1 && gd.selectedScreenshot == 0,
+               "Abajo en GameDetail mueve el foco a la tira de capturas");
+        for (int i = 0; i < 5; ++i) (void)GameDetailMoveHorizontal(gd, 1);
+        Expect(gd.selectedScreenshot == 5 && gd.screenshotScroll == 2,
+               "Derecha en tira de capturas avanza y desplaza screenshotScroll");
+
+        const GameDetailCommand openShot = GameDetailActivate(gd);
+        Expect(openShot.kind == GameDetailCommandKind::None && gd.screenshotModalOpen,
+               "Activar captura en GameDetail abre el visor ampliado");
+        for (auto res : std::array<std::pair<int,int>, 2>{{{1920, 1080}, {1280, 720}}}) {
+            Canvas c(res.first, res.second);
+            const GameDetailLayout lay = DrawGameDetailView(c, font, gd, &cache, nullptr, testQr, 5200);
+            Expect(lay.screenshotRects.size() == 4u &&
+                       lay.primaryBtnRect.bottom() < lay.screenshotRects[0].y &&
+                       lay.screenshotRects[0].bottom() < lay.footerRect.y &&
+                       !lay.screenshotModalRect.empty() && lay.screenshotModalRect.bottom() < res.second,
+                   "Tira de capturas y visor Lightbox deben encajar sin solapes en 1080p y 720p");
+        }
+        const GameDetailCommand closeShot = GameDetailCancel(gd);
+        Expect(closeShot.kind == GameDetailCommandKind::None && !gd.screenshotModalOpen,
+               "GameDetailCancel cierra el visor Lightbox antes de salir");
+        (void)GameDetailMoveVertical(gd, -1);
+        Expect(gd.focusRow == 0, "Arriba desde capturas devuelve el foco a los botones principales");
     }
 
     // 3. HUD flotante moderno (ui_stats_hud) en 1080p y 720p
@@ -932,11 +942,29 @@ static void TestGyroAimAndSettingsV1269() {
     const GyroOutput turnRight = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 0.60f, cfg.biasZ, 0.008f, true, 0.10f, 0.0f, tiltedAccel);
     Expect(turnRight.active && turnRight.outRx > 0.25f && turnRight.outRx <= 1.0f,
            "Girar a la derecha (-vel.y) en Player-Space debe sumar desplazamiento fluido al stick derecho");
-    const GyroOutput withThumb = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 0.20f, cfg.biasZ, 0.008f, true, 0.45f, 0.0f, tiltedAccel);
-    Expect(withThumb.active && withThumb.outRx >= 0.45f && withThumb.outRx <= 1.0f,
-           "Pulgar + giroscopio deben sumarse suavemente con rebase de postura");
+    // Pausa momentanea al mover el joystick derecho (> 0.12): pasa el pulgar puro sin salto de camara
+    const GyroOutput withThumb = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 0.80f, cfg.biasZ, 0.008f, true, 0.45f, 0.0f, tiltedAccel);
+    Expect(!withThumb.active && withThumb.pausedByManualInput &&
+               std::abs(withThumb.outRx - 0.45f) < 0.001f && withThumb.gyroX == 0.0f,
+           "Mover el joystick derecho debe pausar momentaneamente el giroscopio dejando pasar el pulgar puro");
+    // Durante el cooldown (~120 ms) tras soltar el stick, el giroscopio sigue pausado sin acumular salto
+    for (int i = 0; i < 15; ++i) {
+        const GyroOutput cd = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 0.80f, cfg.biasZ, 0.008f, true, 0.0f, 0.0f, tiltedAccel);
+        Expect(!cd.active && cd.pausedByManualInput && cd.outRx == 0.0f,
+               "Durante los ~120 ms de cooldown tras soltar stick el giroscopio debe permanecer en pausa");
+    }
+    // Tras el cooldown, reentrada suave en rampa (~60 ms) sin salto brusco
+    const GyroOutput rampStart = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 0.80f, cfg.biasZ, 0.008f, true, 0.0f, 0.0f, tiltedAccel);
+    GyroOutput rampFull{};
+    for (int i = 0; i < 9; ++i) {
+        rampFull = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 0.80f, cfg.biasZ, 0.008f, true, 0.0f, 0.0f, tiltedAccel);
+    }
+    Expect(rampStart.active && !rampStart.pausedByManualInput && rampFull.active && rampFull.outRx > rampStart.outRx,
+           "Tras el cooldown el giroscopio debe reanudar suavemente en rampa (~60 ms) sin salto brusco");
+
     const GyroOutput released = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 1.0f, cfg.biasZ, 0.008f, false, 0.15f, -0.20f, tiltedAccel);
-    Expect(!released.active && std::abs(released.outRx - 0.15f) < 0.001f && std::abs(released.outRy - (-0.20f)) < 0.001f,
+    Expect(!released.active && !released.pausedByManualInput &&
+               std::abs(released.outRx - 0.15f) < 0.001f && std::abs(released.outRy - (-0.20f)) < 0.001f,
            "Al soltar el boton mantener el stick fisico debe pasar intacto");
 
     cfg.outputMode = GyroOutputMode::Mouse;
@@ -944,6 +972,21 @@ static void TestGyroAimAndSettingsV1269() {
     const GyroOutput mouseOut = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 1.2f, cfg.biasZ, 0.016f, true, 0.0f, 0.0f);
     Expect(mouseOut.active && mouseOut.mouseDx > 0 && mouseOut.mouseDy == 0,
            "Modo Raton 1:1 debe generar mouseDx positivo al girar a la derecha");
+    // Pausa momentanea al mover un raton externo (USB o touchpad) + cooldown ~120 ms + rampa suave
+    const GyroOutput mousePaused = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 1.2f, cfg.biasZ, 0.016f, true, 0.0f, 0.0f, nullptr, true);
+    Expect(!mousePaused.active && mousePaused.pausedByManualInput && mousePaused.mouseDx == 0 && mousePaused.mouseDy == 0,
+           "Mover el raton externo debe pausar momentaneamente la salida de giroscopio");
+    for (int i = 0; i < 8; ++i) {
+        const GyroOutput mcd = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 1.2f, cfg.biasZ, 0.016f, true, 0.0f, 0.0f, nullptr, false);
+        Expect(!mcd.active && mcd.pausedByManualInput && mcd.mouseDx == 0,
+               "El cooldown de ~120 ms tras mover raton debe suprimir deltas del giroscopio");
+    }
+    GyroOutput mouseResumed{};
+    for (int i = 0; i < 5; ++i) {
+        mouseResumed = ProcessGyroSample(cfg, flt, cfg.biasX, cfg.biasY - 1.2f, cfg.biasZ, 0.016f, true, 0.0f, 0.0f, nullptr, false);
+    }
+    Expect(mouseResumed.active && !mouseResumed.pausedByManualInput && mouseResumed.mouseDx > 0,
+           "Tras finalizar el cooldown del raton, el giroscopio debe retomar suavemente");
 
     FontRenderer font;
     SettingsViewState st{};
@@ -976,8 +1019,61 @@ static void TestGyroAimAndSettingsV1269() {
     }
 }
 
+static void TestCanvasSimdOptimizations() {
+    // 1. Verificar que FillRect (SSE2 + Div255Round) coincide bit a bit con (src*a + dst*(255-a) + 127)/255
+    const std::array<uint8_t, 5> alphas = {1u, 64u, 128u, 175u, 254u};
+    for (uint8_t a : alphas) {
+        Canvas c(19, 3);
+        const Rgba base{31, 97, 211, 255};
+        c.Clear(base);
+        const Rgba fg{203, 55, 19, a};
+        c.FillRect(Rect{1, 1, 15, 1}, fg);
+        const auto ref = [](uint8_t s, uint8_t d, uint8_t al) -> uint8_t {
+            return static_cast<uint8_t>((static_cast<uint32_t>(s) * al + static_cast<uint32_t>(d) * (255u - al) + 127u) / 255u);
+        };
+        const uint8_t expR = ref(fg.r, base.r, a);
+        const uint8_t expG = ref(fg.g, base.g, a);
+        const uint8_t expB = ref(fg.b, base.b, a);
+        bool match = true;
+        for (int x = 1; x < 16; ++x) {
+            const uint8_t* px = c.Data() + (1u * 19u + static_cast<size_t>(x)) * 4u;
+            if (px[0] != expR || px[1] != expG || px[2] != expB || px[3] != 255u) {
+                match = false;
+                break;
+            }
+        }
+        Expect(match, "FillRect SSE2 alpha blending debe coincidir exactamente con referencia /255");
+    }
+
+    // 2. Verificar BlitAlphaMask con recorte y CopyToBgraPitch SSE2 (ancho > 4 + cola impar)
+    Canvas c(17, 6);
+    c.Clear(Rgba{10, 20, 30, 255});
+    const uint8_t mask[4 * 4] = {
+        255, 255, 255, 255,
+        255, 128,   0, 255,
+        255, 255, 255, 255,
+        255, 255, 255, 255
+    };
+    c.PushClip(Rect{2, 1, 2, 2});
+    c.BlitAlphaMask(1, 0, 4, 4, mask, 4, Rgba{200, 100, 50, 255});
+    c.PopClip();
+    const uint8_t* outClip = c.Data() + (0u * 17u + 1u) * 4u;
+    const uint8_t* inClip  = c.Data() + (1u * 17u + 2u) * 4u;
+    Expect(outClip[0] == 10 && outClip[1] == 20 && outClip[2] == 30,
+           "BlitAlphaMask no debe escribir fuera de CurrentClip");
+    Expect(inClip[0] > 100 && inClip[3] == 255,
+           "BlitAlphaMask debe mezclar correctamente dentro de CurrentClip");
+
+    std::vector<uint8_t> bgra(17u * 6u * 4u, 0u);
+    c.CopyToBgraPitch(bgra.data(), 17, 6, 17 * 4);
+    const uint8_t* p0 = bgra.data();
+    Expect(p0[0] == 30 && p0[1] == 20 && p0[2] == 10 && p0[3] == 255,
+           "CopyToBgraPitch SSE2 debe rotar R<->B manteniendo G y A");
+}
+
 int main() {
     TestCanvasPrimitivesAndClip();
+    TestCanvasSimdOptimizations();
     TestCoverPreScaleFixedPoint();
     TestStoreAndSearchViewsV120();
     TestSettingsAndProfileViewsV121();

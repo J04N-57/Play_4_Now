@@ -1,4 +1,4 @@
-# Play 4 Now (v1.27)
+# Play 4 Now (v1.27.1)
 
 Cliente homebrew nativo de **GeForce NOW** para **PlayStation 4** (Fat, Slim y Pro con GoldHEN), escrito en C/C++20 sobre **OpenOrbis**.
 
@@ -6,7 +6,7 @@ No es un navegador ni un envoltorio web: implementa de forma nativa el inicio de
 
 ---
 
-## Características principales (v1.27)
+## Características principales (v1.27.1)
 
 * **Streaming 1080p60 por hardware:** decodificación H.264 mediante `libSceVideodec2` con parser SPS dinámico (`stream_sps.c`) y respaldo automático a FFmpeg; presentación directa `libSceVideoOut` con 4 búferes lineales sincronizados a VSYNC (`equeue_vsync`) y conversión NV12 → BGRA SIMD SSE2 en 3 franjas.
 * **Micrófono nativo en PS4:** captura real con `libSceAudioIn` (headset en DualShock 4 o USB), remuestreo a 48 kHz, tramas Opus de 10 ms sobre SRTP, detección automática de silencio del sistema y vúmetro en vivo en el menú lateral.

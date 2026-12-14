@@ -32,6 +32,7 @@ enum class ImageSlotKind : uint8_t {
     Cover      = 0,
     Hero       = 1,
     StoreCover = 2,
+    Screenshot = 3,
 };
 
 class UiImageCache {
@@ -49,9 +50,11 @@ class UiImageCache {
 
     void SetTargetSizes(int coverW, int coverH, int heroW, int heroH);
     void SetStoreCoverTargetSize(int storeCoverW, int storeCoverH);
+    void SetScreenshotTargetSize(int screenshotW, int screenshotH);
 
     std::shared_ptr<const RgbaImage> RequestCover(const std::string& url, bool highPriority = false);
     std::shared_ptr<const RgbaImage> RequestStoreCover(const std::string& url, bool highPriority = false);
+    std::shared_ptr<const RgbaImage> RequestScreenshot(const std::string& url, bool highPriority = true);
     std::shared_ptr<const RgbaImage> RequestHeroDebounced(const std::string& url,
                                                           uint32_t nowMs,
                                                           uint32_t debounceMs = 150);
@@ -93,6 +96,7 @@ class UiImageCache {
     static constexpr size_t kMaxRamCovers = 64;
     static constexpr size_t kMaxRamStoreCovers = 72;
     static constexpr size_t kMaxRamHeroes = 8;
+    static constexpr size_t kMaxRamScreenshots = 24;
     static constexpr size_t kMaxPendingCovers = 48;
     static constexpr size_t kMaxPendingHeroes = 6;
     static constexpr uint64_t kMaxDiskCacheBytes = 200ULL * 1024ULL * 1024ULL;
@@ -112,6 +116,8 @@ class UiImageCache {
     std::atomic<int> coverTargetH_{322};
     std::atomic<int> storeCoverTargetW_{282};
     std::atomic<int> storeCoverTargetH_{216};
+    std::atomic<int> screenshotTargetW_{429};
+    std::atomic<int> screenshotTargetH_{224};
     std::atomic<int> heroTargetW_{1280};
     std::atomic<int> heroTargetH_{720};
 

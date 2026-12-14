@@ -62,6 +62,7 @@ enum class SettingItemId : int {
     InputDevice,
     RememberLogin,
     AccountLogin,
+    CheckUpdates,
     AboutApp,
 
     // Bloque 4: Giroscopio DualShock 4 (v1.26.9)
@@ -103,6 +104,9 @@ struct SettingsValues {
     int speedTestState = 0;     // 0 idle, 1 running, 2 ok, 3 error
     int speedTestMbps10 = 0;
     int speedTestHttpStatus = 0;
+
+    int updateCheckState = 0;   // 0 idle, 1 checking, 2 update_available, 3 up_to_date, 4 error
+    std::string latestVersion;
 
     // Giroscopio DualShock 4 (v1.26.9)
     bool gyroEnabled = false;
@@ -170,6 +174,7 @@ enum class SettingsCommandKind : int {
     RetryRegionFetch,
     StartSpeedTest,
     OpenAccountLogin,
+    CheckUpdates,
     OpenAbout,
     SaveSettings,
     DiscardAndLeave,

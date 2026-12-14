@@ -1,7 +1,7 @@
-# Auditoria de coherencia entre DIBUJADO y NAVEGACION (Play 4 Now v1.22 — UI Modular PSBox)
+# Auditoria de coherencia entre DIBUJADO y NAVEGACION (Play 4 Now v1.27.1 — UI Modular limpia)
 #
-# Comprueba que Biblioteca (0), Configuracion (1), Tienda (3), Buscar (9), Perfil unificado
-# y el Overlay de inicio (6) usen una sola fuente de verdad en src/ps4/ui/ y main.cpp.
+# Comprueba que Biblioteca (0), Configuracion (1), Tienda con busqueda integrada (3), Perfil (4),
+# Overlay de cola (6), Info (8), Detalle (10) y overlays en partida usen src/ps4/ui/ y main.cpp.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $mainPath    = Join-Path $root 'src\ps4\main.cpp'
@@ -9,8 +9,8 @@ $libPath     = Join-Path $root 'src\ps4\ui\ui_library_view.cpp'
 $libHdr      = Join-Path $root 'src\ps4\ui\ui_library_view.hpp'
 $storePath   = Join-Path $root 'src\ps4\ui\ui_store_view.cpp'
 $storeHdr    = Join-Path $root 'src\ps4\ui\ui_store_view.hpp'
-$searchPath  = Join-Path $root 'src\ps4\ui\ui_search_view.cpp'
-$searchHdr   = Join-Path $root 'src\ps4\ui\ui_search_view.hpp'
+$vkPath      = Join-Path $root 'src\ps4\ui\ui_virtual_keyboard.cpp'
+$vkHdr       = Join-Path $root 'src\ps4\ui\ui_virtual_keyboard.hpp'
 $settingsPath = Join-Path $root 'src\ps4\ui\ui_settings_view.cpp'
 $settingsHdr  = Join-Path $root 'src\ps4\ui\ui_settings_view.hpp'
 $profilePath  = Join-Path $root 'src\ps4\ui\ui_profile_menu.cpp'
@@ -27,7 +27,7 @@ $detailHdr    = Join-Path $root 'src\ps4\ui\ui_game_detail_view.hpp'
 $hudPath      = Join-Path $root 'src\ps4\ui\ui_stats_hud.cpp'
 $hudHdr       = Join-Path $root 'src\ps4\ui\ui_stats_hud.hpp'
 
-foreach ($req in @($mainPath, $libPath, $libHdr, $storePath, $storeHdr, $searchPath, $searchHdr, $settingsPath, $settingsHdr, $profilePath, $profileHdr, $streamMPath, $streamMHdr, $aboutPath, $aboutHdr, $accountPath, $accountHdr, $topPath, $detailPath, $detailHdr, $hudPath, $hudHdr)) {
+foreach ($req in @($mainPath, $libPath, $libHdr, $storePath, $storeHdr, $vkPath, $vkHdr, $settingsPath, $settingsHdr, $profilePath, $profileHdr, $streamMPath, $streamMHdr, $aboutPath, $aboutHdr, $accountPath, $accountHdr, $topPath, $detailPath, $detailHdr, $hudPath, $hudHdr)) {
     if (-not (Test-Path -LiteralPath $req)) {
         Write-Host "No existe $req" -ForegroundColor Red
         exit 2
@@ -38,7 +38,6 @@ $mainCode    = ((Get-Content -LiteralPath $mainPath)    | Where-Object { $_ -not
 $libCode     = ((Get-Content -LiteralPath $libPath)     | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
 $libHCode    = ((Get-Content -LiteralPath $libHdr)      | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
 $storeHCode  = ((Get-Content -LiteralPath $storeHdr)    | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
-$searchHCode   = ((Get-Content -LiteralPath $searchHdr)    | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
 $settingsHCode = ((Get-Content -LiteralPath $settingsHdr)  | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
 $profileHCode  = ((Get-Content -LiteralPath $profileHdr)   | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
 
@@ -54,7 +53,7 @@ function Check($name, $ok, $detail) {
 }
 
 Write-Host ""
-Write-Host "  AUDITORIA DE NAVEGACION Y DIBUJADO (UI modular v1.22: + Menu lateral en partida y Touchpad)" -ForegroundColor Cyan
+Write-Host "  AUDITORIA DE NAVEGACION Y DIBUJADO (UI modular v1.27.1: sin ui_search_view legacy)" -ForegroundColor Cyan
 Write-Host ""
 
 Check "draw() usa drawModernLibraryAndOverlay() en pages 0, 1, 3, 4, 6, 8 y 10 (v1.25)" `
@@ -130,6 +129,10 @@ $foco = ([regex]::Matches($mainCode, '"MENU_FOCUS"')).Count
 Check "existe el log MENU_FOCUS al mover la cruceta" ($foco -ge 2) ("apariciones: {0}" -f $foco)
 $navLog = ([regex]::Matches($mainCode, '"MENU_NAV"')).Count
 Check "existe el log MENU_NAV al ejecutar acciones" ($navLog -ge 2) ("apariciones: {0}" -f $navLog)
+
+Check "ui_search_view retirada de main.cpp y teclado virtual propio conectado (v1.27.1)" `
+      (($mainCode -notmatch 'ui_search_view') -and ($mainCode -match 'DrawVirtualKeyboard\(')) `
+      "ui_search_view sigue referenciada o falta DrawVirtualKeyboard() en main.cpp"
 
 Check "kLibraryVisibleCards=7, kLibraryGridCols=7, kStoreGridCols=6, kStoreGridVisibleRows=3 y kSettingsVisibleRegionRows=7 definidas (v1.26.12)" `
       (($libHCode -match 'kLibraryVisibleCards\s*=\s*7') -and ($libHCode -match 'kLibraryGridCols\s*=\s*7') -and ($libCode -match 'kLibraryVisibleCards') -and ($storeHCode -match 'kStoreGridCols\s*=\s*6') -and ($storeHCode -match 'kStoreGridVisibleRows\s*=\s*3') -and ($settingsHCode -match 'kSettingsVisibleRegionRows\s*=\s*7')) `

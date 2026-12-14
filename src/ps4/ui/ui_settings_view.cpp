@@ -25,6 +25,7 @@ const char* SettingItemTitle(SettingItemId id, int language) {
     case SettingItemId::InputDevice:    return en ? "Input Device" : "Dispositivo de entrada";
     case SettingItemId::RememberLogin:  return en ? "Keep Me Signed In" : "Mantener sesión iniciada";
     case SettingItemId::AccountLogin:   return en ? "GeForce NOW Account" : "Cuenta de GeForce NOW";
+    case SettingItemId::CheckUpdates:   return en ? "Check for Updates" : "Buscar actualizaciones";
     case SettingItemId::AboutApp:             return en ? "About Play 4 Now" : "Información de Play 4 Now";
     case SettingItemId::GyroEnabled:          return en ? "DualShock 4 Gyro Aim" : "Apuntado por giroscopio";
     case SettingItemId::GyroActivationButton: return en ? "Hold Button to Aim" : "Botón de activación (mantener)";
@@ -82,6 +83,9 @@ const char* SettingItemDescription(SettingItemId id, int language) {
     case SettingItemId::AccountLogin:
         return en ? "Review your connected GeForce NOW profile or sign in via QR."
                   : "Consulta tu perfil de GeForce NOW o inicia sesión con código QR.";
+    case SettingItemId::CheckUpdates:
+        return en ? "Consult GitHub for the latest Play 4 Now release."
+                  : "Busca en GitHub la última versión publicada de Play 4 Now.";
     case SettingItemId::AboutApp:
         return en ? "Play 4 Now architecture, version and open-source credits."
                   : "Información técnica de Play 4 Now, versión y créditos.";
@@ -182,6 +186,12 @@ std::string FormatSettingValue(SettingItemId id, const SettingsValues& v, bool s
     case SettingItemId::AccountLogin:
         if (signedIn) return !userName.empty() ? userName : (en ? "Connected" : "Conectado");
         return en ? "Sign In (QR) [X]" : "Iniciar sesión [X]";
+    case SettingItemId::CheckUpdates:
+        if (v.updateCheckState == 1) return en ? "Checking..." : "Comprobando...";
+        if (v.updateCheckState == 2) return v.latestVersion + " [X]";
+        if (v.updateCheckState == 3) return en ? "Up to date" : "Al día";
+        if (v.updateCheckState == 4) return en ? "Failed — Press X" : "Error — Pulsa X";
+        return en ? "Check [X]" : "Comprobar [X]";
     case SettingItemId::AboutApp:
         return en ? "Open Info [X]" : "Ver información [X]";
     case SettingItemId::GyroEnabled:
@@ -282,6 +292,7 @@ std::vector<SettingItemId> BuildSettingsBlockItems(SettingsBlock block) {
             SettingItemId::InputDevice,
             SettingItemId::RememberLogin,
             SettingItemId::AccountLogin,
+            SettingItemId::CheckUpdates,
             SettingItemId::AboutApp,
         };
     case SettingsBlock::Gyro:
@@ -530,8 +541,9 @@ SettingsCommand SettingsActivate(SettingsViewState& st, int regionCount) {
     switch (id) {
     case SettingItemId::Region:         cmd.kind = SettingsCommandKind::OpenRegionPicker; break;
     case SettingItemId::SpeedTest:      cmd.kind = SettingsCommandKind::StartSpeedTest; break;
-    case SettingItemId::AccountLogin:         cmd.kind = SettingsCommandKind::OpenAccountLogin; break;
-    case SettingItemId::AboutApp:             cmd.kind = SettingsCommandKind::OpenAbout; break;
+    case SettingItemId::AccountLogin:   cmd.kind = SettingsCommandKind::OpenAccountLogin; break;
+    case SettingItemId::CheckUpdates:   cmd.kind = SettingsCommandKind::CheckUpdates; break;
+    case SettingItemId::AboutApp:       cmd.kind = SettingsCommandKind::OpenAbout; break;
     case SettingItemId::GyroActivationButton: cmd.kind = SettingsCommandKind::StartGyroButtonListen; break;
     case SettingItemId::GyroCalibrate:        cmd.kind = SettingsCommandKind::StartGyroCalibration; break;
     default: break;

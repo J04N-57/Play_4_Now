@@ -935,6 +935,240 @@ CatalogPage GfnClient::FetchCatalogPage(
 
     throw std::runtime_error("Catalog browse failed after schema fallback");
 }
+
+namespace
+{
+std::string NormalizeTitleForDetailMatch(const std::string& raw)
+{
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char ch : raw)
+    {
+        if (std::isalnum(ch) != 0)
+            out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return out;
+}
+
+std::string CleanDescriptionText(std::string s)
+{
+    std::string out;
+    out.reserve(s.size());
+    bool prevSpace = false;
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        char ch = s[i];
+        if (ch == '\r')
+            continue;
+        if (ch == '\n' || ch == '\t')
+            ch = ' ';
+        if (ch == ' ')
+        {
+            if (prevSpace || out.empty())
+                continue;
+            prevSpace = true;
+            out.push_back(' ');
+        }
+        else
+        {
+            prevSpace = false;
+            out.push_back(ch);
+        }
+    }
+    while (!out.empty() && out.back() == ' ')
+        out.pop_back();
+    return out;
+}
+
+std::string BuildGameDetailRequestBody(const std::string& vpc_id, const std::string& search_query)
+{
+    static const char* kDetailQuery = R"GRAPHQL(
+query GetGameDetail($vpcId: String!, $locale: String!, $searchString: String!, $filters: AppFilterFields!) {
+  apps(vpcId: $vpcId, language: $locale, first: 8, searchQuery: $searchString, filters: $filters) {
+    items {
+      id title longDescription shortDescription publisherName genres
+      variants { id appStore }
+      images { KEY_ART GAME_BOX_ART TV_BANNER HERO_IMAGE SCREENSHOTS }
+    }
+  }
+})GRAPHQL";
+
+    JsonPtr body(json_object(), &json_decref);
+    JsonPtr variables(json_object(), &json_decref);
+    json_object_set_new(body.get(), "query", json_string(kDetailQuery));
+    json_object_set_new(variables.get(), "vpcId", json_string(vpc_id.c_str()));
+    json_object_set_new(variables.get(), "locale", json_string(ActiveCatalogLocale().c_str()));
+    json_object_set_new(variables.get(), "searchString", json_string(search_query.c_str()));
+    json_object_set_new(variables.get(), "filters", json_object());
+    json_object_set_new(body.get(), "variables", json_incref(variables.get()));
+    return DumpJson(body.get());
+}
+} // namespace
+
+std::optional<GameDetailMetadata> GfnClient::FetchGameDetail(
+    AuthSession& session, const std::string& title, const std::string& launch_app_id) const
+{
+    if (title.empty())
+        return std::nullopt;
+
+    std::string jwt_token;
+    std::string vpc_id = "GFN-PC";
+    if (!session.tokens.access_token.empty() || !session.tokens.refresh_token.empty())
+    {
+        try
+        {
+            session   = RecoverSavedSession(session);
+            jwt_token = ResolveSessionJwt(session);
+            vpc_id    = ResolveVpcId(http_client_, session, community_proxy::EnabledUrl(LoadStreamSettings()));
+        }
+        catch (...)
+        {
+            jwt_token.clear();
+            vpc_id = "GFN-PC";
+        }
+    }
+
+    const std::string proxy_url = community_proxy::EnabledUrl(LoadStreamSettings());
+    const std::string req_body  = BuildGameDetailRequestBody(vpc_id, title);
+
+    HttpResponse response = http_client_.Post(
+        kGraphQlEndpoint,
+        kUserAgent,
+        BuildGraphQlPostHeaders(jwt_token),
+        req_body,
+        proxy_url, {.max_body_bytes = 512 * 1024});
+
+    if (response.status_code == 401 && !jwt_token.empty())
+    {
+        try
+        {
+            session   = RecoverSavedSession(session, true);
+            jwt_token = ResolveSessionJwt(session);
+            response  = http_client_.Post(
+                kGraphQlEndpoint,
+                kUserAgent,
+                BuildGraphQlPostHeaders(jwt_token),
+                req_body,
+                proxy_url, {.max_body_bytes = 512 * 1024});
+        }
+        catch (...)
+        {
+        }
+    }
+
+    if (response.status_code != 200)
+        return std::nullopt;
+
+    JsonPtr root = LoadJson(response.body);
+    json_t* data = root ? json_object_get(root.get(), "data") : nullptr;
+    json_t* apps = data ? json_object_get(data, "apps") : nullptr;
+    json_t* items = apps ? json_object_get(apps, "items") : nullptr;
+    if (!json_is_array(items) || json_array_size(items) == 0)
+        return std::nullopt;
+
+    const std::string normTarget = NormalizeTitleForDetailMatch(title);
+    json_t* matched = nullptr;
+    json_t* titleMatched = nullptr;
+
+    size_t idx = 0;
+    json_t* app = nullptr;
+    json_array_foreach(items, idx, app)
+    {
+        if (!json_is_object(app))
+            continue;
+        const std::string itemId = GetString(app, "id");
+        if (!launch_app_id.empty() && itemId == launch_app_id)
+        {
+            matched = app;
+            break;
+        }
+        if (!launch_app_id.empty())
+        {
+            json_t* vars = json_object_get(app, "variants");
+            if (json_is_array(vars))
+            {
+                size_t vi = 0;
+                json_t* v = nullptr;
+                json_array_foreach(vars, vi, v)
+                {
+                    if (GetString(v, "id") == launch_app_id)
+                    {
+                        matched = app;
+                        break;
+                    }
+                }
+                if (matched)
+                    break;
+            }
+        }
+        if (!titleMatched && !normTarget.empty())
+        {
+            const std::string normItem = NormalizeTitleForDetailMatch(GetString(app, "title"));
+            if (normItem == normTarget)
+                titleMatched = app;
+        }
+    }
+
+    if (!matched)
+        matched = titleMatched ? titleMatched : json_array_get(items, 0);
+    if (!matched || !json_is_object(matched))
+        return std::nullopt;
+
+    GameDetailMetadata meta;
+    meta.app_id            = GetString(matched, "id");
+    meta.title             = GetString(matched, "title");
+    meta.short_description = CleanDescriptionText(GetString(matched, "shortDescription"));
+    std::string longDesc   = CleanDescriptionText(GetString(matched, "longDescription"));
+    meta.description       = !longDesc.empty() ? longDesc : meta.short_description;
+    meta.publisher         = GetString(matched, "publisherName");
+
+    json_t* genres = json_object_get(matched, "genres");
+    if (json_is_array(genres))
+    {
+        size_t gi = 0;
+        json_t* ge = nullptr;
+        json_array_foreach(genres, gi, ge)
+        {
+            if (json_is_string(ge))
+            {
+                const char* gv = json_string_value(ge);
+                if (gv && *gv)
+                    meta.genres.emplace_back(gv);
+            }
+        }
+    }
+
+    json_t* images = json_object_get(matched, "images");
+    if (json_is_object(images))
+    {
+        for (const char* key : {"HERO_IMAGE", "TV_BANNER", "KEY_ART", "GAME_BOX_ART"})
+        {
+            const std::string cand = GetString(images, key);
+            if (!cand.empty())
+            {
+                meta.hero_image_url = OptimizeImageUrl(cand, 960);
+                break;
+            }
+        }
+        json_t* shots = json_object_get(images, "SCREENSHOTS");
+        if (json_is_array(shots))
+        {
+            size_t si = 0;
+            json_t* se = nullptr;
+            json_array_foreach(shots, si, se)
+            {
+                if (json_is_string(se))
+                {
+                    const char* sv = json_string_value(se);
+                    if (sv && *sv && meta.screenshot_urls.size() < 12)
+                        meta.screenshot_urls.emplace_back(sv);
+                }
+            }
+        }
+    }
+
+    return meta;
+}
 std::vector<GameInfo> GfnClient::FetchLibraryGames(AuthSession& session) const
 {
     session = RecoverSavedSession(session);

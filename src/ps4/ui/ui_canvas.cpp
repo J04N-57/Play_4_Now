@@ -5,6 +5,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#define P4N_UI_HAVE_SSE2 1
+#else
+#define P4N_UI_HAVE_SSE2 0
+#endif
 
 namespace p4n::ui {
 
@@ -133,10 +139,46 @@ void Canvas::BlendPixel(int x, int y, Rgba c) {
 
 void Canvas::BlendPixelCoverage(int x, int y, Rgba c, uint8_t coverage) {
     if (coverage == 0 || c.a == 0) return;
-    const uint8_t effAlpha = static_cast<uint8_t>(
-        (static_cast<uint32_t>(c.a) * static_cast<uint32_t>(coverage) + 127u) / 255u);
+    const uint8_t effAlpha = Div255Round(static_cast<uint32_t>(c.a) * static_cast<uint32_t>(coverage));
     if (effAlpha == 0) return;
     BlendPixel(x, y, Rgba{c.r, c.g, c.b, effAlpha});
+}
+
+void Canvas::BlitAlphaMask(int dstX, int dstY, int w, int h,
+                           const uint8_t* alphaMask, int maskStride, Rgba c) {
+    if (Empty() || !alphaMask || w <= 0 || h <= 0 || maskStride < w || c.a == 0) return;
+    const Rect clipped = IntersectRect(Rect{dstX, dstY, w, h}, CurrentClip());
+    if (clipped.empty()) return;
+
+    const int srcX0 = clipped.x - dstX;
+    const int srcY0 = clipped.y - dstY;
+    const size_t dstStride = static_cast<size_t>(width_) * 4u;
+
+    for (int row = 0; row < clipped.h; ++row) {
+        const uint8_t* maskRow = alphaMask + static_cast<size_t>(srcY0 + row) * static_cast<size_t>(maskStride) + static_cast<size_t>(srcX0);
+        uint8_t* dst = pixels_.data() + static_cast<size_t>(clipped.y + row) * dstStride + static_cast<size_t>(clipped.x) * 4u;
+        for (int col = 0; col < clipped.w; ++col) {
+            const uint8_t cov = maskRow[col];
+            if (cov != 0) {
+                const uint8_t effAlpha = (c.a == 255)
+                    ? cov
+                    : Div255Round(static_cast<uint32_t>(c.a) * static_cast<uint32_t>(cov));
+                if (effAlpha == 255) {
+                    dst[0] = c.r;
+                    dst[1] = c.g;
+                    dst[2] = c.b;
+                    dst[3] = 255;
+                } else if (effAlpha > 0) {
+                    const uint32_t inv = 255u - effAlpha;
+                    dst[0] = Div255Round(static_cast<uint32_t>(c.r) * effAlpha + static_cast<uint32_t>(dst[0]) * inv);
+                    dst[1] = Div255Round(static_cast<uint32_t>(c.g) * effAlpha + static_cast<uint32_t>(dst[1]) * inv);
+                    dst[2] = Div255Round(static_cast<uint32_t>(c.b) * effAlpha + static_cast<uint32_t>(dst[2]) * inv);
+                    dst[3] = 255;
+                }
+            }
+            dst += 4;
+        }
+    }
 }
 
 void Canvas::FillSpanOpaque(int y, int x0, int x1, Rgba c) {
@@ -163,10 +205,31 @@ void Canvas::FillSpanAlpha(int y, int x0, int x1, Rgba c) {
     const uint32_t sr = static_cast<uint32_t>(c.r) * a;
     const uint32_t sg = static_cast<uint32_t>(c.g) * a;
     const uint32_t sb = static_cast<uint32_t>(c.b) * a;
-    for (int x = x0; x < x1; ++x) {
-        dst[0] = static_cast<uint8_t>((sr + static_cast<uint32_t>(dst[0]) * inv + 127u) / 255u);
-        dst[1] = static_cast<uint8_t>((sg + static_cast<uint32_t>(dst[1]) * inv + 127u) / 255u);
-        dst[2] = static_cast<uint8_t>((sb + static_cast<uint32_t>(dst[2]) * inv + 127u) / 255u);
+    int x = x0;
+#if P4N_UI_HAVE_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i srcBias = _mm_set_epi16(
+        static_cast<short>(255u * 255u + 128u), static_cast<short>(sb + 128u),
+        static_cast<short>(sg + 128u), static_cast<short>(sr + 128u),
+        static_cast<short>(255u * 255u + 128u), static_cast<short>(sb + 128u),
+        static_cast<short>(sg + 128u), static_cast<short>(sr + 128u));
+    const __m128i invVec = _mm_set_epi16(
+        0, static_cast<short>(inv), static_cast<short>(inv), static_cast<short>(inv),
+        0, static_cast<short>(inv), static_cast<short>(inv), static_cast<short>(inv));
+    for (; x + 2 <= x1; x += 2) {
+        const __m128i px8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(dst));
+        const __m128i px16 = _mm_unpacklo_epi8(px8, zero);
+        const __m128i u = _mm_add_epi16(_mm_mullo_epi16(px16, invVec), srcBias);
+        const __m128i res16 = _mm_srli_epi16(_mm_add_epi16(u, _mm_srli_epi16(u, 8)), 8);
+        const __m128i res8 = _mm_packus_epi16(res16, zero);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), res8);
+        dst += 8;
+    }
+#endif
+    for (; x < x1; ++x) {
+        dst[0] = Div255Round(sr + static_cast<uint32_t>(dst[0]) * inv);
+        dst[1] = Div255Round(sg + static_cast<uint32_t>(dst[1]) * inv);
+        dst[2] = Div255Round(sb + static_cast<uint32_t>(dst[2]) * inv);
         dst[3] = 255;
         dst += 4;
     }
@@ -308,26 +371,46 @@ void Canvas::DrawRoundedRectOutline(Rect r, int radius, int thickness, Rgba c) {
 
 void Canvas::DrawRoundedGlow(Rect r, int radius, int spread, Rgba glowColor) {
     if (Empty() || r.empty() || spread <= 0 || glowColor.a == 0) return;
-    const int steps = std::clamp(spread / 2, 3, 8);
-    for (int i = steps; i >= 1; --i) {
-        const float t = static_cast<float>(i) / static_cast<float>(steps);
-        const int pad = (spread * i) / steps;
-        const float falloff = (1.0f - t) * (1.0f - t) * 0.85f + 0.12f;
-        const uint8_t alpha = static_cast<uint8_t>(
-            std::clamp(static_cast<int>(static_cast<float>(glowColor.a) * falloff / static_cast<float>(steps) * 2.2f), 2, 255));
-        Rect expanded{r.x - pad, r.y - pad, r.w + pad * 2, r.h + pad * 2};
-        DrawRoundedRectOutline(expanded, radius + pad / 2, std::max(2, spread / steps + 1), glowColor.withAlpha(alpha));
+    // 2 anillos concentricos rapidos (exterior suave + interior luminoso) para mantener 60 FPS en PS4.
+    const int outerPad = std::max(2, spread);
+    const int innerPad = std::max(1, spread / 2);
+    const uint8_t outerAlpha = static_cast<uint8_t>(std::clamp((static_cast<int>(glowColor.a) * 38) / 100, 4, 255));
+    const uint8_t innerAlpha = static_cast<uint8_t>(std::clamp((static_cast<int>(glowColor.a) * 78) / 100, 8, 255));
+
+    const Rect outerRect{r.x - outerPad, r.y - outerPad, r.w + outerPad * 2, r.h + outerPad * 2};
+    if (!IntersectRect(outerRect, CurrentClip()).empty()) {
+        DrawRoundedRectOutline(outerRect, radius + outerPad / 2, std::max(2, spread - innerPad + 1),
+                               glowColor.withAlpha(outerAlpha));
+    }
+    if (innerPad < outerPad) {
+        const Rect innerRect{r.x - innerPad, r.y - innerPad, r.w + innerPad * 2, r.h + innerPad * 2};
+        if (!IntersectRect(innerRect, CurrentClip()).empty()) {
+            DrawRoundedRectOutline(innerRect, radius + innerPad / 2, std::max(2, innerPad + 1),
+                                   glowColor.withAlpha(innerAlpha));
+        }
     }
 }
 
 void Canvas::FillGradientV(Rect r, Rgba top, Rgba bottom) {
     if (Empty() || r.empty()) return;
+    if (top.r == bottom.r && top.g == bottom.g && top.b == bottom.b && top.a == bottom.a) {
+        FillRect(r, top);
+        return;
+    }
     const Rect clipped = IntersectRect(r, CurrentClip());
     if (clipped.empty()) return;
-    const float invH = (r.h > 1) ? (1.0f / static_cast<float>(r.h - 1)) : 0.0f;
+    const int spanH = std::max(1, r.h - 1);
     for (int y = clipped.y; y < clipped.bottom(); ++y) {
-        const float t = static_cast<float>(y - r.y) * invH;
-        const Rgba rowColor = LerpColor(top, bottom, t);
+        const uint32_t t16 = (r.h > 1)
+            ? static_cast<uint32_t>(((static_cast<int64_t>(y - r.y) * 65535) + spanH / 2) / spanH)
+            : 0u;
+        const uint32_t it16 = 65535u - t16;
+        const Rgba rowColor{
+            static_cast<uint8_t>((static_cast<uint32_t>(top.r) * it16 + static_cast<uint32_t>(bottom.r) * t16 + 32768u) >> 16),
+            static_cast<uint8_t>((static_cast<uint32_t>(top.g) * it16 + static_cast<uint32_t>(bottom.g) * t16 + 32768u) >> 16),
+            static_cast<uint8_t>((static_cast<uint32_t>(top.b) * it16 + static_cast<uint32_t>(bottom.b) * t16 + 32768u) >> 16),
+            static_cast<uint8_t>((static_cast<uint32_t>(top.a) * it16 + static_cast<uint32_t>(bottom.a) * t16 + 32768u) >> 16)
+        };
         if (rowColor.a > 0) FillSpanAlpha(y, clipped.x, clipped.right(), rowColor);
     }
 }
@@ -763,10 +846,28 @@ void Canvas::CopyToBgraPitch(uint8_t* dstPixels, int dstWidth, int dstHeight, in
     const int copyH = std::min(height_, dstHeight);
     const int maxCols = std::min(copyW, dstPitch / 4);
     const size_t srcPitch = static_cast<size_t>(width_) * 4u;
+#if P4N_UI_HAVE_SSE2
+    const __m128i maskGA = _mm_set1_epi32(static_cast<int>(0xFF00FF00u));
+    const __m128i maskR  = _mm_set1_epi32(static_cast<int>(0x000000FFu));
+    const __m128i maskB  = _mm_set1_epi32(static_cast<int>(0x00FF0000u));
+#endif
     for (int y = 0; y < copyH; ++y) {
         const uint8_t* src = pixels_.data() + static_cast<size_t>(y) * srcPitch;
         uint8_t* dst = dstPixels + static_cast<size_t>(y) * static_cast<size_t>(dstPitch);
-        for (int x = 0; x < maxCols; ++x) {
+        int x = 0;
+#if P4N_UI_HAVE_SSE2
+        for (; x + 4 <= maxCols; x += 4) {
+            const __m128i px = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+            const __m128i ga = _mm_and_si128(px, maskGA);
+            const __m128i rToB = _mm_slli_epi32(_mm_and_si128(px, maskR), 16);
+            const __m128i bToR = _mm_srli_epi32(_mm_and_si128(px, maskB), 16);
+            const __m128i bgra = _mm_or_si128(ga, _mm_or_si128(rToB, bToR));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), bgra);
+            src += 16;
+            dst += 16;
+        }
+#endif
+        for (; x < maxCols; ++x) {
             dst[0] = src[2];  // B <- R
             dst[1] = src[1];  // G
             dst[2] = src[0];  // R <- B

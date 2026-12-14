@@ -41,6 +41,7 @@ struct GameDetailState {
     std::string description;
     std::string imageUrl;
     std::string heroImageUrl;
+    std::vector<std::string> screenshotUrls;
     std::string storeUrl;
     std::string launchAppId;
     bool linked = false;
@@ -49,10 +50,15 @@ struct GameDetailState {
     bool isFreeToPlay = false;
     bool isActiveRecoverableGame = false;
     bool justClaimed = false;
+    bool metadataLoading = false;
     uint8_t supportedControls = 0;
 
+    int focusRow = 0;            // 0 = botones principales, 1 = tira de capturas
     int selectedAction = 0;
+    int selectedScreenshot = 0;
+    int screenshotScroll = 0;
     bool qrModalOpen = false;
+    bool screenshotModalOpen = false;
 };
 
 struct GameDetailLayout {
@@ -60,6 +66,12 @@ struct GameDetailLayout {
     Rect secondaryBtnRect{};
     Rect favBtnRect{};
     std::vector<Rect> storeChipRects;
+    std::vector<Rect> screenshotRects;
+    std::vector<int> screenshotIndices;
+    Rect screenshotModalRect{};
+    Rect screenshotPrevRect{};
+    Rect screenshotNextRect{};
+    Rect screenshotCloseRect{};
     Rect qrModalRect{};
     Rect qrLaunchBtnRect{};
     Rect qrCloseBtnRect{};
@@ -88,6 +100,7 @@ struct GameDetailCommand {
 void ClampGameDetailState(GameDetailState& st);
 std::string GameDetailActiveStore(const GameDetailState& st);
 void GameDetailCycleStore(GameDetailState& st, int dir);
+GameDetailCommand GameDetailMoveVertical(GameDetailState& st, int dir);
 GameDetailCommand GameDetailMoveHorizontal(GameDetailState& st, int dir);
 GameDetailCommand GameDetailActivate(GameDetailState& st);
 GameDetailCommand GameDetailCancel(GameDetailState& st);

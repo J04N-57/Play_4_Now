@@ -280,14 +280,7 @@ int FontRenderer::DrawText(Canvas& canvas, int x, int y, const char* utf8,
         if (g->width > 0 && g->height > 0 && !g->alpha.empty()) {
             const int gx0 = penX + g->xoff;
             const int gy0 = baseline + g->yoff;
-            for (int gy = 0; gy < g->height; ++gy) {
-                const int dy = gy0 + gy;
-                const uint8_t* arow = g->alpha.data() + static_cast<size_t>(gy) * static_cast<size_t>(g->width);
-                for (int gx = 0; gx < g->width; ++gx) {
-                    const uint8_t cov = arow[gx];
-                    if (cov > 0) canvas.BlendPixelCoverage(gx0 + gx, dy, color, cov);
-                }
-            }
+            canvas.BlitAlphaMask(gx0, gy0, g->width, g->height, g->alpha.data(), g->width, color);
         }
         penX += g->advance;
     }

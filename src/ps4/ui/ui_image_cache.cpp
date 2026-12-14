@@ -238,22 +238,28 @@ UiImageCache::~UiImageCache() { Stop(); }
 std::string UiImageCache::MakeKey(const std::string& url, ImageSlotKind kind) {
     if (kind == ImageSlotKind::Hero) return "H:" + url;
     if (kind == ImageSlotKind::StoreCover) return "S:" + url;
+    if (kind == ImageSlotKind::Screenshot) return "T:" + url;
     return "C:" + url;
 }
 
 std::string UiImageCache::DiskPathFor(const std::string& dir, const std::string& url, ImageSlotKind kind) {
     if (dir.empty() || url.empty()) return {};
     char buf[64];
+    const char tag = (kind == ImageSlotKind::Hero) ? 'h' : ((kind == ImageSlotKind::Screenshot) ? 't' : 'c');
     std::snprintf(buf, sizeof(buf), "/%016llx_%c.img",
                   static_cast<unsigned long long>(Fnv1a64(url)),
-                  kind == ImageSlotKind::Hero ? 'h' : 'c');
+                  tag);
     return dir + buf;
 }
 
 std::string UiImageCache::ThumbPathFor(const std::string& dir, const std::string& url, ImageSlotKind kind) {
     if (dir.empty() || url.empty()) return {};
     char buf[64];
-    const char tag = (kind == ImageSlotKind::Hero) ? 'h' : ((kind == ImageSlotKind::StoreCover) ? 's' : 'c');
+    const char tag = (kind == ImageSlotKind::Hero)
+                         ? 'h'
+                         : ((kind == ImageSlotKind::StoreCover)
+                                ? 's'
+                                : ((kind == ImageSlotKind::Screenshot) ? 't' : 'c'));
     std::snprintf(buf, sizeof(buf), "/%016llx_%c.t565",
                   static_cast<unsigned long long>(Fnv1a64(url)), tag);
     return dir + buf;
@@ -382,6 +388,13 @@ void UiImageCache::SetStoreCoverTargetSize(int storeCoverW, int storeCoverH) {
     if (storeCoverW > 32 && storeCoverH > 32) {
         storeCoverTargetW_.store(std::clamp(storeCoverW, 64, 512), std::memory_order_relaxed);
         storeCoverTargetH_.store(std::clamp(storeCoverH, 64, 720), std::memory_order_relaxed);
+    }
+}
+
+void UiImageCache::SetScreenshotTargetSize(int screenshotW, int screenshotH) {
+    if (screenshotW > 64 && screenshotH > 48) {
+        screenshotTargetW_.store(std::clamp(screenshotW, 120, 960), std::memory_order_relaxed);
+        screenshotTargetH_.store(std::clamp(screenshotH, 64, 540), std::memory_order_relaxed);
     }
 }
 
@@ -529,10 +542,14 @@ void UiImageCache::EnqueueLocked(const std::string& url, ImageSlotKind kind, boo
 void UiImageCache::EvictLruLocked(ImageSlotKind kind) {
     const size_t limit = (kind == ImageSlotKind::Hero)
                              ? kMaxRamHeroes
-                             : ((kind == ImageSlotKind::StoreCover) ? kMaxRamStoreCovers : kMaxRamCovers);
+                             : ((kind == ImageSlotKind::StoreCover)
+                                    ? kMaxRamStoreCovers
+                                    : ((kind == ImageSlotKind::Screenshot) ? kMaxRamScreenshots : kMaxRamCovers));
     const char prefix = (kind == ImageSlotKind::Hero)
                             ? 'H'
-                            : ((kind == ImageSlotKind::StoreCover) ? 'S' : 'C');
+                            : ((kind == ImageSlotKind::StoreCover)
+                                   ? 'S'
+                                   : ((kind == ImageSlotKind::Screenshot) ? 'T' : 'C'));
 
     size_t count = 0;
     for (const auto& kv : entries_) {
@@ -578,6 +595,19 @@ std::shared_ptr<const RgbaImage> UiImageCache::RequestStoreCover(const std::stri
         return it->second.image;
     }
     EnqueueLocked(url, ImageSlotKind::StoreCover, highPriority);
+    return nullptr;
+}
+
+std::shared_ptr<const RgbaImage> UiImageCache::RequestScreenshot(const std::string& url, bool highPriority) {
+    if (url.empty()) return nullptr;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string key = MakeKey(url, ImageSlotKind::Screenshot);
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+        it->second.lastUse = ++lruClock_;
+        return it->second.image;
+    }
+    EnqueueLocked(url, ImageSlotKind::Screenshot, highPriority);
     return nullptr;
 }
 
@@ -651,12 +681,16 @@ void UiImageCache::WorkerLoop(ImageSlotKind kind) {
                                 ? heroTargetW_.load(std::memory_order_relaxed)
                                 : ((job.kind == ImageSlotKind::StoreCover)
                                        ? storeCoverTargetW_.load(std::memory_order_relaxed)
-                                       : coverTargetW_.load(std::memory_order_relaxed));
+                                       : ((job.kind == ImageSlotKind::Screenshot)
+                                              ? screenshotTargetW_.load(std::memory_order_relaxed)
+                                              : coverTargetW_.load(std::memory_order_relaxed)));
         const int targetH = (job.kind == ImageSlotKind::Hero)
                                 ? heroTargetH_.load(std::memory_order_relaxed)
                                 : ((job.kind == ImageSlotKind::StoreCover)
                                        ? storeCoverTargetH_.load(std::memory_order_relaxed)
-                                       : coverTargetH_.load(std::memory_order_relaxed));
+                                       : ((job.kind == ImageSlotKind::Screenshot)
+                                              ? screenshotTargetH_.load(std::memory_order_relaxed)
+                                              : coverTargetH_.load(std::memory_order_relaxed)));
 
         RgbaImage decoded{};
         bool ok = false;

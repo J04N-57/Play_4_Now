@@ -47,7 +47,7 @@ $tests = @(
     [pscustomobject]@{ Name = 'Blit del menu en partida: sin escrituras fuera del framebuffer'; File = 'menu_overlay_clip_test.cpp' }
     [pscustomobject]@{ Name = 'Copia por filas: rotacion R<->B exacta (SSE2 vs referencia)'; File = 'video_row_swap_test.cpp' }
     [pscustomobject]@{
-        Name  = 'Interfaz modular Play 4 Now (Biblioteca PSBox, Tienda, Configuracion, Giroscopio DS4, Menu lateral y Teclado virtual v1.27)'
+        Name  = 'Interfaz modular Play 4 Now (Biblioteca PSBox, Tienda, Configuracion, Giroscopio DS4, Menu lateral y Teclado virtual v1.27.1)'
         File  = 'ui_canvas_test.cpp'
         Extra = @(
             'src\ps4\ui\ui_canvas.cpp',
@@ -59,7 +59,6 @@ $tests = @(
             'src\ps4\ui\ui_profile_menu.cpp',
             'src\ps4\ui\ui_library_view.cpp',
             'src\ps4\ui\ui_store_view.cpp',
-            'src\ps4\ui\ui_search_view.cpp',
             'src\ps4\ui\ui_settings_view.cpp',
             'src\ps4\ui\ui_stream_menu.cpp',
             'src\ps4\ui\ui_launch_overlay.cpp',

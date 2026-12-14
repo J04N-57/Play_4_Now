@@ -23,13 +23,7 @@
 #include "peer.h"
 #include "stream/ffmpeg/FFmpegVideoDecoder.hpp"
 #include "stream/IVideoRenderer.hpp"
-#if defined(__ORBIS__)
 #include "stream/SDLVideoRenderer.hpp"
-#elif defined(USE_DK_RENDERER)
-#include "stream/deko3d/DKVideoRenderer.hpp"
-#else
-#include "stream/OpenGL/GLVideoRenderer.hpp"
-#endif
 #include "stream/audio/AudioPipeline.hpp"
 #include "stream/audio/AudioInputPipeline.hpp"
 

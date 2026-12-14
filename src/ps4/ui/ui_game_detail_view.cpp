@@ -62,6 +62,76 @@ bool CanClaimFree(const GameDetailState& st) {
     return !st.linked && !st.isActiveRecoverableGame && st.isFreeToPlay && st.hasLaunchId;
 }
 
+constexpr int kDetailVisibleScreenshots = 4;
+
+std::string DetailShotSizedUrl(const std::string& raw, int width) {
+    if (raw.empty()) return {};
+    if (raw.find("img.nvidiagrid.net") != std::string::npos && raw.find(";w=") == std::string::npos) {
+        return raw + ";w=" + std::to_string(width);
+    }
+    return raw;
+}
+
+std::string FormatDetailGenres(const std::string& raw, int language) {
+    if (raw.empty()) return {};
+    const bool en = (language == 1);
+    auto mapToken = [en](const std::string& tok) -> std::string {
+        const std::string up = DetailUpperAscii(tok);
+        if (up == "ACTION") return en ? "Action" : "Acción";
+        if (up == "ADVENTURE") return en ? "Adventure" : "Aventura";
+        if (up == "FIRST_PERSON_SHOOTER" || up == "FPS") return en ? "First-Person Shooter" : "Shooter en primera persona";
+        if (up == "SHOOTER" || up == "THIRD_PERSON_SHOOTER") return "Shooter";
+        if (up == "ROLE_PLAYING" || up == "RPG") return en ? "RPG" : "Rol (RPG)";
+        if (up == "STRATEGY") return en ? "Strategy" : "Estrategia";
+        if (up == "SIMULATION") return en ? "Simulation" : "Simulación";
+        if (up == "RACING") return en ? "Racing" : "Carreras";
+        if (up == "SPORTS") return en ? "Sports" : "Deportes";
+        if (up == "INDIE") return "Indie";
+        if (up == "SURVIVAL") return en ? "Survival" : "Supervivencia";
+        if (up == "HORROR") return en ? "Horror" : "Terror";
+        if (up == "PLATFORMER") return en ? "Platformer" : "Plataformas";
+        if (up == "PUZZLE") return en ? "Puzzle" : "Puzles";
+        if (up == "OPEN_WORLD") return en ? "Open World" : "Mundo abierto";
+        if (up == "MULTIPLAYER") return en ? "Multiplayer" : "Multijugador";
+        if (up == "CO_OP" || up == "COOP") return en ? "Co-op" : "Cooperativo";
+        if (up == "ARCADE") return "Arcade";
+        if (up == "FIGHTING") return en ? "Fighting" : "Lucha";
+        if (up == "CASUAL" || up == "FAMILY") return en ? "Family" : "Familiar";
+        if (up == "MMO" || up == "MASSIVELY_MULTIPLAYER") return "MMO";
+        if (up == "FREE_TO_PLAY") return en ? "Free to Play" : "Gratuito";
+        std::string pretty;
+        bool capNext = true;
+        for (unsigned char c : tok) {
+            if (c == '_') {
+                pretty.push_back(' ');
+                capNext = true;
+            } else if (capNext) {
+                pretty.push_back(static_cast<char>(std::toupper(c)));
+                capNext = false;
+            } else {
+                pretty.push_back(static_cast<char>(std::tolower(c)));
+            }
+        }
+        return pretty;
+    };
+
+    std::string out;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        const size_t comma = raw.find(',', start);
+        std::string part = (comma == std::string::npos) ? raw.substr(start) : raw.substr(start, comma - start);
+        while (!part.empty() && part.front() == ' ') part.erase(part.begin());
+        while (!part.empty() && part.back() == ' ') part.pop_back();
+        if (!part.empty()) {
+            if (!out.empty()) out += " • ";
+            out += mapToken(part);
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return out;
+}
+
 int DetailActionCount(const GameDetailState& st) {
     // Free-to-play no reclamado: [0] Reclamar gratis | [1] Tienda (QR) | [2] Favorito
     // Juego de pago no poseido:   [0] Adquirir en tienda (QR) | [1] Favorito  (SIN boton de cola)
@@ -91,6 +161,41 @@ void ClampGameDetailState(GameDetailState& st) {
     st.selectedStoreIndex = std::clamp(st.selectedStoreIndex, 0, static_cast<int>(stores.size()) - 1);
     const int n = DetailActionCount(st);
     st.selectedAction = std::clamp(st.selectedAction, 0, n - 1);
+
+    const int shotCount = static_cast<int>(st.screenshotUrls.size());
+    if (shotCount <= 0) {
+        st.focusRow = 0;
+        st.selectedScreenshot = 0;
+        st.screenshotScroll = 0;
+        st.screenshotModalOpen = false;
+    } else {
+        st.focusRow = std::clamp(st.focusRow, 0, 1);
+        st.selectedScreenshot = std::clamp(st.selectedScreenshot, 0, shotCount - 1);
+        const int maxScroll = std::max(0, shotCount - kDetailVisibleScreenshots);
+        st.screenshotScroll = std::clamp(st.screenshotScroll, 0, maxScroll);
+        if (st.selectedScreenshot < st.screenshotScroll) {
+            st.screenshotScroll = st.selectedScreenshot;
+        } else if (st.selectedScreenshot >= st.screenshotScroll + kDetailVisibleScreenshots) {
+            st.screenshotScroll = st.selectedScreenshot - kDetailVisibleScreenshots + 1;
+        }
+    }
+}
+
+GameDetailCommand GameDetailMoveVertical(GameDetailState& st, int dir) {
+    GameDetailCommand cmd{};
+    if (dir == 0 || st.qrModalOpen || st.screenshotModalOpen) return cmd;
+    ClampGameDetailState(st);
+    if (st.screenshotUrls.empty()) {
+        st.focusRow = 0;
+        return cmd;
+    }
+    if (dir > 0 && st.focusRow == 0) {
+        st.focusRow = 1;
+    } else if (dir < 0 && st.focusRow == 1) {
+        st.focusRow = 0;
+    }
+    ClampGameDetailState(st);
+    return cmd;
 }
 
 GameDetailCommand GameDetailMoveHorizontal(GameDetailState& st, int dir) {
@@ -101,8 +206,15 @@ GameDetailCommand GameDetailMoveHorizontal(GameDetailState& st, int dir) {
         GameDetailCycleStore(st, dir);
         return cmd;
     }
-    const int n = DetailActionCount(st);
+    ClampGameDetailState(st);
     const int step = (dir > 0) ? 1 : -1;
+    if ((st.screenshotModalOpen || st.focusRow == 1) && !st.screenshotUrls.empty()) {
+        const int sn = static_cast<int>(st.screenshotUrls.size());
+        st.selectedScreenshot = (st.selectedScreenshot + step + sn) % sn;
+        ClampGameDetailState(st);
+        return cmd;
+    }
+    const int n = DetailActionCount(st);
     st.selectedAction = (st.selectedAction + step + n) % n;
     return cmd;
 }
@@ -113,6 +225,11 @@ GameDetailCommand GameDetailActivate(GameDetailState& st) {
     cmd.fromStore = st.fromStore;
     cmd.selectedStore = GameDetailActiveStore(st);
 
+    if (st.screenshotModalOpen) {
+        st.screenshotModalOpen = false;
+        return cmd;
+    }
+
     if (st.qrModalOpen) {
         // v1.26.12: NO iniciar cola desde el modal QR cuando el usuario no posee el juego.
         st.qrModalOpen = false;
@@ -120,6 +237,11 @@ GameDetailCommand GameDetailActivate(GameDetailState& st) {
     }
 
     ClampGameDetailState(st);
+
+    if (st.focusRow == 1 && !st.screenshotUrls.empty()) {
+        st.screenshotModalOpen = true;
+        return cmd;
+    }
 
     if (st.selectedAction == 0) {
         if (st.isActiveRecoverableGame) {
@@ -156,6 +278,10 @@ GameDetailCommand GameDetailActivate(GameDetailState& st) {
 
 GameDetailCommand GameDetailCancel(GameDetailState& st) {
     GameDetailCommand cmd{};
+    if (st.screenshotModalOpen) {
+        st.screenshotModalOpen = false;
+        return cmd;
+    }
     if (st.qrModalOpen) {
         st.qrModalOpen = false;
         return cmd;
@@ -201,8 +327,8 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
             s_cachedDetailBg.BlitImageCover(*curPtr, Rect{0, 0, W, H}, 0, 255);
             s_cachedDetailBg.FillGradientV(Rect{0, 0, W, sy(150)},
                                            Rgba{6, 9, 13, 220}, Rgba{6, 9, 13, 0});
-            s_cachedDetailBg.FillGradientH(Rect{0, 0, (W * 70) / 100, H},
-                                           Rgba{7, 10, 14, 245}, Rgba{7, 10, 14, 18});
+            s_cachedDetailBg.FillGradientH(Rect{0, 0, W, H},
+                                           Rgba{7, 10, 14, 240}, Rgba{7, 10, 14, 0});
             s_cachedDetailBg.FillGradientV(Rect{0, (H * 56) / 100, W, H - (H * 56) / 100},
                                            Rgba{7, 10, 14, 0}, Rgba{7, 10, 14, 248});
         } else {
@@ -242,13 +368,13 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
     }
 
     const int infoX = marginX;
-    const int maxInfoW = (W * 58) / 100;
-    int curY = sy(172);
+    const int maxInfoW = (W * 60) / 100;
+    int curY = sy(150);
 
-    const int titlePx = std::max(28, sy(50));
+    const int titlePx = std::max(26, sy(48));
     const std::string titleStr = st.title.empty() ? "Play 4 Now" : st.title;
     font.DrawTextEllipsis(canvas, infoX, curY, maxInfoW, titleStr.c_str(), titlePx, theme::kTextPrimary);
-    curY += titlePx + sy(14);
+    curY += titlePx + sy(10);
 
     const auto stores = EffectiveStores(st);
     const int activeStoreIdx = std::clamp(st.selectedStoreIndex, 0, static_cast<int>(stores.size()) - 1);
@@ -258,9 +384,9 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
     const std::string pubLine = !st.publisher.empty()
                                     ? ((en ? "By " : "De ") + st.publisher)
                                     : ((en ? "Available via " : "Disponible en ") + storeLabel);
-    const int pubPx = std::max(14, sy(21));
+    const int pubPx = std::max(14, sy(20));
     font.DrawTextEllipsis(canvas, infoX, curY, maxInfoW, pubLine.c_str(), pubPx, theme::kTextSecondary);
-    curY += pubPx + sy(16);
+    curY += pubPx + sy(12);
 
     // =========================================================================
     // Fila 1 de insignias: TODAS las tiendas disponibles con logo vectorial (v1.26.12)
@@ -368,15 +494,21 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
     curY += pillH + sy(14);
 
     if (!st.genresText.empty()) {
-        const int genPx = std::max(13, sy(17));
-        font.DrawTextEllipsis(canvas, infoX, curY, maxInfoW, st.genresText.c_str(), genPx, theme::kTextSecondary);
-        curY += genPx + sy(16);
+        const std::string niceGenres = FormatDetailGenres(st.genresText, st.language);
+        const int genPx = std::max(13, sy(16));
+        font.DrawTextEllipsis(canvas, infoX, curY, maxInfoW, niceGenres.c_str(), genPx, theme::kTextSecondary);
+        curY += genPx + sy(12);
     }
 
-    // Descripcion en el idioma de la interfaz
+    // Descripcion oficial de GeForce NOW en el idioma de la interfaz (zona roja)
     std::string desc = st.description;
+    Rgba descColor = theme::kTextPrimary;
     if (desc.empty()) {
-        if (st.linked) {
+        if (st.metadataLoading) {
+            desc = en ? "Loading official GeForce NOW description..."
+                      : "Cargando descripción oficial de GeForce NOW...";
+            descColor = theme::kTextSecondary;
+        } else if (st.linked) {
             desc = en ? ("Available in your GeForce NOW library via " + storeLabel +
                          ". Launch directly in the cloud on your PlayStation 4 with DualShock 4 or USB controls.")
                       : ("Disponible en tu biblioteca de GeForce NOW mediante " + storeLabel +
@@ -393,30 +525,43 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
                          ". Adquiérelo en alguna de las tiendas disponibles arriba y sincroniza tu cuenta para jugarlo.");
         }
     }
-    const int descPx = std::max(14, sy(20));
-    const int descUsed = font.DrawTextWrapped(canvas, Rect{infoX, curY, maxInfoW, sy(175)},
-                                              desc.c_str(), descPx, theme::kTextPrimary, 5, sy(7));
-    curY += std::max(sy(68), descUsed) + sy(18);
+    const int descPx = std::max(14, sy(19));
+    const int descUsed = font.DrawTextWrapped(canvas, Rect{infoX, curY, maxInfoW, sy(128)},
+                                              desc.c_str(), descPx, descColor, 4, sy(6));
+    curY += std::max(sy(54), descUsed) + sy(26);
 
     // Aviso claro cuando no se posee un juego de pago (bloqueo de cola v1.26.12)
     const bool showNotOwnedBanner = (!st.linked && !st.isActiveRecoverableGame && !st.isFreeToPlay);
     if (showNotOwnedBanner) {
-        const Rect warnBox{infoX, curY, maxInfoW, sy(50)};
+        const Rect warnBox{infoX, curY, maxInfoW, sy(46)};
         canvas.FillRoundedRect(warnBox, sy(10), Rgba{52, 34, 14, 232});
         canvas.DrawRoundedRectOutline(warnBox, sy(10), 1, theme::kWarning);
         const char* warnMsg = en
             ? "You don't own this game. Visit one of the available stores (QR) to purchase it before playing."
             : "No posees este juego en tu biblioteca. Dirígete a una tienda disponible (QR) para adquirirlo.";
-        font.DrawTextEllipsis(canvas, warnBox.x + sx(16), warnBox.y + (warnBox.h - std::max(12, sy(16))) / 2,
-                              warnBox.w - sx(32), warnMsg, std::max(12, sy(16)), theme::kWarning);
-        curY += warnBox.h + sy(18);
+        font.DrawTextEllipsis(canvas, warnBox.x + sx(16), warnBox.y + (warnBox.h - std::max(12, sy(15))) / 2,
+                              warnBox.w - sx(32), warnMsg, std::max(12, sy(15)), theme::kWarning);
+        curY += warnBox.h + sy(14);
     }
+
+    const int footerH = sy(64);
+    layout.footerRect = Rect{0, H - footerH, W, footerH};
+
+    // Geometria de la tira inferior de capturas (zona morada) para evitar solape con los botones y el pie
+    const bool hasShots = !st.screenshotUrls.empty();
+    const int shotGap = sx(18);
+    const int contentW = W - marginX * 2;
+    const int shotW = std::max(120, (contentW - shotGap * (kDetailVisibleScreenshots - 1)) / kDetailVisibleScreenshots);
+    const int shotH = sy(224);
+    const int stripY = layout.footerRect.y - sy(54) - shotH;
+    const int stripHdrY = stripY - sy(30);
 
     // =========================================================================
     // Botones de accion
     // =========================================================================
-    const int btnY = std::min(curY + sy(6), H - sy(150));
-    const int btnH = sy(60);
+    const int btnH = sy(58);
+    const int maxBtnY = hasShots ? (stripHdrY - btnH - sy(20)) : (H - sy(150));
+    const int btnY = std::min(curY + sy(12), maxBtnY);
     const int btnRad = btnH / 2;
     const int btnPx = std::max(15, sy(21));
 
@@ -433,7 +578,8 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
     const int pW = std::max(sx(246), font.MeasureText(primaryLabel, btnPx).width + sx(104));
     layout.primaryBtnRect = Rect{infoX, btnY, pW, btnH};
 
-    const bool pFocused = (st.selectedAction == 0 && !st.qrModalOpen);
+    const bool btnRowActive = (st.focusRow == 0) && !st.qrModalOpen && !st.screenshotModalOpen;
+    const bool pFocused = btnRowActive && (st.selectedAction == 0);
     const Rgba pFill = canResume ? theme::kWarning : (canClaim ? theme::kOnline : theme::kLime);
     if (pFocused) {
         canvas.DrawRoundedGlow(layout.primaryBtnRect, btnRad, std::max(5, sx(10)), pFill.withAlpha(110));
@@ -456,7 +602,7 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
         const char* secLbl = en ? "Store (QR)" : "Tienda (QR)";
         const int sW = std::max(sx(196), font.MeasureText(secLbl, btnPx).width + sx(64));
         layout.secondaryBtnRect = Rect{nextBtnX, btnY, sW, btnH};
-        const bool sFocused = (st.selectedAction == 1 && !st.qrModalOpen);
+        const bool sFocused = btnRowActive && (st.selectedAction == 1);
         if (sFocused) {
             canvas.DrawRoundedGlow(layout.secondaryBtnRect, btnRad, std::max(4, sx(8)), theme::kLimeGlow);
             canvas.FillRoundedRect(layout.secondaryBtnRect, btnRad, theme::kLime);
@@ -475,7 +621,7 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
                                      : (en ? "Add to Favorites" : "Favorito");
     const int fW = std::max(sx(196), font.MeasureText(favLbl, std::max(14, sy(19))).width + sx(74));
     layout.favBtnRect = Rect{nextBtnX, btnY, fW, btnH};
-    const bool fFocused = (st.selectedAction == favIdx && !st.qrModalOpen);
+    const bool fFocused = btnRowActive && (st.selectedAction == favIdx);
     if (fFocused) {
         canvas.DrawRoundedGlow(layout.favBtnRect, btnRad, std::max(4, sx(8)), theme::kLimeGlow);
         canvas.FillRoundedRect(layout.favBtnRect, btnRad, theme::kLimeSoftFill);
@@ -491,17 +637,84 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
     font.DrawText(canvas, layout.favBtnRect.x + sx(52), btnY + (btnH - favPx) / 2,
                   favLbl, favPx, (st.favorite || fFocused) ? theme::kTextPrimary : theme::kTextSecondary);
 
-    const int footerH = sy(64);
-    layout.footerRect = Rect{0, H - footerH, W, footerH};
+    // =========================================================================
+    // Tira inferior de capturas de GeForce NOW (zona amarilla)
+    // =========================================================================
+    layout.screenshotRects.clear();
+    layout.screenshotIndices.clear();
+    if (hasShots) {
+        const int totalShots = static_cast<int>(st.screenshotUrls.size());
+        const int visibleShots = std::min(kDetailVisibleScreenshots, totalShots);
+        const int startShot = std::clamp(st.screenshotScroll, 0, std::max(0, totalShots - visibleShots));
+        const int hdrPx = std::max(12, sy(16));
+        const char* hdrTitle = en ? "Game Screenshots" : "Capturas del juego";
+        const int hw = font.DrawText(canvas, marginX, stripHdrY, hdrTitle, hdrPx, theme::kTextPrimary);
+
+        char cntBuf[48];
+        if (st.focusRow == 1) {
+            std::snprintf(cntBuf, sizeof(cntBuf), "%d / %d", st.selectedScreenshot + 1, totalShots);
+        } else {
+            std::snprintf(cntBuf, sizeof(cntBuf), "(%d)", totalShots);
+        }
+        font.DrawText(canvas, marginX + hw + sx(12), stripHdrY + sy(1), cntBuf,
+                      std::max(11, sy(14)), (st.focusRow == 1) ? theme::kLime : theme::kTextSecondary);
+
+        const char* shotHint = (st.focusRow == 1)
+            ? (en ? "[X] Enlarge  •  [↑] Back to actions" : "[X] Ampliar  •  [↑] Volver a acciones")
+            : (en ? "[↓] View screenshots" : "[↓] Ver capturas");
+        font.DrawText(canvas, W - marginX, stripHdrY + sy(1), shotHint,
+                      std::max(11, sy(14)), (st.focusRow == 1) ? theme::kLime : theme::kTextSecondary, TextAlign::Right);
+
+        const int shotRad = std::max(8, sy(12));
+        for (int s = 0; s < visibleShots; ++s) {
+            const int shotIdx = startShot + s;
+            const Rect sr{marginX + s * (shotW + shotGap), stripY, shotW, shotH};
+            layout.screenshotRects.push_back(sr);
+            layout.screenshotIndices.push_back(shotIdx);
+
+            const bool isShotFocused = (st.focusRow == 1 && !st.qrModalOpen && !st.screenshotModalOpen && shotIdx == st.selectedScreenshot);
+            if (isShotFocused) {
+                canvas.DrawRoundedGlow(sr, shotRad, std::max(4, sx(8)), theme::kLimeGlow);
+            }
+            canvas.FillRoundedRect(sr, shotRad, theme::kSurfaceElevated);
+
+            std::shared_ptr<const RgbaImage> shotImg;
+            if (imageCache) {
+                const std::string thumbUrl = DetailShotSizedUrl(st.screenshotUrls[static_cast<size_t>(shotIdx)], 480);
+                shotImg = imageCache->RequestScreenshot(thumbUrl, true);
+            }
+            if (shotImg && shotImg->valid()) {
+                canvas.BlitImageCover(*shotImg, sr, shotRad, 255);
+            } else {
+                canvas.FillRoundedGradientV(sr, shotRad, Rgba{22, 28, 36, 235}, Rgba{14, 18, 24, 245});
+                font.DrawText(canvas, sr.x + sr.w / 2, sr.y + sr.h / 2 - sy(8),
+                              en ? "Loading..." : "Cargando...",
+                              std::max(11, sy(15)), theme::kTextMuted, TextAlign::Center);
+            }
+            canvas.DrawRoundedRectOutline(sr, shotRad, isShotFocused ? std::max(2, sx(3)) : 1,
+                                          isShotFocused ? theme::kLime : theme::kBorderSubtle);
+        }
+
+        // Pre-solicitar la siguiente captura fuera de pantalla para desplazamiento fluido
+        if (imageCache && startShot + visibleShots < totalShots) {
+            const std::string nextUrl = DetailShotSizedUrl(st.screenshotUrls[static_cast<size_t>(startShot + visibleShots)], 480);
+            (void)imageCache->RequestScreenshot(nextUrl, false);
+        }
+    }
+
     const int fCy = layout.footerRect.y + footerH / 2;
     const int gSize = std::max(18, sy(22));
     const int fPx = std::max(13, sy(18));
 
     std::vector<FooterHint> hints;
-    hints.push_back({PadGlyph::Cross, canResume ? (en ? "Resume" : "Reanudar")
-                                                : (canPlay ? (en ? "Play" : "Jugar")
-                                                           : (canClaim ? (en ? "Claim / Select" : "Reclamar / Seleccionar")
-                                                                       : (en ? "View Stores (QR)" : "Ver tiendas (QR)")))});
+    if (st.focusRow == 1 && hasShots) {
+        hints.push_back({PadGlyph::Cross, en ? "Enlarge" : "Ampliar"});
+    } else {
+        hints.push_back({PadGlyph::Cross, canResume ? (en ? "Resume" : "Reanudar")
+                                                    : (canPlay ? (en ? "Play" : "Jugar")
+                                                               : (canClaim ? (en ? "Claim / Select" : "Reclamar / Seleccionar")
+                                                                           : (en ? "View Stores (QR)" : "Ver tiendas (QR)")))});
+    }
     if (stores.size() > 1) {
         hints.push_back({PadGlyph::L1, en ? "Switch Store" : "Cambiar tienda"});
     }
@@ -653,6 +866,73 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
                       std::max(13, sy(17)), theme::kTextPrimary, TextAlign::Center);
     }
 
+    // =========================================================================
+    // Visor ampliado de captura (Lightbox)
+    // =========================================================================
+    if (st.screenshotModalOpen && hasShots) {
+        const int totalShots = static_cast<int>(st.screenshotUrls.size());
+        const int shotIdx = std::clamp(st.selectedScreenshot, 0, totalShots - 1);
+        const std::string& rawUrl = st.screenshotUrls[static_cast<size_t>(shotIdx)];
+
+        canvas.FillRect(Rect{0, 0, W, H}, Rgba{5, 7, 10, 232});
+        const int mw = sx(1440);
+        const int mh = sy(810);
+        const Rect modal{(W - mw) / 2, (H - mh) / 2 - sy(18), mw, mh};
+        layout.screenshotModalRect = modal;
+        const int mRad = std::max(12, sy(16));
+
+        canvas.FillRoundedRect(modal, mRad, theme::kSurfaceElevated);
+
+        std::shared_ptr<const RgbaImage> hiImg;
+        if (imageCache) {
+            hiImg = imageCache->RequestHeroDebounced(DetailShotSizedUrl(rawUrl, 1280), nowMs, 0);
+            if (!hiImg) {
+                hiImg = imageCache->RequestScreenshot(DetailShotSizedUrl(rawUrl, 480), true);
+            }
+        }
+        if (hiImg && hiImg->valid()) {
+            canvas.BlitImageCover(*hiImg, modal, mRad, 255);
+        } else {
+            font.DrawText(canvas, modal.x + modal.w / 2, modal.y + modal.h / 2 - sy(12),
+                          en ? "Loading screenshot..." : "Cargando captura...",
+                          std::max(16, sy(22)), theme::kTextSecondary, TextAlign::Center);
+        }
+        canvas.DrawRoundedRectOutline(modal, mRad, 2, theme::kLime);
+
+        // Barra inferior del visor con flechas y contador
+        const int barY = modal.bottom() + sy(18);
+        const int btnB = sy(42);
+        const int pPx = std::max(13, sy(16));
+        if (totalShots > 1) {
+            layout.screenshotPrevRect = Rect{modal.x, barY, sx(160), btnB};
+            canvas.FillRoundedRect(layout.screenshotPrevRect, btnB / 2, theme::kSurface);
+            canvas.DrawRoundedRectOutline(layout.screenshotPrevRect, btnB / 2, 1, theme::kLime);
+            font.DrawText(canvas, layout.screenshotPrevRect.x + layout.screenshotPrevRect.w / 2,
+                          layout.screenshotPrevRect.y + (btnB - pPx) / 2,
+                          en ? "< Previous" : "< Anterior", pPx, theme::kLime, TextAlign::Center);
+
+            layout.screenshotNextRect = Rect{modal.x + sx(174), barY, sx(160), btnB};
+            canvas.FillRoundedRect(layout.screenshotNextRect, btnB / 2, theme::kSurface);
+            canvas.DrawRoundedRectOutline(layout.screenshotNextRect, btnB / 2, 1, theme::kLime);
+            font.DrawText(canvas, layout.screenshotNextRect.x + layout.screenshotNextRect.w / 2,
+                          layout.screenshotNextRect.y + (btnB - pPx) / 2,
+                          en ? "Next >" : "Siguiente >", pPx, theme::kLime, TextAlign::Center);
+        }
+
+        char capBuf[96];
+        std::snprintf(capBuf, sizeof(capBuf),
+                      en ? "Screenshot %d / %d  •  [←/→] Switch" : "Captura %d / %d  •  [←/→] Cambiar",
+                      shotIdx + 1, totalShots);
+        font.DrawText(canvas, W / 2, barY + (btnB - pPx) / 2, capBuf, pPx, theme::kTextPrimary, TextAlign::Center);
+
+        layout.screenshotCloseRect = Rect{modal.right() - sx(170), barY, sx(170), btnB};
+        canvas.FillRoundedRect(layout.screenshotCloseRect, btnB / 2, theme::kSurface);
+        canvas.DrawRoundedRectOutline(layout.screenshotCloseRect, btnB / 2, 1, theme::kBorderStrong);
+        font.DrawText(canvas, layout.screenshotCloseRect.x + layout.screenshotCloseRect.w / 2,
+                      layout.screenshotCloseRect.y + (btnB - pPx) / 2,
+                      en ? "[O] Close" : "[O] Cerrar", pPx, theme::kTextPrimary, TextAlign::Center);
+    }
+
     return layout;
 }
 
@@ -660,6 +940,19 @@ GameDetailCommand GameDetailHandleClick(GameDetailState& st,
                                         const GameDetailLayout& layout,
                                         int x, int y) {
     GameDetailCommand cmd{};
+    if (st.screenshotModalOpen) {
+        if (!layout.screenshotPrevRect.empty() && layout.screenshotPrevRect.contains(x, y)) {
+            return GameDetailMoveHorizontal(st, -1);
+        }
+        if (!layout.screenshotNextRect.empty() && layout.screenshotNextRect.contains(x, y)) {
+            return GameDetailMoveHorizontal(st, 1);
+        }
+        if (layout.screenshotCloseRect.contains(x, y) || !layout.screenshotModalRect.contains(x, y)) {
+            st.screenshotModalOpen = false;
+        }
+        return cmd;
+    }
+
     if (st.qrModalOpen) {
         if (!layout.qrPrevStoreRect.empty() && layout.qrPrevStoreRect.contains(x, y)) {
             GameDetailCycleStore(st, -1);
@@ -683,18 +976,30 @@ GameDetailCommand GameDetailHandleClick(GameDetailState& st,
     }
 
     if (layout.primaryBtnRect.contains(x, y)) {
+        st.focusRow = 0;
         st.selectedAction = 0;
         return GameDetailActivate(st);
     }
     if (!layout.secondaryBtnRect.empty() && layout.secondaryBtnRect.contains(x, y)) {
+        st.focusRow = 0;
         st.selectedAction = 1;
         return GameDetailActivate(st);
     }
     if (layout.favBtnRect.contains(x, y)) {
+        st.focusRow = 0;
         cmd.kind = GameDetailCommandKind::ToggleFavorite;
         cmd.catalogIndex = st.catalogIndex;
         cmd.fromStore = st.fromStore;
         return cmd;
+    }
+    for (size_t i = 0; i < layout.screenshotRects.size() && i < layout.screenshotIndices.size(); ++i) {
+        if (layout.screenshotRects[i].contains(x, y)) {
+            st.focusRow = 1;
+            st.selectedScreenshot = layout.screenshotIndices[i];
+            st.screenshotModalOpen = true;
+            ClampGameDetailState(st);
+            return cmd;
+        }
     }
     return cmd;
 }

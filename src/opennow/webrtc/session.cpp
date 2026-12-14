@@ -144,7 +144,7 @@ WebRtcSession::WebRtcSession(
     else
         renderer_ = std::make_unique<SDLVideoRenderer>();
 #else
-    renderer_ = std::make_unique<DKVideoRenderer>();
+    renderer_ = std::make_unique<SDLVideoRenderer>();
 #endif
     opennow::WriteStreamStartupStage("renderer_ready");
     opennow::WriteStreamStartupStage("audio_pipeline_initializing");

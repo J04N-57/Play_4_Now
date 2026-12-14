@@ -96,6 +96,9 @@ struct GyroFilterState {
     float injected[2] = {0.0f, 0.0f};              // Desplazamiento efectivo ya inyectado [x, y]
     float mouseAccumX = 0.0f;
     float mouseAccumY = 0.0f;
+    float pauseCooldownSec = 0.0f;  // Cooldown (~120 ms) tras mover stick derecho o raton
+    float resumeRampSec = 0.0f;     // Rampa suave de reentrada (0 -> 60 ms)
+    bool resumeRamping = false;     // true mientras sube suavemente la ganancia tras pausa
     bool wasActive = false;
 
     void Reset() {
@@ -111,12 +114,16 @@ struct GyroFilterState {
         injected[0] = 0.0f; injected[1] = 0.0f;
         mouseAccumX = 0.0f;
         mouseAccumY = 0.0f;
+        pauseCooldownSec = 0.0f;
+        resumeRampSec = 0.0f;
+        resumeRamping = false;
         wasActive = false;
     }
 };
 
 struct GyroOutput {
     bool active = false;
+    bool pausedByManualInput = false;  // Pausa momentanea por movimiento de stick derecho o raton
     float outRx = 0.0f;        // Joystick derecho final [-1, 1]
     float outRy = 0.0f;        // Joystick derecho final [-1, 1]
     float gyroX = 0.0f;        // Aporte puro del giroscopio antes de sumar al pulgar
@@ -166,6 +173,8 @@ bool DetectPressedGyroButton(uint32_t orbisButtons, uint8_t l2Analog, uint8_t r2
 
 // Convierte una muestra de velocidad angular (rad/s) y acelerometro opcional (G) en stick derecho o raton.
 // `accel` puede ser nullptr (asume mando plano {0, 1, 0}).
+// Si el stick derecho supera el umbral manual o `externalMouseMoved` es true, pausa el giroscopio
+// durante ~120 ms tras cesar el movimiento y reanuda suavemente en ~60 ms para evitar saltos de camara.
 GyroOutput ProcessGyroSample(const GyroConfig& cfg,
                              GyroFilterState& state,
                              float rawVelX,
@@ -175,7 +184,8 @@ GyroOutput ProcessGyroSample(const GyroConfig& cfg,
                              bool triggerHeld,
                              float baseRx,
                              float baseRy,
-                             const float* accel = nullptr);
+                             const float* accel = nullptr,
+                             bool externalMouseMoved = false);
 
 // Utilidades de serializacion entera segura (diezmilesimas de rad/s) para settings.cfg
 int EncodeGyroBiasMrad10(float radPerSec);

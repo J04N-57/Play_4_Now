@@ -61,6 +61,8 @@ class Canvas {
     void Clear(Rgba c);
     void BlendPixel(int x, int y, Rgba c);
     void BlendPixelCoverage(int x, int y, Rgba c, uint8_t coverage);
+    void BlitAlphaMask(int dstX, int dstY, int w, int h,
+                       const uint8_t* alphaMask, int maskStride, Rgba c);
     void FillRect(Rect r, Rgba c);
     void DrawRectOutline(Rect r, int thickness, Rgba c);
 
@@ -96,9 +98,14 @@ class Canvas {
     void CopyToBgraPitch(uint8_t* dstPixels, int dstWidth, int dstHeight, int dstPitch) const;
 
   private:
+    static inline uint8_t Div255Round(uint32_t t) {
+        const uint32_t u = t + 128u;
+        return static_cast<uint8_t>((u + (u >> 8)) >> 8);
+    }
+
     static inline uint8_t BlendChan(uint8_t src, uint8_t dst, uint8_t alpha) {
-        return static_cast<uint8_t>(
-            (static_cast<uint32_t>(src) * alpha + static_cast<uint32_t>(dst) * (255u - alpha) + 127u) / 255u);
+        return Div255Round(static_cast<uint32_t>(src) * alpha +
+                           static_cast<uint32_t>(dst) * (255u - alpha));
     }
 
     void FillSpanOpaque(int y, int x0, int x1, Rgba c);

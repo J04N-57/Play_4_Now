@@ -30,6 +30,10 @@ constexpr uint32_t kBtnCross    = 0x4000u;
 constexpr uint32_t kBtnSquare   = 0x8000u;
 constexpr uint32_t kBtnTouchpad = 0x100000u;
 
+constexpr float kStickPauseThreshold    = 0.12f;   // Umbral del joystick derecho para pausar el giroscopio
+constexpr float kManualPauseCooldownSec = 0.120f;  // ~120 ms de espera tras soltar stick / detener raton
+constexpr float kManualResumeRampSec    = 0.060f;  // ~60 ms de rampa suave 0->1 al retomar el giroscopio
+
 struct StickCurveParams {
     float start;     // Zona muerta interna del juego (0.12 .. 0.20)
     float exponent;  // Exponente de la curva del stick del juego (1.0 .. 2.4)
@@ -113,25 +117,6 @@ void AnchorPosture(GyroFilterState& s, const float* accel) {
     s.injected[1] = 0.0f;
     s.x = 0.0f;
     s.y = 0.0f;
-}
-
-// Re-ancla la postura sin poner a cero el suavizado s.x/s.y cuando el pulgar mueve la camara (PSBox).
-void RebasePosture(GyroFilterState& s) {
-    if (!s.aimingActive) {
-        AnchorPosture(s, nullptr);
-        return;
-    }
-    const float n = sqrtf(s.up[0] * s.up[0] + s.up[1] * s.up[1] + s.up[2] * s.up[2]);
-    if (s.upInitialized && n > 1e-3f) {
-        for (int i = 0; i < 3; ++i) s.baseUp[i] = s.up[i] / n;
-        s.baseUpInitialized = true;
-    }
-    s.softQuat[0] = s.softQuat[1] = s.softQuat[2] = 0.0f;
-    s.softQuat[3] = 1.0f;
-    s.targetAngle[0] = 0.0f;
-    s.targetAngle[1] = 0.0f;
-    s.injected[0] = 0.0f;
-    s.injected[1] = 0.0f;
 }
 
 }  // namespace
@@ -248,7 +233,8 @@ GyroOutput ProcessGyroSample(const GyroConfig& cfg,
                              bool triggerHeld,
                              float baseRx,
                              float baseRy,
-                             const float* accel) {
+                             const float* accel,
+                             bool externalMouseMoved) {
     GyroOutput out{};
     out.outRx = std::clamp(baseRx, -1.0f, 1.0f);
     out.outRy = std::clamp(baseRy, -1.0f, 1.0f);
@@ -284,8 +270,8 @@ GyroOutput ProcessGyroSample(const GyroConfig& cfg,
     }
 
     if (!cfg.enabled || !triggerHeld) {
-        if (state.wasActive || state.aimingActive) {
-            // Resetear postura pero conservar `up` ya convergido por gravedad
+        if (state.wasActive || state.aimingActive || state.pauseCooldownSec > 0.0f || state.resumeRamping) {
+            // Resetear postura y pausa, pero conservar `up` ya convergido por gravedad
             state.aimingActive = false;
             state.wasActive = false;
             state.x = 0.0f;
@@ -296,8 +282,56 @@ GyroOutput ProcessGyroSample(const GyroConfig& cfg,
             state.injected[0] = state.injected[1] = 0.0f;
             state.mouseAccumX = 0.0f;
             state.mouseAccumY = 0.0f;
+            state.pauseCooldownSec = 0.0f;
+            state.resumeRampSec = 0.0f;
+            state.resumeRamping = false;
         }
         return out;
+    }
+
+    // Pausa momentanea al mover el joystick derecho o un raton externo (USB / touchpad).
+    // Evita el doble salto de zona muerta y las peleas de camara entre pulgar/raton y giroscopio.
+    const bool manualStickMoving = (hypotf(baseRx, baseRy) > kStickPauseThreshold);
+    if (manualStickMoving || externalMouseMoved) {
+        state.pauseCooldownSec = kManualPauseCooldownSec;
+        state.resumeRampSec = 0.0f;
+        state.resumeRamping = true;
+        state.wasActive = true;
+        AnchorPosture(state, accel);
+        state.x = 0.0f;
+        state.y = 0.0f;
+        state.mouseAccumX = 0.0f;
+        state.mouseAccumY = 0.0f;
+        out.active = false;
+        out.pausedByManualInput = true;
+        return out;
+    }
+    if (state.pauseCooldownSec > 0.0f) {
+        state.pauseCooldownSec = std::max<float>(0.0f, state.pauseCooldownSec - dt);
+        state.wasActive = true;
+        // Re-anclar continuamente durante el cooldown para que al reanudar no haya error acumulado
+        AnchorPosture(state, accel);
+        state.x = 0.0f;
+        state.y = 0.0f;
+        state.mouseAccumX = 0.0f;
+        state.mouseAccumY = 0.0f;
+        out.active = false;
+        out.pausedByManualInput = true;
+        return out;
+    }
+
+    // Ganancia de reentrada suave (smoothstep C1 de 0 -> 1 en ~60 ms tras finalizar el cooldown)
+    float resumeGain = 1.0f;
+    if (state.resumeRamping) {
+        state.resumeRampSec += dt;
+        if (state.resumeRampSec >= kManualResumeRampSec) {
+            state.resumeRampSec = kManualResumeRampSec;
+            state.resumeRamping = false;
+            resumeGain = 1.0f;
+        } else {
+            const float u = std::clamp(state.resumeRampSec / kManualResumeRampSec, 0.0f, 1.0f);
+            resumeGain = u * u * (3.0f - 2.0f * u);
+        }
     }
 
     out.active = true;
@@ -346,8 +380,8 @@ GyroOutput ProcessGyroSample(const GyroConfig& cfg,
     if (cfg.outputMode == GyroOutputMode::Mouse) {
         const float cleanYaw = SmoothDeadband(yaw);
         const float cleanPitch = SmoothDeadband(pitchRate);
-        const float targetX = -cleanYaw * sensScale * kYawScale;
-        const float targetY = (invertY ? cleanPitch : -cleanPitch) * sensScale * kPitchScale;
+        const float targetX = -cleanYaw * sensScale * kYawScale * resumeGain;
+        const float targetY = (invertY ? cleanPitch : -cleanPitch) * sensScale * kPitchScale * resumeGain;
 
         const float ease = 1.0f - expf(-dt / 0.0040f);
         state.x += (targetX - state.x) * ease;
@@ -370,20 +404,17 @@ GyroOutput ProcessGyroSample(const GyroConfig& cfg,
     // -------------------------------------------------------------------------
     if (!state.aimingActive) {
         AnchorPosture(state, accel);
-    } else if (hypotf(baseRx, baseRy) > 0.10f) {
-        // El pulgar esta girando la camara: re-anclar postura sin borrar el suavizado
-        RebasePosture(state);
     }
 
     const float baseScale = 0.80f * sensScale;
-    const float tx_ff = (fabsf(yaw) < kNoiseMin) ? 0.0f : (-yaw * baseScale * kYawScale);
-    const float ty_ff = (fabsf(pitchRate) < kNoiseMin) ? 0.0f : (-pitchRate * baseScale * kPitchScale);
+    const float tx_ff = (fabsf(yaw) < kNoiseMin) ? 0.0f : (-yaw * baseScale * kYawScale * resumeGain);
+    const float ty_ff = (fabsf(pitchRate) < kNoiseMin) ? 0.0f : (-pitchRate * baseScale * kPitchScale * resumeGain);
 
-    // Integracion SO(3) en software con smoothstep C1 sobre velocidad angular calibrada
+    // Integracion SO(3) en software con smoothstep C1 y ganancia de reentrada suave
     const float wg[3] = {
-        SmoothDeadband(w[0]),
-        SmoothDeadband(w[1]),
-        SmoothDeadband(w[2]),
+        SmoothDeadband(w[0]) * resumeGain,
+        SmoothDeadband(w[1]) * resumeGain,
+        SmoothDeadband(w[2]) * resumeGain,
     };
     const float wMag = sqrtf(wg[0] * wg[0] + wg[1] * wg[1] + wg[2] * wg[2]);
     const float dPhi = wMag * dt;

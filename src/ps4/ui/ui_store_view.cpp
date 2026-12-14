@@ -852,9 +852,8 @@ StoreLayout DrawStoreView(Canvas& canvas,
             const int cIdx = slot % kStoreGridCols;
             const int baseX = marginX + cIdx * (cardW + gapX);
             const int baseY = gridTop + rIdx * (rowH + gapY);
-            const int exX = isFocused ? sx(6) : 0;
-            const int exY = isFocused ? sy(5) : 0;
-            const Rect r{baseX - exX, baseY - exY, cardW + exX * 2, cardH + exY * 2};
+            // Tamano fijo (cardW x cardH) tambien al enfocar para mantener ruta rapida 1:1 memcpy en BlitImageCover.
+            const Rect r{baseX, baseY, cardW, cardH};
             layout.visibleCardRects[static_cast<size_t>(slot)] = r;
             layout.visibleCardIndices[static_cast<size_t>(slot)] = gameIdx;
 
@@ -1026,7 +1025,7 @@ StoreLayout DrawStoreView(Canvas& canvas,
         {PadGlyph::L1, "Tabs"},
         {PadGlyph::Options, "Profile"},
     };
-    const std::string rightVer = "Play 4 Now — TIENDA v" + (st.appVersion.empty() ? std::string("1.27") : st.appVersion);
+    const std::string rightVer = "Play 4 Now — TIENDA v" + (st.appVersion.empty() ? std::string("1.28") : st.appVersion);
     DrawFooterHints(canvas, font, layout.footerRect, en ? hintsEn : hintsEs, 5, rightVer.c_str());
 
     if (st.profileMenuOpen) {

@@ -4,6 +4,22 @@ Todos los cambios relevantes de **Play 4 Now** desde la publicación inicial en 
 
 ---
 
+## [v1.27.1] — 2026-12-05
+
+Actualización de mantenimiento e higiene arquitectónica (poda completa Nivel 2 sin cambios funcionales de comportamiento en partida).
+
+### Mejoras de apuntado por giroscopio y limpieza de compilación
+* **Pausa momentánea del giroscopio al mover stick derecho o ratón:** `src/ps4/gyro_aim.{hpp,cpp}` y `src/ps4/main.cpp` pausan automáticamente el giroscopio cuando el joystick derecho supera el umbral manual (`> 0,12`) o cuando se mueve un ratón USB / panel táctil en modo ratón, re-anclando la postura continuamente, esperando un *cooldown* de **~120 ms** al soltar y retomando con una rampa suave *smoothstep* de **~60 ms** para eliminar por completo los saltos de cámara.
+* **Compilación limpia sin advertencias (`-Wnull-character`):** corregidos los 2 literales `'\0'` en `splitStoresField()` de `src/ps4/main.cpp`.
+
+### Limpieza de repositorio y código muerto
+* **Poda de `src/ps4/main.cpp` (~1837 líneas retiradas en Parte 3, más 94 líneas en Parte 2):** eliminado el bloque inalcanzable del motor gráfico SDL antiguo en `draw()`, las primitivas heredadas (`fill`, `fillAlpha`, `outline`, `drawLoadingBeam`, `textAlpha`, `qrCard`, `panel`, `updatePageTransition`), la lógica de pantallas retiradas (`adjust`, `drawAccountBadge`, `activateStreamMenu`, `consumeDisclaimerEvent`, `betaDisclaimerVisible`), los cargadores antiguos de portadas/QR (`loadCatalogCover`, `maintainCatalogCover`, `qrImages`, `freeQrTextures`), el estado obsoleto `catalogVisible[]` / `g_p4nLibraryRecentGames`, y reducida `translateUi()` a los 4 textos reales del respaldo SDL de error de stream.
+* **Retirada de `ui_search_view.{hpp,cpp}`:** eliminada de `main.cpp`, `build-ps4.ps1`, `run-host-tests.ps1`, `audit-navigation.ps1` y `tests/ui_canvas_test.cpp` (la búsqueda vive integrada en `ui_store_view`).
+* **Higiene de `src/opennow/` y respaldos (162 archivos retirados):** eliminados 67 respaldos temporales (`.pre*` y `src/ps4/main.txt`) y 95 archivos exclusivos de Nintendo Switch / Borealis / Deko3D / OpenGL que PS4 nunca compila, manteniendo intactos los 46 módulos activos de PS4 (`PS4VideoOutRenderer`, `PS4PigletVideoRenderer`, `videodec1/2_probe` y cabeceras compartidas).
+* **Auditorías modernizadas:** actualizados `audit-build.ps1`, `audit-settings-layout.ps1` (validación directa de los 5 bloques y 22 ajustes de `ui_settings_view`), `audit-translations.ps1` (cobertura ES/EN de las 11 vistas modulares) y `audit-navigation.ps1`.
+
+---
+
 ## [v1.27] — 2026-12-03
 
 Versión mayor consolidada que reúne todas las mejoras de streaming, micrófono nativo, teclado virtual propio, giroscopio DualShock 4 y rediseño integral de interfaz desarrolladas entre `v1.25` y `v1.26.12` (paquete `IV0000-JOAN00001_00-PLAY4NOWPS400001.pkg`, `param.sfo` `01.27`).

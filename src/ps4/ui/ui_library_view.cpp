@@ -328,7 +328,7 @@ LibraryLayout DrawLibraryView(Canvas& canvas,
         const auto& focusedGame = allGames[static_cast<size_t>(fIdx)];
         const std::string& heroUrl = !focusedGame.heroImageUrl.empty() ? focusedGame.heroImageUrl : focusedGame.imageUrl;
         if (!heroUrl.empty()) {
-            dynBg = imageCache->RequestHeroDebounced(heroUrl, nowMs, 140);
+            dynBg = imageCache->RequestHeroDebounced(heroUrl, nowMs, 220);
             if (!dynBg && !focusedGame.imageUrl.empty()) {
                 dynBg = imageCache->RequestCover(focusedGame.imageUrl, false);
             }
@@ -527,7 +527,7 @@ LibraryLayout DrawLibraryView(Canvas& canvas,
         {PadGlyph::L1, "Tabs"},
         {PadGlyph::Options, "Profile"},
     };
-    const std::string rightVer = "Play 4 Now — BIBLIOTECA v" + (st.appVersion.empty() ? std::string("1.27") : st.appVersion);
+    const std::string rightVer = "Play 4 Now — BIBLIOTECA v" + (st.appVersion.empty() ? std::string("1.28") : st.appVersion);
     DrawFooterHints(canvas, font, layout.footerRect, en ? hintsEn : hintsEs, 4, rightVer.c_str());
 
     if (st.profileMenuOpen) {

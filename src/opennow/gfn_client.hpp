@@ -34,6 +34,9 @@ class GfnClient
     CatalogPage FetchCatalogPage(
         AuthSession& session, const std::string& search_query,
         const std::string& cursor, const std::string& vpc_id) const;
+    std::optional<GameDetailMetadata> FetchGameDetail(
+        AuthSession& session, const std::string& title,
+        const std::string& launch_app_id = {}) const;
     std::vector<GameInfo> FetchLibraryGames(AuthSession& session) const;
     std::vector<StreamRegion> FetchStreamRegions(AuthSession& session) const;
     std::vector<StreamRegion> MeasureStreamRegionLatencies(

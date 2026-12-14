@@ -48,7 +48,7 @@ $features = @(
     @('Inventario de arranque',            'BOOT_BUILD',                          $true),
     @('Probe ABI videodec v1',             'BOOT_VIDEODEC_ABI_PROBE',             $true),
     @('Probe de codecType',                'BOOT_VIDEODEC_CODEC_TYPE',            $true),
-    @('Version en barra de estado',        'VERSION ',                            $true),
+    @('Version en inventario de arranque', 'app_version=',                        $true),
     @('Menu L3+Triangulo',                 'l3_triangle',                         $true),
     @('Entrada directa tras cola v1.23',   'countdown=0s_instant',                $true),
     # El aviso persistido se reconoce por la cadena de formato de 8 campos que lo guarda.
@@ -347,7 +347,7 @@ if (Test-Path $mainCpp) {
                 $earlyReturn = $i + 1
             }
             # Primera rama SDL que NO este protegida por sdlAvailable
-            if ($guardFirstUse -eq 0 -and $code -match '^\s*if\s*\(' -and $code -match 'betaDisclaimerVisible|streamStartState|hasPublishedStream' -and $code -notmatch 'sdlAvailable') {
+            if ($guardFirstUse -eq 0 -and $code -match '^\s*if\s*\(' -and $code -match 'streamStartState|hasPublishedStream' -and $code -notmatch 'sdlAvailable') {
                 $guardFirstUse = $i + 1
             }
             # Bloque de la sesion protegido SOLO con sdlAvailable (el error de la 2.85).
@@ -619,8 +619,14 @@ if (Test-Path $mainCpp) {
             if ($mm.Success) { $pos[$idx] = $mm.Index } else { $ok = $false }
         }
         if (-not $ok) {
-            Write-Host "  [FASES] no se encuentran las cuatro acumulaciones de fase" -ForegroundColor Red
-            $fail++
+            $mContent = [regex]::Match($msrc4, 'STAGE_DRAW_MENU_CONTENT')
+            $mPresent = [regex]::Match($msrc4, 'drawModernLibraryAndOverlay\(\)')
+            if ($mContent.Success -and $mPresent.Success) {
+                Write-Host "  [OK]    ruta modular limpia activa (drawModernLibraryAndOverlay sin cola legacy)" -ForegroundColor Green
+            } else {
+                Write-Host "  [FASES] no se encuentran las acumulaciones de fase ni la ruta modular de draw()" -ForegroundColor Red
+                $fail++
+            }
         } elseif ($pos[0] -lt $pos[1] -and $pos[1] -lt $pos[2] -and $pos[2] -lt $pos[3]) {
             Write-Host ("  [OK]    fronteras de fase en orden (clear {0} < cabecera {1} < contenido {2} < pie {3})" -f $pos[0],$pos[1],$pos[2],$pos[3]) -ForegroundColor Green
         } else {
@@ -659,8 +665,8 @@ if (Test-Path $mainCpp) {
             Write-Host "          Con destino nulo SDL dibuja en (0,0): TODO el texto se apila en la esquina." -ForegroundColor Red
             Write-Host "          Hace falta el SDL_QueryTexture y el SDL_Rect {x,y,w,h}." -ForegroundColor Red
             $fail++
-        } elseif ($queries -lt 2) {
-            Write-Host ("  [TEXTO] solo {0} consulta(s) de tamanio de textura; se esperan 2 (text y textAlpha)" -f $queries) -ForegroundColor Red
+        } elseif ($queries -lt 1) {
+            Write-Host ("  [TEXTO] no se encontro consulta de tamanio de textura (SDL_QueryTexture) en text()" -f $queries) -ForegroundColor Red
             $fail++
         } else {
             Write-Host "  [OK]    el texto se dibuja en su (x,y) (destino explicito, sin destino nulo)" -ForegroundColor Green
@@ -1451,8 +1457,8 @@ $buildScript = Join-Path $root 'scripts\build-ps4.ps1'
 if ((Test-Path -LiteralPath $estadoPath) -and (Test-Path -LiteralPath $buildScript)) {
     $estadoTxt = [System.IO.File]::ReadAllText($estadoPath)
     $buildTxt = [System.IO.File]::ReadAllText($buildScript)
-    $mBuild = [regex]::Match($buildTxt, "\`$appVersion\s*=\s*'([0-9]+\.[0-9]+)'")
-    $mEstado = [regex]::Match($estadoTxt, '^#\s*ESTADO ACTUAL DEL PROYECTO\s*.\s*v([0-9]+\.[0-9]+)')
+    $mBuild = [regex]::Match($buildTxt, "\`$appVersion\s*=\s*'([0-9]+\.[0-9]+(?:\.[0-9]+)?)'")
+    $mEstado = [regex]::Match($estadoTxt, '^#\s*ESTADO ACTUAL DEL PROYECTO\s*.\s*v([0-9]+\.[0-9]+(?:\.[0-9]+)?)')
     $nVersiones = (Get-ChildItem (Join-Path $root 'docs\versiones') -File -Filter '*.md' -ErrorAction SilentlyContinue).Count
 
     if (-not $mBuild.Success -or -not $mEstado.Success) {

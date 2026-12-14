@@ -144,6 +144,18 @@ struct GameInfo
     std::vector<GameVariant> variants;
 };
 
+struct GameDetailMetadata
+{
+    std::string app_id;
+    std::string title;
+    std::string description;
+    std::string short_description;
+    std::string publisher;
+    std::string hero_image_url;
+    std::vector<std::string> genres;
+    std::vector<std::string> screenshot_urls;
+};
+
 struct IceServerInfo
 {
     std::string url;

@@ -14,8 +14,8 @@ $objDir = Join-Path $build 'obj'
 $nativeDist = Join-Path $root 'build\libpeer-ps4\dist'
 $gfnArchive = Join-Path $root 'build\gfn-client-ps4\libgfn_client_ps4.a'
 $peerArchive = Join-Path $root 'build\libpeer-ps4\src\libpeer.a'
-$appVersion = '1.27'  # v1.27: lanzamiento publico unificado (microfono nativo PS4, teclado virtual ES/EN, giroscopio DS4 estilo PSBox, rediseño Biblioteca 7 cols + Tienda con banner GFN + F2P + Cola limpia)
-$sfoVersion = '01.27'   # Formato estricto XX.XX exigido por PS4 param.sfo (APP_VER / VERSION) para evitar crasheo en Opciones -> Informacion
+$appVersion = '1.28'    # v1.28: fluidez UI 60 FPS (Canvas SSE2 + ruta 1:1), puente scePad stick izquierdo + auto-repeticion + L1/R1, y Ficha de Detalle con descripcion oficial GFN + tira de capturas + Lightbox
+$sfoVersion = '01.28'   # Formato estricto XX.XX exigido por PS4 param.sfo (APP_VER / VERSION) para evitar crasheo en Opciones -> Informacion
 if ($sfoVersion -notmatch '^\d{2}\.\d{2}$') { throw "Invalid PS4 SFO version: $sfoVersion (esperado formato XX.XX, p. ej. 01.26)" }
 $titleId = 'JOAN00001'
 $contentId = 'IV0000-JOAN00001_00-PLAY4NOWPS400001'
@@ -101,7 +101,7 @@ $compileArgs = @(
 )
 Invoke-Checked $clang $compileArgs
 # Modulos de la nueva interfaz modular (Fase 1, v1.18: motor grafico PSBox en RAM + barra superior + stb_image).
-$uiSources = @('ui_canvas.cpp','ui_font.cpp','ui_pad_icons.cpp','ui_topbar.cpp','ui_image_decode.cpp','ui_image_cache.cpp','ui_profile_menu.cpp','ui_library_view.cpp','ui_store_view.cpp','ui_search_view.cpp','ui_settings_view.cpp','ui_stream_menu.cpp','ui_launch_overlay.cpp','ui_about_view.cpp','ui_account_view.cpp','ui_game_detail_view.cpp','ui_stats_hud.cpp','ui_virtual_keyboard.cpp')
+$uiSources = @('ui_canvas.cpp','ui_font.cpp','ui_pad_icons.cpp','ui_topbar.cpp','ui_image_decode.cpp','ui_image_cache.cpp','ui_profile_menu.cpp','ui_library_view.cpp','ui_store_view.cpp','ui_settings_view.cpp','ui_stream_menu.cpp','ui_launch_overlay.cpp','ui_about_view.cpp','ui_account_view.cpp','ui_game_detail_view.cpp','ui_stats_hud.cpp','ui_virtual_keyboard.cpp')
 foreach ($uiFile in $uiSources) {
     $uiSrc = Join-Path $root ('src\ps4\ui\' + $uiFile)
     $uiObj = Join-Path $objDir ([System.IO.Path]::GetFileNameWithoutExtension($uiFile) + '.o')
@@ -156,7 +156,7 @@ $ldArgs = @(
     (Join-Path $objDir 'main.o'),
     (Join-Path $objDir 'ui_canvas.o'),(Join-Path $objDir 'ui_font.o'),(Join-Path $objDir 'ui_pad_icons.o'),
     (Join-Path $objDir 'ui_topbar.o'),(Join-Path $objDir 'ui_image_decode.o'),
-    (Join-Path $objDir 'ui_image_cache.o'),(Join-Path $objDir 'ui_profile_menu.o'),(Join-Path $objDir 'ui_library_view.o'),(Join-Path $objDir 'ui_store_view.o'),(Join-Path $objDir 'ui_search_view.o'),(Join-Path $objDir 'ui_settings_view.o'),(Join-Path $objDir 'ui_stream_menu.o'),(Join-Path $objDir 'ui_launch_overlay.o'),(Join-Path $objDir 'ui_about_view.o'),(Join-Path $objDir 'ui_account_view.o'),(Join-Path $objDir 'ui_game_detail_view.o'),(Join-Path $objDir 'ui_stats_hud.o'),(Join-Path $objDir 'ui_virtual_keyboard.o'),(Join-Path $objDir 'gyro_aim.o'),
+    (Join-Path $objDir 'ui_image_cache.o'),(Join-Path $objDir 'ui_profile_menu.o'),(Join-Path $objDir 'ui_library_view.o'),(Join-Path $objDir 'ui_store_view.o'),(Join-Path $objDir 'ui_settings_view.o'),(Join-Path $objDir 'ui_stream_menu.o'),(Join-Path $objDir 'ui_launch_overlay.o'),(Join-Path $objDir 'ui_about_view.o'),(Join-Path $objDir 'ui_account_view.o'),(Join-Path $objDir 'ui_game_detail_view.o'),(Join-Path $objDir 'ui_stats_hud.o'),(Join-Path $objDir 'ui_virtual_keyboard.o'),(Join-Path $objDir 'gyro_aim.o'),
     (Join-Path $objDir 'qrcodegen.o'),(Join-Path $objDir 'cJSON.o'),
     (Join-Path $objDir 'videodec_abi_check.o'),(Join-Path $objDir 'ps4_runtime_abi.o'),
     '--start-group',$gfnArchive,$peerArchive,
