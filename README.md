@@ -31,7 +31,7 @@ It is not a browser or a web wrapper: it natively implements QR code login, loca
 
 ### Installation & Updating on PS4
 
-1. Download **`IV0000-JOAN00001_00-PLAY4NOWPS400001.pkg`** from the [Releases](../../releases) page.
+1. Download **`PLAY4NOWPS400001_1.28.pkg`** from the [Releases](../../releases) page.
 2. Copy it to an exFAT USB drive and install it from **GoldHEN → Debug Settings → Package Installer** (or via FTP/RPI).
 3. If updating from an earlier version with Title ID **`JOAN00001`** (`v1.24+`), install the `.pkg` directly over the existing one: your signed-in session, settings, favorites, and claimed Free-to-Play games in `/data/p4ncloud/` are preserved.
 
@@ -168,7 +168,7 @@ No es un navegador ni un envoltorio web: implementa de forma nativa el inicio de
 
 ### Instalación y actualización en PS4
 
-1. Descarga **`IV0000-JOAN00001_00-PLAY4NOWPS400001.pkg`** desde la sección [Releases](../../releases).
+1. Descarga **`PLAY4NOWPS400001_1.28.pkg`** desde la sección [Releases](../../releases).
 2. Cópialo a un USB en formato exFAT y ejecútalo desde **GoldHEN → Debug Settings → Package Installer** (o vía FTP/RPI).
 3. Si actualizas desde una versión anterior con Title ID **`JOAN00001`** (`v1.24+`), instala el `.pkg` directamente encima: tu sesión iniciada, ajustes, favoritos y juegos Free-to-Play reclamados en `/data/p4ncloud/` se conservan intactos.
 
