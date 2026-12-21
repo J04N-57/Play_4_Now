@@ -39,7 +39,15 @@ struct LibraryGameItem {
     std::string lastPlayed;
     bool favorite = false;
     uint8_t supportedControls = 0;  // Bitmask real GFN: kUiControlGamepad | kUiControlKeyboardMouse
+    std::string minTier;
 };
+
+// Nivel de suscripcion GFN: 0 = Gratis/desconocido, 1 = Performance/Priority/Founders, 2 = Ultimate
+int MembershipTierRank(const std::string& tierLabel);
+// Texto de insignia para portada ("PERFORMANCE" / "ULTIMATE") o "" si no exige plan de pago
+const char* RequiredTierBadgeText(const std::string& minTierLabel);
+// true si el juego exige un plan superior al actual del usuario
+bool GameRequiresTierUpgrade(const std::string& minTierLabel, const std::string& userTier);
 
 struct LibraryViewState {
     int language = 0;

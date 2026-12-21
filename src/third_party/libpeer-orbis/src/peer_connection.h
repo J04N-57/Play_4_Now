@@ -161,6 +161,7 @@ int peer_connection_send_video(PeerConnection* pc, const uint8_t* packet, size_t
 int peer_connection_request_video_keyframe(PeerConnection* pc);
 int peer_connection_send_remb(PeerConnection* pc, uint32_t media_ssrc, uint32_t bitrate_bps);
 uint32_t peer_connection_remote_video_ssrc(PeerConnection* pc);
+void peer_connection_set_twcc_ext_id(PeerConnection* pc, uint8_t ext_id);
 
 void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp, SdpType sdp_type);
 

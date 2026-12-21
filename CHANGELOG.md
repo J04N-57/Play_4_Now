@@ -1,6 +1,26 @@
 # Historial de cambios (Changelog) — Play 4 Now
 
-Todos los cambios relevantes de **Play 4 Now** desde la publicación inicial en GitHub (`v1.24.1`) hasta **`v1.28`**.
+Todos los cambios relevantes de **Play 4 Now** desde la publicación inicial en GitHub (`v1.24.1`) hasta **`v1.29`**.
+
+---
+
+## [v1.29] — 2026-12-21
+
+Actualización centrada en el soporte **RTCP TWCC (`transport-cc`)**, la recuperación automática por keyframe (`PLI`) ante pérdida RTP, el escalado proporcional de bitrate **15–45 Mbps**, las insignias y bloqueo por plan (**`PREMIUM`** / **`ULTIMATE`**), el banner ampliado en Tienda y el menú lateral independiente de la pérdida de paquetes (`IV0000-JOAN00001_00-PLAY4NOWPS400001.pkg`, `param.sfo` `01.29`).
+
+### Red, vídeo y estabilidad en streaming
+* **Soporte RTCP TWCC (`transport-cc`) en `libpeer-orbis`:** añadida medición de llegada en microsegundos (`ports_get_monotonic_time_us`), extracción de cabecera de extensión RTP 1-byte (`0xBEDE`) y 2-byte (`0x1000`) (`rtcp_extract_twcc_seq`), ventana de seguimiento de 128 paquetes (`rtcp_twcc_record`) y generación de feedback RTCP `PT=205 / FMT=15` (`rtcp_get_twcc_feedback`).
+* **Envío periódico cifrado DTLS-SRTP:** `peer_connection_set_twcc_ext_id` y `peer_connection_maybe_send_video_twcc` envían feedback cada **50 ms** (o al acumular 64 paquetes / salto de ventana).
+* **Negociación WebRTC y NVST SDP:** `negotiation.cpp` detecta `a=extmap:<id> ...transport-wide-cc-extensions` en `m=video` y añade `a=rtcp-fb:<pt> transport-cc` + `a=extmap:<id>` en la respuesta; `nvst_sdp.cpp` reactiva `a=bwe.useOwdCongestionControl:1`.
+* **Recuperación automática `PLI` ante pérdida RTP:** `maybe_recover_rtp_damage()` en `media.cpp` ahora llama a `request_keyframe("rtp_damage")` (con *cooldown* de `2 s`) para evitar acumulación de corrupción visual/pantalla verde-amarilla en `Videodec2`.
+* **Escalado proporcional de bitrate `15–45 Mbps`:** escalones `15, 20, 25, 30, 35, 40 y 45 Mbps` en `src/ps4/main.cpp` y fórmulas proporcionales sin topes fijos en `nvst_sdp.cpp`.
+
+### Interfaz, Tienda, planes y menú lateral
+* **Insignias y bloqueo por plan (`PREMIUM` / `ULTIMATE`):** mapeo de `minimumMembershipTierLabel` (incluyendo `"Premium"`) y `UNPLAYABLE_DUE_TO_UPGRADE` en `catalog.cpp` (con renovación de cachés `v9`/`v7` y consulta en `FetchGameDetail`), insignias en portadas de Biblioteca/Tienda y bloqueo de cola en Ficha de Detalle y `startGameByCatalogIndex()`.
+* **Banner de Tienda ampliado:** altura incrementada a `sy(480)` con degradado continuo, 1 sola fila visible debajo (al bajar vuelve a 3 filas) y mejor selección evitando el orden numérico/alfabético inicial.
+* **Menú lateral independiente de la pérdida de paquetes:** añadido `PS4VideoOutRenderer::RefreshMenuOverlayIfStalled()` para presentar el menú aunque no lleguen frames nuevos de vídeo.
+* **Limpieza de atajos en menú lateral:** retirados los 3 atajos sin efecto (*Teclado Steam*, *Botón Guía* y *Modo Ubisoft Connect `Alt+F2`*); quedan **Overlay de Steam (`Shift+Tab`)** y **Overlay Ubisoft Connect (`Shift+F2`)**.
+* **Escáner de actualizaciones de GitHub mejorado:** comparación semántica (`IsNewerReleaseTag`), `updateStateMutex` y refresco inmediato (`markP4nUiDirty`), en modo solo escaneo.
 
 ---
 

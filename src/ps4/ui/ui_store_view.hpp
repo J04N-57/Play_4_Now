@@ -93,6 +93,7 @@ struct StoreGameItem {
     bool isNewRelease = false;
     uint8_t supportedControls = 0;  // Bitmask real GFN: kUiControlGamepad | kUiControlKeyboardMouse
     uint32_t genreMask = 0;
+    std::string minTier;
 };
 
 struct StoreViewState {

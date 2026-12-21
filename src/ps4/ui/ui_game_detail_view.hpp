@@ -52,6 +52,7 @@ struct GameDetailState {
     bool justClaimed = false;
     bool metadataLoading = false;
     uint8_t supportedControls = 0;
+    std::string minTier;
 
     int focusRow = 0;            // 0 = botones principales, 1 = tira de capturas
     int selectedAction = 0;

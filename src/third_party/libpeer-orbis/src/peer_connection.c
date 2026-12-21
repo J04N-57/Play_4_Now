@@ -64,6 +64,7 @@ struct PeerConnection {
   uint32_t video_nack_tokens;
   uint32_t video_nack_token_ms;
   RtcpReceiverStats video_receiver_stats;
+  RtcpTwccState video_twcc;
 
   int dtls_handshake_attempts;
   uint32_t dtls_handshake_started_ms;
@@ -505,6 +506,26 @@ static void peer_connection_maybe_send_receiver_report(PeerConnection* pc) {
   rtcp_receiver_report_sent(&pc->video_receiver_stats, now_ms, success);
 }
 
+static void peer_connection_maybe_send_video_twcc(PeerConnection* pc, int force) {
+  if (!pc || pc->video_twcc.ext_id == 0 ||
+      pc->state != PEER_CONNECTION_COMPLETED || pc->remote_vssrc == 0)
+    return;
+  const uint16_t pending = rtcp_twcc_pending_count(&pc->video_twcc);
+  if (pending == 0)
+    return;
+  const uint32_t now_ms = ports_get_monotonic_time();
+  if (!force && pending < 64 &&
+      (uint32_t)(now_ms - pc->video_twcc.last_flush_ms) < RTCP_TWCC_FLUSH_INTERVAL_MS)
+    return;
+
+  uint8_t twcc_buf[512];
+  int size = rtcp_get_twcc_feedback(twcc_buf, (int)sizeof(twcc_buf) - 32,
+                                    pc->vrtp_encoder.ssrc, pc->remote_vssrc, &pc->video_twcc);
+  if (size > 0 && dtls_srtp_encrypt_rctp_packet(&pc->dtls_srtp, twcc_buf, &size) == 0)
+    (void)agent_send(&pc->agent, twcc_buf, size);
+  pc->video_twcc.last_flush_ms = now_ms;
+}
+
 const char* peer_connection_state_to_string(PeerConnectionState state) {
   switch (state) {
     case PEER_CONNECTION_NEW:
@@ -905,6 +926,18 @@ int peer_connection_loop(PeerConnection* pc) {
             }
             rtcp_receiver_record_rtp(&pc->video_receiver_stats,
                                      pc->agent_buf, pc->agent_ret, ports_get_monotonic_time());
+            if (pc->video_twcc.ext_id > 0) {
+              uint16_t twcc_seq = 0;
+              if (rtcp_extract_twcc_seq(pc->agent_buf, (size_t)pc->agent_ret,
+                                        pc->video_twcc.ext_id, &twcc_seq)) {
+                if (pc->video_twcc.has_pending &&
+                    (int16_t)(twcc_seq - pc->video_twcc.base_seq) >= RTCP_TWCC_WINDOW) {
+                  peer_connection_maybe_send_video_twcc(pc, 1);
+                }
+                rtcp_twcc_record(&pc->video_twcc, twcc_seq, ports_get_monotonic_time_us());
+                peer_connection_maybe_send_video_twcc(pc, 0);
+              }
+            }
             rtp_decoder_decode(&pc->vrtp_decoder, pc->agent_buf, pc->agent_ret);
             peer_connection_maybe_send_video_nacks(pc);
             if (pc->completed_rtp_packets % 6000 == 0) {
@@ -951,6 +984,7 @@ int peer_connection_loop(PeerConnection* pc) {
       rtp_decoder_poll(&pc->vrtp_decoder);
       peer_connection_maybe_send_video_nacks(pc);
       peer_connection_maybe_send_receiver_report(pc);
+      peer_connection_maybe_send_video_twcc(pc, 0);
 
       break;
     case PEER_CONNECTION_FAILED:
@@ -1216,6 +1250,12 @@ static int peer_connection_send_rtcp_nack(PeerConnection* pc, uint32_t ssrc,
 // Se envia por el MISMO camino que el NACK (DTLS-SRTP cifrado + agente ICE), que ya esta probado.
 uint32_t peer_connection_remote_video_ssrc(PeerConnection* pc) {
   return pc ? pc->remote_vssrc : 0;
+}
+void peer_connection_set_twcc_ext_id(PeerConnection* pc, uint8_t ext_id) {
+  if (!pc)
+    return;
+  memset(&pc->video_twcc, 0, sizeof(pc->video_twcc));
+  pc->video_twcc.ext_id = ext_id;
 }
 int peer_connection_send_remb(PeerConnection* pc, uint32_t media_ssrc,
                               uint32_t bitrate_bps) {

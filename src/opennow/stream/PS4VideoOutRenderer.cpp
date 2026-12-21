@@ -63,6 +63,8 @@ static void* s_framebuffers[kNumBuffers] = {};
 static int s_current_buffer_idx = 0;
 static int s_last_flip_idx = -1;
 static int s_prev_flip_idx = -1;
+static uint64_t s_last_present_ms = 0;
+static std::atomic<bool> s_menu_overlay_dirty{false};
 static uint32_t s_consecutive_flip_fails = 0;
 static uint32_t s_presented_frames = 0;
 static uint32_t s_dropped_frames = 0;
@@ -501,6 +503,7 @@ void PS4VideoOutRenderer::SetInGameMenuActive(bool active) {
     s_in_game_menu_active.store(active, std::memory_order_release);
     s_menu_draw_count = 0;
     ++s_menu_bitmap_serial; // Reopening the menu must always re-apply the overlay.
+    s_menu_overlay_dirty.store(true, std::memory_order_release);
 #endif
 }
 
@@ -517,6 +520,7 @@ void PS4VideoOutRenderer::ToggleInGameMenu() {
     const bool cur = s_in_game_menu_active.load(std::memory_order_acquire);
     s_in_game_menu_active.store(!cur, std::memory_order_release);
     s_menu_draw_count = 0;
+    s_menu_overlay_dirty.store(true, std::memory_order_release);
 #endif
 }
 
@@ -528,6 +532,7 @@ void PS4VideoOutRenderer::SetMenuOverlayBuffer(const uint8_t* bgra_pixels, int w
         s_menu_overlay_w = 0;
         s_menu_overlay_h = 0;
         s_menu_overlay_pitch = 0;
+        s_menu_overlay_dirty.store(true, std::memory_order_release);
         return;
     }
     s_menu_overlay_w = width;
@@ -537,6 +542,7 @@ void PS4VideoOutRenderer::SetMenuOverlayBuffer(const uint8_t* bgra_pixels, int w
     s_menu_overlay_pixels.resize(total_bytes);
     std::memcpy(s_menu_overlay_pixels.data(), bgra_pixels, total_bytes);
     ++s_menu_bitmap_serial;
+    s_menu_overlay_dirty.store(true, std::memory_order_release);
 #endif
 }
 
@@ -545,9 +551,49 @@ void PS4VideoOutRenderer::SetMenuOverlayPosition(int offset_x, int offset_y) {
     s_menu_overlay_pos_x = offset_x;
     s_menu_overlay_pos_y = offset_y;
     ++s_menu_bitmap_serial;
+    s_menu_overlay_dirty.store(true, std::memory_order_release);
 #else
     (void)offset_x;
     (void)offset_y;
+#endif
+}
+
+bool PS4VideoOutRenderer::RefreshMenuOverlayIfStalled(uint64_t stall_ms) {
+#ifdef __ORBIS__
+    if (!s_menu_overlay_dirty.load(std::memory_order_acquire) ||
+        s_shutting_down.load(std::memory_order_acquire) ||
+        s_video_handle <= 0 || s_last_flip_idx < 0 || s_last_flip_idx >= kNumBuffers) {
+        return false;
+    }
+    const uint64_t t_ms = now_ms();
+    if (s_last_present_ms != 0 && (t_ms - s_last_present_ms) < stall_ms) {
+        return false;
+    }
+    const int target_idx = PickFreeBuffer();
+    if (target_idx < 0 || target_idx >= kNumBuffers || !s_framebuffers[target_idx] ||
+        !s_framebuffers[s_last_flip_idx]) {
+        return false;
+    }
+    uint8_t* dst = static_cast<uint8_t*>(s_framebuffers[target_idx]);
+    if (target_idx != s_last_flip_idx) {
+        std::memcpy(dst, s_framebuffers[s_last_flip_idx], static_cast<size_t>(s_pitch) * static_cast<size_t>(s_height));
+    }
+    if (s_in_game_menu_active.load(std::memory_order_acquire)) {
+        BlitInGameMenuOverlay(dst, static_cast<int>(s_pitch), s_width, s_height);
+    }
+    _mm_sfence();
+    const int rc = sceVideoOutSubmitFlip(s_video_handle, target_idx, 1 /* VSYNC */, NextFlipArg());
+    (void)sceGnmSubmitDone();
+    if (rc < 0) return false;
+    s_prev_flip_idx = s_last_flip_idx;
+    s_last_flip_idx = target_idx;
+    s_current_buffer_idx = target_idx;
+    s_last_present_ms = t_ms;
+    s_menu_overlay_dirty.store(false, std::memory_order_release);
+    return true;
+#else
+    (void)stall_ms;
+    return false;
 #endif
 }
 
@@ -1637,6 +1683,8 @@ bool PS4VideoOutRenderer::Present(AVFrame* frame) {
         s_consecutive_flip_fails = 0;
         s_prev_flip_idx = s_last_flip_idx;
         s_last_flip_idx = s_current_buffer_idx;
+        s_last_present_ms = now_ms();
+        s_menu_overlay_dirty.store(false, std::memory_order_release);
         s_presented_frames++;
         s_perf_frames_in_sample++;
         flip_ok = true;

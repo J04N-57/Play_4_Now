@@ -380,6 +380,212 @@ int rtcp_get_remb(uint8_t* packet, int len, uint32_t sender_ssrc, uint32_t media
 
   return 24;
 }
+
+int rtcp_extract_twcc_seq(const uint8_t* packet, size_t size, uint8_t ext_id, uint16_t* out_seq) {
+  if (!packet || !out_seq || ext_id == 0 || size < 12)
+    return 0;
+  const uint8_t v = (packet[0] >> 6) & 0x03u;
+  const uint8_t x = (packet[0] >> 4) & 0x01u;
+  const uint8_t cc = packet[0] & 0x0Fu;
+  if (v != 2 || x == 0)
+    return 0;
+  size_t off = 12u + (size_t)cc * 4u;
+  if (off + 4u > size)
+    return 0;
+  const uint16_t profile = (uint16_t)((packet[off] << 8) | packet[off + 1]);
+  const uint16_t ext_words = (uint16_t)((packet[off + 2] << 8) | packet[off + 3]);
+  off += 4u;
+  const size_t ext_end = off + (size_t)ext_words * 4u;
+  if (ext_end > size)
+    return 0;
+  if (profile == 0xBEDEu) {
+    while (off < ext_end) {
+      const uint8_t hdr = packet[off++];
+      if (hdr == 0u)
+        continue;
+      const uint8_t id = (hdr >> 4) & 0x0Fu;
+      if (id == 15u)
+        break;
+      const size_t elen = (size_t)(hdr & 0x0Fu) + 1u;
+      if (off + elen > ext_end)
+        break;
+      if (id == ext_id && elen == 2u) {
+        *out_seq = (uint16_t)((packet[off] << 8) | packet[off + 1]);
+        return 1;
+      }
+      off += elen;
+    }
+  } else if ((profile & 0xFFF0u) == 0x1000u) {
+    while (off + 1u < ext_end) {
+      const uint8_t id = packet[off++];
+      if (id == 0u)
+        continue;
+      const size_t elen = packet[off++];
+      if (off + elen > ext_end)
+        break;
+      if (id == ext_id && elen == 2u) {
+        *out_seq = (uint16_t)((packet[off] << 8) | packet[off + 1]);
+        return 1;
+      }
+      off += elen;
+    }
+  }
+  return 0;
+}
+
+uint16_t rtcp_twcc_pending_count(const RtcpTwccState* st) {
+  if (!st || !st->has_pending)
+    return 0;
+  const int16_t diff = (int16_t)(st->max_seq - st->base_seq);
+  if (diff < 0 || diff >= RTCP_TWCC_WINDOW)
+    return 0;
+  return (uint16_t)(diff + 1);
+}
+
+void rtcp_twcc_record(RtcpTwccState* st, uint16_t seq, uint64_t arrival_us) {
+  if (!st || st->ext_id == 0)
+    return;
+  if (!st->initialized || !st->has_pending) {
+    memset(st->received, 0, sizeof(st->received));
+    st->initialized = 1;
+    st->has_pending = 1;
+    st->base_seq = seq;
+    st->max_seq = seq;
+    st->received[0] = 1;
+    st->arrival_us[0] = arrival_us;
+    return;
+  }
+  const int16_t diff = (int16_t)(seq - st->base_seq);
+  if (diff < 0) {
+    if (diff > -RTCP_TWCC_WINDOW)
+      return;  // Late duplicate/out-of-window packet already covered.
+    memset(st->received, 0, sizeof(st->received));
+    st->base_seq = seq;
+    st->max_seq = seq;
+    st->received[0] = 1;
+    st->arrival_us[0] = arrival_us;
+    return;
+  }
+  if (diff >= RTCP_TWCC_WINDOW) {
+    memset(st->received, 0, sizeof(st->received));
+    st->base_seq = seq;
+    st->max_seq = seq;
+    st->received[0] = 1;
+    st->arrival_us[0] = arrival_us;
+    return;
+  }
+  st->received[diff] = 1;
+  st->arrival_us[diff] = arrival_us;
+  if ((int16_t)(seq - st->max_seq) > 0)
+    st->max_seq = seq;
+}
+
+int rtcp_get_twcc_feedback(uint8_t* packet, int len, uint32_t sender_ssrc, uint32_t media_ssrc,
+                           RtcpTwccState* st) {
+  if (!packet || !st || !st->has_pending || media_ssrc == 0)
+    return -1;
+  const uint16_t count = rtcp_twcc_pending_count(st);
+  if (count == 0)
+    return -1;
+
+  uint64_t first_us = 0;
+  int found_first = 0;
+  for (uint16_t i = 0; i < count; ++i) {
+    if (st->received[i]) {
+      first_us = st->arrival_us[i];
+      found_first = 1;
+      break;
+    }
+  }
+  if (!found_first)
+    return -1;
+
+  const uint32_t num_chunks = ((uint32_t)count + 6u) / 7u;
+  const int header_and_chunks = 20 + (int)(num_chunks * 2u);
+  if (len < header_and_chunks + 4)
+    return -1;
+
+  const uint64_t ref_time_64ms = (first_us / 64000ULL) & 0xFFFFFFULL;
+  int64_t prev_us = (int64_t)(ref_time_64ms * 64000ULL);
+
+  uint8_t* deltas = packet + header_and_chunks;
+  int delta_len = 0;
+  uint8_t symbols[RTCP_TWCC_WINDOW];
+  memset(symbols, 0, count);
+
+  for (uint16_t i = 0; i < count; ++i) {
+    if (!st->received[i]) {
+      symbols[i] = 0u;
+      continue;
+    }
+    int64_t ticks = ((int64_t)st->arrival_us[i] - prev_us) / 250;
+    if (ticks < -32768) ticks = -32768;
+    if (ticks > 32767) ticks = 32767;
+    if (ticks >= 0 && ticks <= 255) {
+      if (header_and_chunks + delta_len + 1 + 4 > len)
+        return -1;
+      symbols[i] = 1u;
+      deltas[delta_len++] = (uint8_t)ticks;
+    } else {
+      if (header_and_chunks + delta_len + 2 + 4 > len)
+        return -1;
+      symbols[i] = 2u;
+      const int16_t d16 = (int16_t)ticks;
+      deltas[delta_len++] = (uint8_t)((d16 >> 8) & 0xFF);
+      deltas[delta_len++] = (uint8_t)(d16 & 0xFF);
+    }
+    prev_us += ticks * 250;
+  }
+
+  for (uint32_t c = 0; c < num_chunks; ++c) {
+    uint16_t chunk = 0xC000u;  // Type=1 (Status Vector), Symbol Size=1 (2 bits per packet)
+    for (uint32_t s = 0; s < 7u; ++s) {
+      const uint32_t idx = c * 7u + s;
+      const uint16_t sym = (idx < count) ? (uint16_t)(symbols[idx] & 0x03u) : 0u;
+      chunk |= (uint16_t)(sym << (12u - s * 2u));
+    }
+    packet[20 + c * 2u] = (uint8_t)(chunk >> 8);
+    packet[21 + c * 2u] = (uint8_t)(chunk & 0xFFu);
+  }
+
+  int total_len = header_and_chunks + delta_len;
+  const int rem = total_len % 4;
+  uint8_t pad_flag = 0u;
+  if (rem != 0) {
+    const int pad = 4 - rem;
+    if (total_len + pad > len)
+      return -1;
+    memset(packet + total_len, 0, (size_t)pad);
+    packet[total_len + pad - 1] = (uint8_t)pad;
+    total_len += pad;
+    pad_flag = 1u;
+  }
+
+  const uint16_t length_words = (uint16_t)((total_len / 4) - 1);
+  packet[0] = (uint8_t)((2u << 6) | (pad_flag << 5) | (15u & 0x1Fu));  // V=2, P, FMT=15
+  packet[1] = (uint8_t)RTCP_RTPFB;                                     // 205
+  packet[2] = (uint8_t)(length_words >> 8);
+  packet[3] = (uint8_t)(length_words & 0xFFu);
+
+  const uint32_t ssrc_be = htonl(sender_ssrc);
+  const uint32_t media_be = htonl(media_ssrc);
+  memcpy(packet + 4, &ssrc_be, 4);
+  memcpy(packet + 8, &media_be, 4);
+
+  packet[12] = (uint8_t)(st->base_seq >> 8);
+  packet[13] = (uint8_t)(st->base_seq & 0xFFu);
+  packet[14] = (uint8_t)(count >> 8);
+  packet[15] = (uint8_t)(count & 0xFFu);
+  packet[16] = (uint8_t)((ref_time_64ms >> 16) & 0xFFu);
+  packet[17] = (uint8_t)((ref_time_64ms >> 8) & 0xFFu);
+  packet[18] = (uint8_t)(ref_time_64ms & 0xFFu);
+  packet[19] = st->fb_pkt_count++;
+
+  st->base_seq = (uint16_t)(st->max_seq + 1u);
+  st->has_pending = 0;
+  memset(st->received, 0, sizeof(st->received));
+  return total_len;
+}
 RtcpRr rtcp_parse_rr(uint8_t* packet) {
   RtcpRr rtcp_rr;
   memcpy(&rtcp_rr.header, packet, sizeof(rtcp_rr.header));

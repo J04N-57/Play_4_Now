@@ -92,7 +92,7 @@ bool ShouldShowStoreHero(const StoreViewState& st, int gameCount) {
 }
 
 int EffectiveStoreVisibleRows(const StoreViewState& st, int gameCount) {
-    return ShouldShowStoreHero(st, gameCount) ? 2 : kStoreGridVisibleRows;
+    return ShouldShowStoreHero(st, gameCount) ? 1 : kStoreGridVisibleRows;
 }
 
 }  // namespace
@@ -149,21 +149,34 @@ std::vector<int> BuildStoreHeroSlides(const std::vector<StoreGameItem>& games) {
             slides.push_back(idx);
         }
     };
-    // 1. Priorizar nuevos lanzamientos / GFN Jueves con arte panoramico real
+    static const char* const kRecentYearKeys[] = {"2026", "2025", "REMASTERED", "REMAKE", "DEFINITIVE EDITION"};
+    static const char* const kNewDescKeys[] = {"NEW ", "NUEVO", "LAUNCH", "LANZAMIENTO", "GFN THURSDAY"};
+    // 1. Priorizar titulos recientes reales (ano 2025/2026, ediciones nuevas o texto de lanzamiento) con arte panoramico
     for (int i = 0; i < static_cast<int>(games.size()) && static_cast<int>(slides.size()) < kStoreHeroMaxSlides; ++i) {
         const auto& g = games[static_cast<size_t>(i)];
-        if ((g.isNewRelease || g.isGfnThursday) && !g.heroImageUrl.empty()) {
+        if (g.heroImageUrl.empty()) continue;
+        const std::string tUp = ToUpperAscii(g.title);
+        const std::string dUp = ToUpperAscii(g.description);
+        if (ContainsAny(tUp, kRecentYearKeys, sizeof(kRecentYearKeys) / sizeof(kRecentYearKeys[0])) ||
+            ContainsAny(dUp, kNewDescKeys, sizeof(kNewDescKeys) / sizeof(kNewDescKeys[0]))) {
             addIfNew(i);
         }
     }
-    // 2. Completar con destacados con arte panoramico
+    // 2. Completar con destacados populares / F2P de grandes publishers con arte panoramico (evitar solo indices 0..5 alfabeticos)
+    for (int i = 0; i < static_cast<int>(games.size()) && static_cast<int>(slides.size()) < kStoreHeroMaxSlides; ++i) {
+        const auto& g = games[static_cast<size_t>(i)];
+        if (!g.heroImageUrl.empty() && (g.isTopSeller || g.isFreeToPlay) && i >= 10) {
+            addIfNew(i);
+        }
+    }
+    // 3. Completar con destacados con arte panoramico
     for (int i = 0; i < static_cast<int>(games.size()) && static_cast<int>(slides.size()) < kStoreHeroMaxSlides; ++i) {
         const auto& g = games[static_cast<size_t>(i)];
         if (!g.heroImageUrl.empty()) {
             addIfNew(i);
         }
     }
-    // 3. Respaldo con primeros titulos disponibles (incluso si aun no tienen arte)
+    // 4. Respaldo con primeros titulos disponibles (incluso si aun no tienen arte)
     for (int i = 0; i < static_cast<int>(games.size()) && static_cast<int>(slides.size()) < kStoreHeroMaxSlides; ++i) {
         addIfNew(i);
     }
@@ -590,7 +603,7 @@ StoreLayout DrawStoreView(Canvas& canvas,
         const int activeSlide = (slideCount > 0) ? std::clamp(st.heroIndex, 0, slideCount - 1) : 0;
         const auto& heroGame = games[static_cast<size_t>(layout.heroGameIndices[static_cast<size_t>(activeSlide)])];
 
-        const int heroH = sy(286);
+        const int heroH = sy(480);
         layout.heroRect = Rect{marginX, layout.topBar.barRect.bottom() + sy(12), contentW, heroH};
         const bool heroFocused = (st.focusZone == StoreFocusZone::Hero && !st.profileMenuOpen && !st.qrModalOpen);
 
@@ -615,18 +628,17 @@ StoreLayout DrawStoreView(Canvas& canvas,
             canvas.FillRoundedGradientV(layout.heroRect, heroRad, Rgba{24, 32, 42, 255}, Rgba{12, 16, 22, 255});
         }
 
-        // Degradado oscuro suave a la izquierda y abajo para legibilidad estilo GeForce NOW
+        // Degradado oscuro suave a lo ancho completo y abajo para evitar cortes visibles
         canvas.PushClip(layout.heroRect);
-        canvas.FillGradientH(Rect{layout.heroRect.x, layout.heroRect.y, (layout.heroRect.w * 56) / 100, layout.heroRect.h},
-                             Rgba{8, 11, 15, 245}, Rgba{8, 11, 15, 16});
-        canvas.FillGradientV(Rect{layout.heroRect.x, layout.heroRect.bottom() - sy(92), layout.heroRect.w, sy(92)},
+        canvas.FillGradientH(layout.heroRect, Rgba{8, 11, 15, 240}, Rgba{8, 11, 15, 0});
+        canvas.FillGradientV(Rect{layout.heroRect.x, layout.heroRect.bottom() - sy(110), layout.heroRect.w, sy(110)},
                              Rgba{8, 11, 15, 0}, Rgba{8, 11, 15, 220});
         canvas.PopClip();
 
         // Contenido izquierdo del banner: insignia destacado, titulo grande, tienda + etiqueta, boton verde VER DETALLES
-        const int hlX = layout.heroRect.x + sx(44);
+        const int hlX = layout.heroRect.x + sx(48);
         const int hlMaxW = (layout.heroRect.w * 48) / 100;
-        int hy = layout.heroRect.y + sy(26);
+        int hy = layout.heroRect.y + (heroH - sy(196)) / 2;
 
         const char* featTag = heroGame.isFreeToPlay
                                   ? (en ? "FEATURED  •  FREE TO PLAY" : "DESTACADO  •  GRATUITO")
@@ -934,9 +946,25 @@ StoreLayout DrawStoreView(Canvas& canvas,
                               fr, tagPx, theme::kOnline, TextAlign::Center);
             }
 
+            const char* tierTxt = RequiredTierBadgeText(item.minTier);
+            int rightEdge = r.right() - sx(8);
+            if (tierTxt && tierTxt[0] != '\0') {
+                const bool isUlt = (MembershipTierRank(item.minTier) >= 2);
+                const int tPx = std::max(8, sy(10));
+                const int tw = font.MeasureText(tierTxt, tPx).width + sx(12);
+                const Rect tR{rightEdge - tw, r.y + sy(8), tw, tagH};
+                const Rgba tBg = isUlt ? Rgba{42, 18, 66, 235} : Rgba{14, 38, 62, 235};
+                const Rgba tFg = isUlt ? Rgba{206, 130, 255, 255} : Rgba{86, 196, 255, 255};
+                canvas.FillRoundedRect(tR, 5, tBg);
+                canvas.DrawRoundedRectOutline(tR, 5, 1, tFg);
+                font.DrawText(canvas, tR.x + tR.w / 2, tR.y + (tagH - tPx) / 2,
+                              tierTxt, tPx, tFg, TextAlign::Center);
+                rightEdge = tR.x - sx(5);
+            }
+
             if (item.favorite) {
                 const int favS = std::max(20, sy(24));
-                const Rect favR{r.right() - favS - sx(8), r.y + sy(8), favS, favS};
+                const Rect favR{rightEdge - favS, r.y + sy(8), favS, favS};
                 canvas.FillCircle(static_cast<float>(favR.x) + static_cast<float>(favS) * 0.5f,
                                   static_cast<float>(favR.y) + static_cast<float>(favS) * 0.5f,
                                   static_cast<float>(favS) * 0.5f, Rgba{11, 14, 18, 215});
@@ -1025,7 +1053,7 @@ StoreLayout DrawStoreView(Canvas& canvas,
         {PadGlyph::L1, "Tabs"},
         {PadGlyph::Options, "Profile"},
     };
-    const std::string rightVer = "Play 4 Now — TIENDA v" + (st.appVersion.empty() ? std::string("1.28") : st.appVersion);
+    const std::string rightVer = "Play 4 Now — TIENDA v" + (st.appVersion.empty() ? std::string("1.29") : st.appVersion);
     DrawFooterHints(canvas, font, layout.footerRect, en ? hintsEn : hintsEs, 5, rightVer.c_str());
 
     if (st.profileMenuOpen) {

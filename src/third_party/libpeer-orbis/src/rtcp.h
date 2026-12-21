@@ -130,6 +130,27 @@ int rtcp_get_fir(uint8_t* packet, int len, int* seqnr);
 int rtcp_get_remb(uint8_t* packet, int len, uint32_t sender_ssrc, uint32_t media_ssrc,
                   uint32_t bitrate_bps);
 
+#define RTCP_TWCC_WINDOW 128
+#define RTCP_TWCC_FLUSH_INTERVAL_MS 50
+
+typedef struct RtcpTwccState {
+  uint8_t ext_id;
+  uint8_t initialized;
+  uint8_t has_pending;
+  uint8_t fb_pkt_count;
+  uint16_t base_seq;
+  uint16_t max_seq;
+  uint32_t last_flush_ms;
+  uint8_t received[RTCP_TWCC_WINDOW];
+  uint64_t arrival_us[RTCP_TWCC_WINDOW];
+} RtcpTwccState;
+
+int rtcp_extract_twcc_seq(const uint8_t* packet, size_t size, uint8_t ext_id, uint16_t* out_seq);
+void rtcp_twcc_record(RtcpTwccState* st, uint16_t seq, uint64_t arrival_us);
+uint16_t rtcp_twcc_pending_count(const RtcpTwccState* st);
+int rtcp_get_twcc_feedback(uint8_t* packet, int len, uint32_t sender_ssrc, uint32_t media_ssrc,
+                           RtcpTwccState* st);
+
 RtcpRr rtcp_parse_rr(uint8_t* packet);
 
 #endif  // RTCP_H_

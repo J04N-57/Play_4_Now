@@ -70,27 +70,24 @@ std::string BuildNvstSdp(
         settings.image_quality_mode.empty() ||
         settings.image_quality_mode == "Original" ||
         settings.image_quality_mode == "original";
-    // v1.26.1: separar el piso de bitrate segun el modo elegido por el usuario.
-    // - En modo Original (sin DRC): elevar el piso a 12-15 Mbps (1080p) / 8-11 Mbps (720p)
-    //   para evitar que NVIDIA caiga a ~3,9 Mbps (pixelacion H.264) sin perdida de paquetes
-    //   cuando libpeer no envia feedback TWCC.
-    // - En Clarity / Adaptive (con DRC): mantener piso flexible de 3,5 / 3,0 Mbps para
-    //   atravesar enlaces inestables o con congestion UDP sin romper keyframes.
+    // v1.29: Con RTCP TWCC + OWD activos, escalar cada escalon (15-45 Mbps) de forma
+    // proporcional al estilo oficial de NVIDIA sin topes fijos de 15/18 Mbps que hacian
+    // que 30, 35, 40 y 45 Mbps arrancaran exactamente igual.
     const int target_min_bitrate = is_original_mode
         ? (is_1080p
-            ? std::clamp((max_bitrate * 2) / 5, 12000, 15000)
-            : std::clamp((max_bitrate * 2) / 5, 8000, 11000))
-        : (is_1080p ? 3500 : 3000);
+            ? std::max(6000, (max_bitrate * 2) / 5)   // 40% de max (6..18 Mbps en 15..45)
+            : std::max(4000, max_bitrate / 3))        // 33% de max en 720p
+        : (is_1080p ? 3500 : kOfficialMinimumBitrateKbps);
     const int min_bitrate = std::min(max_bitrate, std::max(kOfficialMinimumBitrateKbps, target_min_bitrate));
     const int target_initial = is_original_mode
         ? (is_1080p
-            ? std::clamp((max_bitrate * 3) / 5, 14000, 18000)
-            : std::clamp((max_bitrate * 3) / 5, 10000, 14000))
-        : (is_1080p
-            ? std::clamp(max_bitrate / 2, 10000, 14000)
-            : std::clamp(max_bitrate / 2, 6000, 10000));
+            ? (max_bitrate * 3) / 4                   // 75% de max (11.25..33.75 Mbps)
+            : (max_bitrate * 3) / 5)                  // 60% de max en 720p
+        : (max_bitrate / 2);                          // 50% de max en Clarity/Adaptive
     const int initial_bitrate = std::min(max_bitrate, std::max(min_bitrate, target_initial));
-    const int initial_peak_bitrate = std::min(max_bitrate, initial_bitrate + 6000);
+    const int initial_peak_bitrate = is_original_mode
+        ? max_bitrate
+        : std::min(max_bitrate, std::max(initial_bitrate, (max_bitrate * 3) / 4));
     // v1.25.2: En modo Original se desactiva DRC y dynamicStreamingMode (equivalente a
     // desactivar "Ajustar a malas condiciones de red" en GFN) para evitar bajones a 720p/540p.
     // En Clarity y Adaptive se mantiene habilitado para redes inestables.
@@ -108,7 +105,7 @@ std::string BuildNvstSdp(
         char q[256];
         std::snprintf(q, sizeof(q),
                       "viewport=%dx%d requested=%dx%d fps=%d max_kbps=%d min_kbps=%d initial_kbps=%d "
-                      "initial_peak_kbps=%d owd=0 drc=%d drc_min_chk=%d dsm=%d prefilter_mode=%d sharpness=%d denoise=0 quality=%s",
+                      "initial_peak_kbps=%d owd=1 drc=%d drc_min_chk=%d dsm=%d prefilter_mode=%d sharpness=%d denoise=0 quality=%s",
                       kClientViewportWidth, kClientViewportHeight,
                       settings.width, settings.height, settings.fps,
                       max_bitrate, min_bitrate, initial_bitrate, initial_peak_bitrate,
@@ -144,7 +141,7 @@ std::string BuildNvstSdp(
         "a=video.dx9EnableHdr:1",
         "a=vqos.qpg.enable:1",
         "a=vqos.resControl.qp.qpg.featureSetting:7",
-        "a=bwe.useOwdCongestionControl:0",
+        "a=bwe.useOwdCongestionControl:1",
         "a=video.enableRtpNack:1",
         "a=vqos.bw.txRxLag.minFeedbackTxDeltaMs:200",
         "a=vqos.drc.bitrateIirFilterFactor:18",

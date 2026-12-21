@@ -14,8 +14,8 @@ $objDir = Join-Path $build 'obj'
 $nativeDist = Join-Path $root 'build\libpeer-ps4\dist'
 $gfnArchive = Join-Path $root 'build\gfn-client-ps4\libgfn_client_ps4.a'
 $peerArchive = Join-Path $root 'build\libpeer-ps4\src\libpeer.a'
-$appVersion = '1.28'    # v1.28: fluidez UI 60 FPS (Canvas SSE2 + ruta 1:1), puente scePad stick izquierdo + auto-repeticion + L1/R1, y Ficha de Detalle con descripcion oficial GFN + tira de capturas + Lightbox
-$sfoVersion = '01.28'   # Formato estricto XX.XX exigido por PS4 param.sfo (APP_VER / VERSION) para evitar crasheo en Opciones -> Informacion
+$appVersion = '1.29'    # v1.29: soporte RTCP TWCC (transport-cc + OWD), rango de bitrate 15-45 Mbps y escaner de actualizaciones GitHub
+$sfoVersion = '01.29'   # Formato estricto XX.XX exigido por PS4 param.sfo (APP_VER / VERSION) para evitar crasheo en Opciones -> Informacion
 if ($sfoVersion -notmatch '^\d{2}\.\d{2}$') { throw "Invalid PS4 SFO version: $sfoVersion (esperado formato XX.XX, p. ej. 01.26)" }
 $titleId = 'JOAN00001'
 $contentId = 'IV0000-JOAN00001_00-PLAY4NOWPS400001'

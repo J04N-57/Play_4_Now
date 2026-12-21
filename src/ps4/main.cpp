@@ -394,6 +394,7 @@ struct CatalogGame {
     char publisher[64];
     uint8_t linked;
     uint8_t supportedControls;
+    char minTier[24];
 };
 static constexpr int kLiveSearchIndexBase = 10000;
 static constexpr int kMaxLiveSearchGames = 120;
@@ -678,7 +679,6 @@ static void clearStreamShortcutMacros();
 static bool sampleStreamPadMacro(uint16_t& outButtons);
 static void enqueueStreamKeyChord(uint16_t modKeycode, uint16_t modScancode, uint16_t modFlag,
                                   uint16_t mainKeycode, uint16_t mainScancode, const char* tag);
-static void enqueueStreamPadMacro(bool withXboxX, const char* tag);
 static bool g_streamMenuOptTouchWasDown = false;
 static bool g_streamMenuStickLatch[4]{};
 static void openStreamKeyboardAsync();
@@ -884,6 +884,7 @@ static int64_t inputCalibrationStableSum[6]={0,0,0,0,0,0};
 static int inputCalibrationStableSamples=0;
 static char inputCalibrationStatus[112]="PULSA CUADRADO, SUELTA LOS STICKS Y ESPERA";
 static std::atomic<int> updateCheckState{0}; // 0 idle, 1 checking, 2 update_available, 3 up_to_date, 4 error
+static std::mutex updateStateMutex;
 static std::string latestVersion;
 static SDL_Thread* updateThread = NULL;
 static bool isSdlPs4Joystick(SDL_Joystick* joystick) {
@@ -2183,14 +2184,14 @@ static const char* kPublicCatalogUrl = "https://static.nvidiagrid.net/supported-
 static void rebuildVisibleCatalog();
 static void startCatalogFetch();
 // Keep the quick account library separate from the optional full catalog cache.
-static const char* kAccountCatalogSnapshotPath = "/data/p4ncloud/account_library_cache_v7_es.json";
-static const char* kAccountCatalogSnapshotTempPath = "/data/p4ncloud/account_library_cache_v7_es.tmp";
-static const char* kFullCatalogSnapshotPath = "/data/p4ncloud/full_catalog_cache_v5_es.json";
-static const char* kFullCatalogSnapshotTempPath = "/data/p4ncloud/full_catalog_cache_v5_es.tmp";
-static const char* kAccountCatalogSnapshotPathEn = "/data/p4ncloud/account_library_cache_v7_en.json";
-static const char* kAccountCatalogSnapshotTempPathEn = "/data/p4ncloud/account_library_cache_v7_en.tmp";
-static const char* kFullCatalogSnapshotPathEn = "/data/p4ncloud/full_catalog_cache_v5_en.json";
-static const char* kFullCatalogSnapshotTempPathEn = "/data/p4ncloud/full_catalog_cache_v5_en.tmp";
+static const char* kAccountCatalogSnapshotPath = "/data/p4ncloud/account_library_cache_v9_es.json";
+static const char* kAccountCatalogSnapshotTempPath = "/data/p4ncloud/account_library_cache_v9_es.tmp";
+static const char* kFullCatalogSnapshotPath = "/data/p4ncloud/full_catalog_cache_v7_es.json";
+static const char* kFullCatalogSnapshotTempPath = "/data/p4ncloud/full_catalog_cache_v7_es.tmp";
+static const char* kAccountCatalogSnapshotPathEn = "/data/p4ncloud/account_library_cache_v9_en.json";
+static const char* kAccountCatalogSnapshotTempPathEn = "/data/p4ncloud/account_library_cache_v9_en.tmp";
+static const char* kFullCatalogSnapshotPathEn = "/data/p4ncloud/full_catalog_cache_v7_en.json";
+static const char* kFullCatalogSnapshotTempPathEn = "/data/p4ncloud/full_catalog_cache_v7_en.tmp";
 static constexpr std::time_t kCatalogSnapshotMaxAge = 24 * 60 * 60;
 
 static const char* activeCatalogSnapshotPath(bool fullCatalog, bool tempFile = false) {
@@ -2320,6 +2321,9 @@ static bool loadCatalogSnapshot(bool fullCatalog=false) {
         game.linked=fullCatalog?(cJSON_IsTrue(linked)?1:0):1;
         cJSON* ctrls=cJSON_GetObjectItemCaseSensitive(item,"controls");
         game.supportedControls=(cJSON_IsNumber(ctrls) && ctrls->valueint>=0 && ctrls->valueint<=3)?static_cast<uint8_t>(ctrls->valueint):0u;
+        cJSON* mt=cJSON_GetObjectItemCaseSensitive(item,"minTier");
+        const char* mtTxt=cJSON_IsString(mt)&&mt->valuestring?mt->valuestring:"";
+        strncpy(game.minTier,mtTxt,sizeof(game.minTier)-1); game.minTier[sizeof(game.minTier)-1]='\0';
         ++count;
     }
     cJSON_Delete(root);
@@ -2407,6 +2411,7 @@ static void saveCatalogSnapshot(const CatalogGame* games,int count,bool fullCata
         buf.append(",\"genres\":");     appendJsonEscaped(buf,game.genres);
         buf.append(",\"publisher\":");  appendJsonEscaped(buf,game.publisher);
         buf.append(",\"controls\":");   buf.append(std::to_string(static_cast<unsigned>(game.supportedControls)));
+        buf.append(",\"minTier\":");    appendJsonEscaped(buf,game.minTier);
         buf.append(",\"linked\":");     buf.append(game.linked!=0?"true}":"false}");
         if(buf.size()>=49152) flushBuf();
     }
@@ -2524,6 +2529,7 @@ static p4n::ui::StoreGameItem buildStoreItemFromGame(const CatalogGame& g, int c
     item.hasLaunchId = (g.launchAppId[0] != '\0');
     item.favorite = catalogFavoriteIndex.find(catalogFavoriteKey(g.title, g.store)) != catalogFavoriteIndex.end();
     item.supportedControls = g.supportedControls;
+    item.minTier = g.minTier;
     p4n::ui::ClassifyStoreGame(item, rankIdx, totalCount);
     return item;
 }
@@ -2599,6 +2605,7 @@ static void rebuildLibraryViewGames() {
         item.lastPlayed=g.lastPlayed;
         item.favorite=isFav;
         item.supportedControls=g.supportedControls;
+        item.minTier=g.minTier;
         g_p4nLibraryGames.push_back(std::move(item));
     }
     // v1.26.12: Sin fila "Seguir jugando" — "Tu Biblioteca" se ordena directamente por ultimo juego jugado
@@ -2774,6 +2781,7 @@ static void loadClaimedFreeGames() {
             cpField("storeUrl", g.storeUrl, sizeof(g.storeUrl));
             cpField("genres", g.genres, sizeof(g.genres));
             cpField("publisher", g.publisher, sizeof(g.publisher));
+            cpField("minTier", g.minTier, sizeof(g.minTier));
             cJSON* ctrl = cJSON_GetObjectItemCaseSensitive(item, "controls");
             g.supportedControls = (cJSON_IsNumber(ctrl) && ctrl->valueint >= 0 && ctrl->valueint <= 3)
                                       ? static_cast<uint8_t>(ctrl->valueint) : 3u;
@@ -2806,6 +2814,7 @@ static bool saveClaimedFreeGames() {
         out.append(",\"storeUrl\":");   appendJsonEscaped(out, g.storeUrl);
         out.append(",\"genres\":");     appendJsonEscaped(out, g.genres);
         out.append(",\"publisher\":");  appendJsonEscaped(out, g.publisher);
+        out.append(",\"minTier\":");    appendJsonEscaped(out, g.minTier);
         out.append(",\"controls\":");   out.append(std::to_string(static_cast<unsigned>(g.supportedControls)));
         out.push_back('}');
     }
@@ -2948,6 +2957,8 @@ static int liveStoreSearchWorker(void* opaque) {
             strncpy(dst.genres, gjoin.c_str(), sizeof(dst.genres) - 1);
             dst.linked = game.is_in_library ? 1 : 0;
             dst.supportedControls = game.supported_controls;
+            strncpy(dst.minTier, game.membership_tier_label.c_str(), sizeof(dst.minTier) - 1);
+            dst.minTier[sizeof(dst.minTier) - 1] = '\0';
             ++cnt;
         }
         {
@@ -3589,22 +3600,6 @@ static void enqueueStreamKeyChord(uint16_t modKeycode, uint16_t modScancode, uin
     opennow::LogAppLifecycleEvent("STREAM_MENU_SHORTCUT", tag ? tag : "key_chord");
 }
 
-static void enqueueStreamPadMacro(bool withXboxX, const char* tag) {
-    clearStreamShortcutMacros();
-    // 0x0400 = Botón Guía (XInput Guide / Steam), 0x4000 = Botón X (Cuadrado en DS4 -> Steam Big Picture Keyboard).
-    g_streamPadMacroQueue.push_back({0x0000u, 140u});
-    if (withXboxX) {
-        g_streamPadMacroQueue.push_back({0x0400u, 120u});
-        g_streamPadMacroQueue.push_back({static_cast<uint16_t>(0x0400u | 0x4000u), 220u});
-        g_streamPadMacroQueue.push_back({0x0400u, 90u});
-    } else {
-        g_streamPadMacroQueue.push_back({0x0400u, 180u});
-    }
-    g_streamPadMacroQueue.push_back({0x0000u, 60u});
-    g_streamPadMacroStepUntilMs = 0;
-    opennow::LogAppLifecycleEvent("STREAM_MENU_SHORTCUT", tag ? tag : "pad_macro");
-}
-
 static void pumpStreamKeyQueue() {
     if (page != 5 || !hasPublishedStream() || g_streamImeOpen) {
         g_streamKeyQueue.clear();
@@ -4111,10 +4106,7 @@ static void executeStreamMenuCommand(const p4n::ui::StreamMenuCommand& cmd, cons
             g_gyroConfig.outputMode == p4n::gyro::GyroOutputMode::Mouse ? "mouse" : "right_stick");
         updateVideoOutMenuOverlay();
         break;
-    case p4n::ui::StreamMenuCommandKind::TriggerSteamKeyboard:
-    case p4n::ui::StreamMenuCommandKind::TriggerSteamGuide:
     case p4n::ui::StreamMenuCommandKind::TriggerSteamOverlay:
-    case p4n::ui::StreamMenuCommandKind::TriggerUbisoftAltF2:
     case p4n::ui::StreamMenuCommandKind::TriggerUbisoftShiftF2: {
         // Cerrar el menú lateral primero para que el juego/launcher reciba el atajo limpiamente.
         g_streamExitPromptActive = false;
@@ -4122,16 +4114,9 @@ static void executeStreamMenuCommand(const p4n::ui::StreamMenuCommand& cmd, cons
         s_menuActionsPrevButtons = 0;
         opennow::PS4VideoOutRenderer::SetInGameMenuActive(false);
         suppressStreamInputBriefly();
-        if (cmd.kind == p4n::ui::StreamMenuCommandKind::TriggerSteamKeyboard) {
-            enqueueStreamPadMacro(true, "steam_big_picture_keyboard_guide_x");
-        } else if (cmd.kind == p4n::ui::StreamMenuCommandKind::TriggerSteamGuide) {
-            enqueueStreamPadMacro(false, "steam_guide_button");
-        } else if (cmd.kind == p4n::ui::StreamMenuCommandKind::TriggerSteamOverlay) {
+        if (cmd.kind == p4n::ui::StreamMenuCommandKind::TriggerSteamOverlay) {
             // Left Shift (0x10/0x2a/0x0001) + Tab (0x09/0x0f)
             enqueueStreamKeyChord(0x10u, 0x2au, 0x0001u, 0x09u, 0x0fu, "steam_overlay_shift_tab");
-        } else if (cmd.kind == p4n::ui::StreamMenuCommandKind::TriggerUbisoftAltF2) {
-            // Left Alt (0x12/0x38/0x0004) + F2 (0x71/0x3c)
-            enqueueStreamKeyChord(0x12u, 0x38u, 0x0004u, 0x71u, 0x3cu, "ubisoft_connect_alt_f2");
         } else if (cmd.kind == p4n::ui::StreamMenuCommandKind::TriggerUbisoftShiftF2) {
             // Left Shift (0x10/0x2a/0x0001) + F2 (0x71/0x3c)
             enqueueStreamKeyChord(0x10u, 0x2au, 0x0001u, 0x71u, 0x3cu, "ubisoft_overlay_shift_f2");
@@ -4851,6 +4836,8 @@ static int fetchCatalogImpl(void*) {
                         strncpy(target.genres,gjoin.c_str(),sizeof(target.genres)-1); target.genres[sizeof(target.genres)-1]='\0';
                         target.linked=game.is_in_library?1:0;
                         target.supportedControls=game.supported_controls;
+                        strncpy(target.minTier,game.membership_tier_label.c_str(),sizeof(target.minTier)-1);
+                        target.minTier[sizeof(target.minTier)-1]='\0';
                         ++count;
                     }
                     if(pages==1 || pages%10==0)
@@ -4939,6 +4926,8 @@ static int fetchCatalogImpl(void*) {
                 pendingCatalogGames[count].genres[sizeof(pendingCatalogGames[count].genres)-1]='\0';
                 pendingCatalogGames[count].linked=1;
                 pendingCatalogGames[count].supportedControls=game.supported_controls;
+                strncpy(pendingCatalogGames[count].minTier,game.membership_tier_label.c_str(),sizeof(pendingCatalogGames[count].minTier)-1);
+                pendingCatalogGames[count].minTier[sizeof(pendingCatalogGames[count].minTier)-1]='\0';
                 ++count;
             }
             probeRemoteActiveCloudSession(client, session);
@@ -5073,6 +5062,13 @@ static int fetchCatalogImpl(void*) {
                     }
                     pendingCatalogGames[count].supportedControls=pubCtrl;
                 }
+                {
+                    cJSON* gfnObj=cJSON_GetObjectItemCaseSensitive(item,"gfn");
+                    cJSON* mt=gfnObj?cJSON_GetObjectItemCaseSensitive(gfnObj,"minimumMembershipTierLabel"):nullptr;
+                    const char* mtTxt=cJSON_IsString(mt)&&mt->valuestring?mt->valuestring:"";
+                    strncpy(pendingCatalogGames[count].minTier,mtTxt,sizeof(pendingCatalogGames[count].minTier)-1);
+                    pendingCatalogGames[count].minTier[sizeof(pendingCatalogGames[count].minTier)-1]='\0';
+                }
                 ++count;
             }
             if(count>0) {
@@ -5193,6 +5189,8 @@ static int fetchStoreCatalogImpl(void*) {
                     strncpy(target.genres, gjoin.c_str(), sizeof(target.genres) - 1); target.genres[sizeof(target.genres) - 1] = '\0';
                     target.linked = game.is_in_library ? 1 : 0;
                     target.supportedControls = game.supported_controls;
+                    strncpy(target.minTier, game.membership_tier_label.c_str(), sizeof(target.minTier) - 1);
+                    target.minTier[sizeof(target.minTier) - 1] = '\0';
                     ++count;
                 }
                 if (pages == 1 || pages % 10 == 0) {
@@ -5336,6 +5334,13 @@ static int fetchStoreCatalogImpl(void*) {
                     }
                 }
                 target.supportedControls = pubCtrl;
+                {
+                    cJSON* gfnObj = cJSON_GetObjectItemCaseSensitive(item, "gfn");
+                    cJSON* mt = gfnObj ? cJSON_GetObjectItemCaseSensitive(gfnObj, "minimumMembershipTierLabel") : nullptr;
+                    const char* mtTxt = cJSON_IsString(mt) && mt->valuestring ? mt->valuestring : "";
+                    strncpy(target.minTier, mtTxt, sizeof(target.minTier) - 1);
+                    target.minTier[sizeof(target.minTier) - 1] = '\0';
+                }
                 ++count;
             }
         }
@@ -5419,16 +5424,21 @@ static int fetchUpdatesWorker(void*) {
         if (resp.status_code != 200) {
             opennow::LogAppLifecycleEvent("UPDATE_CHECK_HTTP_ERROR", std::to_string(resp.status_code).c_str());
             updateCheckState.store(4);
+            markP4nUiDirty();
             return 0;
         }
         cJSON* root = cJSON_Parse(resp.body.c_str());
-        if (!root) { updateCheckState.store(4); return 0; }
+        if (!root) { updateCheckState.store(4); markP4nUiDirty(); return 0; }
         cJSON* tag = cJSON_GetObjectItem(root, "tag_name");
         if (tag && tag->valuestring) {
-            latestVersion = tag->valuestring;
-            if (latestVersion != GFN_APP_VERSION && latestVersion != "v" GFN_APP_VERSION) {
+            const std::string remoteTag = tag->valuestring;
+            {
+                std::lock_guard<std::mutex> lock(updateStateMutex);
+                latestVersion = remoteTag;
+            }
+            if (p4n::ui::IsNewerReleaseTag(remoteTag, GFN_APP_VERSION)) {
                 updateCheckState.store(2);
-                opennow::LogAppLifecycleEvent("UPDATE_AVAILABLE", latestVersion.c_str());
+                opennow::LogAppLifecycleEvent("UPDATE_AVAILABLE", remoteTag.c_str());
             } else {
                 updateCheckState.store(3);
                 opennow::LogAppLifecycleEvent("UPDATE_CHECK_UP_TO_DATE");
@@ -5439,6 +5449,7 @@ static int fetchUpdatesWorker(void*) {
         updateCheckState.store(4);
         opennow::LogAppLifecycleEvent("UPDATE_CHECK_FAILED", "exception=unknown");
     }
+    markP4nUiDirty();
     return 0;
 }
 static void startUpdateCheck() {
@@ -5999,6 +6010,16 @@ static void startGameByCatalogIndex(int selectedIndex, int returnPage, bool from
     if(selGame->linked == 0) {
         opennow::LogAppLifecycleEvent("GAME_LAUNCH_BLOCKED_NOT_OWNED", selGame->title);
         return;
+    }
+    {
+        std::string userTier;
+        SDL_LockMutex(authMutex);
+        userTier = authSession.user.membership_tier;
+        SDL_UnlockMutex(authMutex);
+        if(p4n::ui::GameRequiresTierUpgrade(selGame->minTier, userTier)) {
+            opennow::LogAppLifecycleEvent("GAME_LAUNCH_BLOCKED_TIER", selGame->title);
+            return;
+        }
     }
     if(launchThread && !launchWorkerRunning.load(std::memory_order_acquire)) { SDL_WaitThread(launchThread,NULL); launchThread=NULL; }
     if(launchThread) return;
@@ -7055,6 +7076,11 @@ static void pollGameDetailMetadata() {
         g_p4nGameDetailState.metadataLoading = false;
         if (!meta.description.empty()) g_p4nGameDetailState.description = meta.description;
         if (!meta.genres.empty()) g_p4nGameDetailState.genresText = joinDetailGenres(meta.genres);
+        if (!meta.membership_tier_label.empty()) {
+            g_p4nGameDetailState.minTier = meta.membership_tier_label;
+            opennow::LogAppLifecycleEvent("GAME_DETAIL_TIER",
+                (g_p4nGameDetailState.title + " tier=" + meta.membership_tier_label).c_str());
+        }
         if (g_p4nGameDetailState.heroImageUrl.empty() && !meta.hero_image_url.empty()) {
             g_p4nGameDetailState.heroImageUrl = meta.hero_image_url;
         }
@@ -7101,9 +7127,10 @@ static void openGameDetailPage(int catalogIdx, bool fromStore) {
     st.hasLaunchId = (g->launchAppId[0] != '\0');
     st.favorite = (catalogFavoriteIndex.find(catalogFavoriteKey(g->title, g->store)) != catalogFavoriteIndex.end());
     st.supportedControls = g->supportedControls;
+    st.minTier = g->minTier;
 
     // Si viene de Biblioteca sin descripcion/generos (panels/Library no los trae), aprovechar el catalogo de Tienda si ya esta cargado
-    if (!fromStore && (st.description.empty() || st.genresText.empty())) {
+    if (!fromStore && (st.description.empty() || st.genresText.empty() || st.minTier.empty())) {
         const int sCount = storeCatalogCount.load(std::memory_order_acquire);
         for (int si = 0; si < sCount; ++si) {
             const CatalogGame& sg = storeCatalogGames[si];
@@ -7113,6 +7140,7 @@ static void openGameDetailPage(int catalogIdx, bool fromStore) {
                 if (st.description.empty() && sg.description[0]) st.description = sg.description;
                 if (st.genresText.empty() && sg.genres[0]) st.genresText = sg.genres;
                 if (st.heroImageUrl.empty() && sg.heroImageUrl[0]) st.heroImageUrl = sg.heroImageUrl;
+                if (st.minTier.empty() && sg.minTier[0]) st.minTier = sg.minTier;
                 break;
             }
         }
@@ -7127,6 +7155,7 @@ static void openGameDetailPage(int catalogIdx, bool fromStore) {
             haveCachedMeta = true;
             if (!it->second.description.empty()) st.description = it->second.description;
             if (!it->second.genres.empty()) st.genresText = joinDetailGenres(it->second.genres);
+            if (!it->second.membership_tier_label.empty()) st.minTier = it->second.membership_tier_label;
             if (st.heroImageUrl.empty() && !it->second.hero_image_url.empty()) st.heroImageUrl = it->second.hero_image_url;
             st.screenshotUrls = it->second.screenshot_urls;
         }
@@ -7476,14 +7505,14 @@ static void executeSettingsCommand(const p4n::ui::SettingsCommand& cmd) {
             break;
         }
         case p4n::ui::SettingItemId::Bitrate: {
-            static const int kBitrateSteps[] = {25, 30, 35};
-            constexpr int kSteps = 3;
+            static const int kBitrateSteps[] = {15, 20, 25, 30, 35, 40, 45};
+            constexpr int kSteps = static_cast<int>(sizeof(kBitrateSteps) / sizeof(kBitrateSteps[0]));
             int idx = 0;
             for (int i = 0; i < kSteps; ++i) if (kBitrateSteps[i] == bitrate) { idx = i; break; }
             idx = (idx + dir + kSteps) % kSteps;
             bitrate = kBitrateSteps[idx];
             char brDetail[80];
-            std::snprintf(brDetail, sizeof(brDetail), "bitrate_mbps=%d window=25-35_mbps", bitrate);
+            std::snprintf(brDetail, sizeof(brDetail), "bitrate_mbps=%d window=15-45_mbps", bitrate);
             opennow::LogAppLifecycleEvent("SETTINGS_BITRATE_CHANGED", brDetail);
             break;
         }
@@ -8268,7 +8297,10 @@ static void drawModernLibraryAndOverlay() {
                 sv.hasUnsavedChanges = hasUnsavedSettingsChanges();
                 sv.saveResult = saveResult;
                 sv.updateCheckState = updateCheckState.load();
-                sv.latestVersion = latestVersion;
+                {
+                    std::lock_guard<std::mutex> lock(updateStateMutex);
+                    sv.latestVersion = latestVersion;
+                }
                 const auto regEntries = buildSettingsRegionEntries();
                 p4n::ui::ClampSettingsState(g_p4nSettingsState, static_cast<int>(regEntries.size()));
                 g_p4nSettingsLayout = p4n::ui::DrawSettingsView(
@@ -9103,9 +9135,8 @@ static void draw() {
                     }
 
                     if(reused) {
-                        // Solo cuando NO hay frame nuevo: la cola esta vacia (o toca mantener el
-                        // anterior). Antes esto tambien se disparaba por una generacion repetida, y ahi
-                        // estaba el atasco.
+                        // Si no llegan frames nuevos por perdida de paquetes, presentar igualmente el menu lateral.
+                        (void)opennow::PS4VideoOutRenderer::RefreshMenuOverlayIfStalled();
                         sceKernelUsleep(500);
                         return;
                     }

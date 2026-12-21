@@ -90,9 +90,25 @@ void DrawLibraryCard(Canvas& canvas,
                               stR.w - logoS - sx(14), stLbl.c_str(), badgePx, theme::kTextPrimary);
     }
 
+    const char* tierTxt = RequiredTierBadgeText(item.minTier);
+    const bool hasTier = (tierTxt && tierTxt[0] != '\0');
+    int rightEdge = r.right() - pad;
+    if (hasTier) {
+        const bool isUlt = (MembershipTierRank(item.minTier) >= 2);
+        const int tPx = std::max(8, sy(10));
+        const int tw = font.MeasureText(tierTxt, tPx).width + sx(12);
+        const Rect tR{rightEdge - tw, r.y + pad, tw, badgeH};
+        const Rgba tBg = isUlt ? Rgba{42, 18, 66, 235} : Rgba{14, 38, 62, 235};
+        const Rgba tFg = isUlt ? Rgba{206, 130, 255, 255} : Rgba{86, 196, 255, 255};
+        canvas.FillRoundedRect(tR, sy(6), tBg);
+        canvas.DrawRoundedRectOutline(tR, sy(6), 1, tFg);
+        font.DrawText(canvas, tR.x + tR.w / 2, tR.y + (badgeH - tPx) / 2, tierTxt, tPx, tFg, TextAlign::Center);
+        rightEdge = tR.x - sx(5);
+    }
+
     if (item.favorite) {
         const int hs = std::max(13, sy(17));
-        const Rect hBg{r.right() - pad - hs - sx(6), r.y + pad, hs + sx(6), badgeH};
+        const Rect hBg{rightEdge - hs - sx(6), r.y + pad, hs + sx(6), badgeH};
         canvas.FillRoundedRect(hBg, sy(7), Rgba{12, 16, 22, 205});
         DrawNavIcon(canvas, Rect{hBg.x + sx(3), hBg.y + (badgeH - hs) / 2, hs, hs}, NavIcon::Heart, theme::kLime);
     }
@@ -110,6 +126,40 @@ void DrawLibraryCard(Canvas& canvas,
 }
 
 }  // namespace
+
+int MembershipTierRank(const std::string& tierLabel) {
+    if (tierLabel.empty()) return 0;
+    std::string up;
+    up.reserve(tierLabel.size());
+    for (unsigned char c : tierLabel) {
+        up.push_back((c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : static_cast<char>(c));
+    }
+    if (up.find("ULTIMATE") != std::string::npos ||
+        up.find("4080") != std::string::npos ||
+        up.find("3080") != std::string::npos) {
+        return 2;
+    }
+    if (up.find("PERFORMANCE") != std::string::npos ||
+        up.find("PRIORITY") != std::string::npos ||
+        up.find("PREMIUM") != std::string::npos ||
+        up.find("FOUNDERS") != std::string::npos) {
+        return 1;
+    }
+    return 0;
+}
+
+const char* RequiredTierBadgeText(const std::string& minTierLabel) {
+    const int rank = MembershipTierRank(minTierLabel);
+    if (rank >= 2) return "ULTIMATE";
+    if (rank == 1) return "PREMIUM";
+    return "";
+}
+
+bool GameRequiresTierUpgrade(const std::string& minTierLabel, const std::string& userTier) {
+    const int req = MembershipTierRank(minTierLabel);
+    if (req <= 0) return false;
+    return MembershipTierRank(userTier) < req;
+}
 
 void ClampLibraryState(LibraryViewState& st, int recentCount, int allCount) {
     (void)recentCount;
@@ -527,7 +577,7 @@ LibraryLayout DrawLibraryView(Canvas& canvas,
         {PadGlyph::L1, "Tabs"},
         {PadGlyph::Options, "Profile"},
     };
-    const std::string rightVer = "Play 4 Now — BIBLIOTECA v" + (st.appVersion.empty() ? std::string("1.28") : st.appVersion);
+    const std::string rightVer = "Play 4 Now — BIBLIOTECA v" + (st.appVersion.empty() ? std::string("1.29") : st.appVersion);
     DrawFooterHints(canvas, font, layout.footerRect, en ? hintsEn : hintsEs, 4, rightVer.c_str());
 
     if (st.profileMenuOpen) {

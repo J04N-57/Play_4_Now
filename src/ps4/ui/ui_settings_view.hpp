@@ -199,6 +199,7 @@ const char* SettingsBlockSubtitle(SettingsBlock block, int language);
 std::vector<SettingItemId> BuildSettingsBlockItems(SettingsBlock block);
 bool SettingItemIsAdjustable(SettingItemId id);
 std::string FormatRegionPingText(int pingMs, int language);
+bool IsNewerReleaseTag(const std::string& remoteTag, const std::string& currentVersion);
 
 void ClampSettingsState(SettingsViewState& st, int regionCount);
 void SettingsToggleProfileMenu(SettingsViewState& st);

@@ -208,6 +208,11 @@ GameInfo ParseApp(json_t* app)
     game.publisher          = GetString(app, "publisherName");
     json_t* app_gfn = json_object_get(app, "gfn");
     game.membership_tier_label = GetString(app_gfn, "minimumMembershipTierLabel");
+    if (game.membership_tier_label.empty() &&
+        GetString(app_gfn, "playabilityState") == "UNPLAYABLE_DUE_TO_UPGRADE")
+    {
+        game.membership_tier_label = "Premium";
+    }
     game.supported_controls |= ExtractSupportedControls(app);
     game.supported_controls |= ExtractSupportedControls(app_gfn);
     json_t* app_library = app_gfn ? json_object_get(app_gfn, "library") : nullptr;
@@ -987,6 +992,7 @@ query GetGameDetail($vpcId: String!, $locale: String!, $searchString: String!, $
   apps(vpcId: $vpcId, language: $locale, first: 8, searchQuery: $searchString, filters: $filters) {
     items {
       id title longDescription shortDescription publisherName genres
+      gfn { playabilityState minimumMembershipTierLabel }
       variants { id appStore }
       images { KEY_ART GAME_BOX_ART TV_BANNER HERO_IMAGE SCREENSHOTS }
     }
@@ -1121,6 +1127,13 @@ std::optional<GameDetailMetadata> GfnClient::FetchGameDetail(
     std::string longDesc   = CleanDescriptionText(GetString(matched, "longDescription"));
     meta.description       = !longDesc.empty() ? longDesc : meta.short_description;
     meta.publisher         = GetString(matched, "publisherName");
+    json_t* matched_gfn    = json_object_get(matched, "gfn");
+    meta.membership_tier_label = GetString(matched_gfn, "minimumMembershipTierLabel");
+    if (meta.membership_tier_label.empty() &&
+        GetString(matched_gfn, "playabilityState") == "UNPLAYABLE_DUE_TO_UPGRADE")
+    {
+        meta.membership_tier_label = "Premium";
+    }
 
     json_t* genres = json_object_get(matched, "genres");
     if (json_is_array(genres))

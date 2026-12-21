@@ -248,6 +248,9 @@ GameDetailCommand GameDetailActivate(GameDetailState& st) {
             cmd.kind = GameDetailCommandKind::ResumeSession;
             return cmd;
         }
+        if (GameRequiresTierUpgrade(st.minTier, st.userTier)) {
+            return cmd;
+        }
         if (st.linked) {
             if (!st.signedIn) {
                 cmd.kind = GameDetailCommandKind::OpenLogin;
@@ -490,6 +493,20 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
         canvas.DrawRoundedRectOutline(fR, sy(8), 1, theme::kOnline);
         font.DrawText(canvas, fR.x + fR.w / 2, fR.y + (pillH - pillPx) / 2,
                       f2pTxt, pillPx, theme::kOnline, TextAlign::Center);
+        badgeX = fR.right() + sx(10);
+    }
+    const char* reqTierTxt = RequiredTierBadgeText(st.minTier);
+    const bool tierLocked = !st.isActiveRecoverableGame && GameRequiresTierUpgrade(st.minTier, st.userTier);
+    if (reqTierTxt && reqTierTxt[0] != '\0') {
+        const bool isUlt = (MembershipTierRank(st.minTier) >= 2);
+        const int tw = font.MeasureText(reqTierTxt, pillPx).width + sx(24);
+        const Rect tR{badgeX, curY, tw, pillH};
+        const Rgba tBg = isUlt ? Rgba{42, 18, 66, 235} : Rgba{14, 38, 62, 235};
+        const Rgba tFg = isUlt ? Rgba{206, 130, 255, 255} : Rgba{86, 196, 255, 255};
+        canvas.FillRoundedRect(tR, sy(8), tBg);
+        canvas.DrawRoundedRectOutline(tR, sy(8), 1, tFg);
+        font.DrawText(canvas, tR.x + tR.w / 2, tR.y + (pillH - pillPx) / 2,
+                      reqTierTxt, pillPx, tFg, TextAlign::Center);
     }
     curY += pillH + sy(14);
 
@@ -530,9 +547,22 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
                                               desc.c_str(), descPx, descColor, 4, sy(6));
     curY += std::max(sy(54), descUsed) + sy(26);
 
-    // Aviso claro cuando no se posee un juego de pago (bloqueo de cola v1.26.12)
-    const bool showNotOwnedBanner = (!st.linked && !st.isActiveRecoverableGame && !st.isFreeToPlay);
-    if (showNotOwnedBanner) {
+    // Aviso de plan requerido o juego de pago no poseido (bloqueo de cola)
+    const bool showNotOwnedBanner = (!tierLocked && !st.linked && !st.isActiveRecoverableGame && !st.isFreeToPlay);
+    if (tierLocked) {
+        const bool isUlt = (MembershipTierRank(st.minTier) >= 2);
+        const Rgba tBg = isUlt ? Rgba{42, 18, 66, 235} : Rgba{14, 38, 62, 235};
+        const Rgba tFg = isUlt ? Rgba{206, 130, 255, 255} : Rgba{86, 196, 255, 255};
+        const Rect warnBox{infoX, curY, maxInfoW, sy(46)};
+        canvas.FillRoundedRect(warnBox, sy(10), tBg);
+        canvas.DrawRoundedRectOutline(warnBox, sy(10), 1, tFg);
+        const std::string tierMsg = en
+            ? (std::string("This game requires an active GeForce NOW ") + reqTierTxt + " membership to play.")
+            : (std::string("Este juego requiere una suscripción activa GeForce NOW ") + reqTierTxt + " para jugar.");
+        font.DrawTextEllipsis(canvas, warnBox.x + sx(16), warnBox.y + (warnBox.h - std::max(12, sy(15))) / 2,
+                              warnBox.w - sx(32), tierMsg.c_str(), std::max(12, sy(15)), tFg);
+        curY += warnBox.h + sy(14);
+    } else if (showNotOwnedBanner) {
         const Rect warnBox{infoX, curY, maxInfoW, sy(46)};
         canvas.FillRoundedRect(warnBox, sy(10), Rgba{52, 34, 14, 232});
         canvas.DrawRoundedRectOutline(warnBox, sy(10), 1, theme::kWarning);
@@ -566,21 +596,28 @@ GameDetailLayout DrawGameDetailView(Canvas& canvas,
     const int btnPx = std::max(15, sy(21));
 
     const bool canResume = st.isActiveRecoverableGame;
-    const bool canPlay = st.linked && st.signedIn && st.hasLaunchId;
-    const bool needLogin = st.linked && !st.signedIn;
-    const bool canClaim = CanClaimFree(st);
+    const bool canPlay = !tierLocked && st.linked && st.signedIn && st.hasLaunchId;
+    const bool needLogin = !tierLocked && st.linked && !st.signedIn;
+    const bool canClaim = !tierLocked && CanClaimFree(st);
 
+    const std::string tierLockLbl = tierLocked
+        ? ((en ? "Requires " : "Requiere ") + std::string(reqTierTxt))
+        : std::string();
     const char* primaryLabel = canResume ? (en ? "Resume" : "Reanudar")
-                                         : (canPlay ? (en ? "Play" : "Jugar")
-                                                    : (needLogin ? (en ? "Sign In" : "Iniciar sesión")
-                                                                 : (canClaim ? (en ? "Claim Free" : "Reclamar gratis")
-                                                                             : (en ? "Buy in Store (QR)" : "Ir a la tienda (QR)"))));
+                                         : (tierLocked ? tierLockLbl.c_str()
+                                                       : (canPlay ? (en ? "Play" : "Jugar")
+                                                                  : (needLogin ? (en ? "Sign In" : "Iniciar sesión")
+                                                                               : (canClaim ? (en ? "Claim Free" : "Reclamar gratis")
+                                                                                           : (en ? "Buy in Store (QR)" : "Ir a la tienda (QR)")))));
     const int pW = std::max(sx(246), font.MeasureText(primaryLabel, btnPx).width + sx(104));
     layout.primaryBtnRect = Rect{infoX, btnY, pW, btnH};
 
     const bool btnRowActive = (st.focusRow == 0) && !st.qrModalOpen && !st.screenshotModalOpen;
     const bool pFocused = btnRowActive && (st.selectedAction == 0);
-    const Rgba pFill = canResume ? theme::kWarning : (canClaim ? theme::kOnline : theme::kLime);
+    const bool isUltLock = tierLocked && (MembershipTierRank(st.minTier) >= 2);
+    const Rgba pFill = canResume ? theme::kWarning
+                                 : (tierLocked ? (isUltLock ? Rgba{206, 130, 255, 255} : Rgba{86, 196, 255, 255})
+                                               : (canClaim ? theme::kOnline : theme::kLime));
     if (pFocused) {
         canvas.DrawRoundedGlow(layout.primaryBtnRect, btnRad, std::max(5, sx(10)), pFill.withAlpha(110));
         canvas.FillRoundedRect(layout.primaryBtnRect, btnRad, pFill);

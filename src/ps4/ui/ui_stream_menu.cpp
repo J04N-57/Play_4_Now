@@ -180,10 +180,7 @@ const char* ItemTitle(StreamMenuItemId id, int language) {
     case StreamMenuItemId::GyroEnabled:      return en ? "Gyro Aim (Hold)" : "Giroscopio (mantener)";
     case StreamMenuItemId::GyroSensitivity:  return en ? "Gyro Sensitivity" : "Sensibilidad giroscopio";
     case StreamMenuItemId::GyroOutputMode:   return en ? "Gyro Output Mode" : "Salida giroscopio";
-    case StreamMenuItemId::ShortcutSteamKeyboard:  return en ? "Steam Keyboard (Big Picture)" : "Teclado Steam (Big Picture)";
-    case StreamMenuItemId::ShortcutSteamGuide:     return en ? "Guide Button / Big Picture" : "Botón Guía / Big Picture";
     case StreamMenuItemId::ShortcutSteamOverlay:   return en ? "Steam Overlay" : "Overlay de Steam";
-    case StreamMenuItemId::ShortcutUbisoftAltF2:   return en ? "Ubisoft Connect Mode" : "Modo Ubisoft Connect";
     case StreamMenuItemId::ShortcutUbisoftShiftF2: return en ? "Ubisoft Connect Overlay" : "Overlay Ubisoft Connect";
     default: return "";
     }
@@ -302,10 +299,7 @@ std::vector<StreamMenuItemId> BuildStreamMenuTabItems(StreamMenuTab tab) {
     }
     if (tab == StreamMenuTab::Shortcuts) {
         return {
-            StreamMenuItemId::ShortcutSteamKeyboard,
-            StreamMenuItemId::ShortcutSteamGuide,
             StreamMenuItemId::ShortcutSteamOverlay,
-            StreamMenuItemId::ShortcutUbisoftAltF2,
             StreamMenuItemId::ShortcutUbisoftShiftF2,
         };
     }
@@ -519,10 +513,7 @@ StreamMenuCommand StreamMenuActivate(StreamMenuState& st) {
         break;
     case StreamMenuItemId::RumbleEnabled:   cmd.kind = StreamMenuCommandKind::ToggleRumble; cmd.direction = 1; break;
     case StreamMenuItemId::GyroEnabled:     cmd.kind = StreamMenuCommandKind::ToggleGyro; cmd.direction = 1; break;
-    case StreamMenuItemId::ShortcutSteamKeyboard:  cmd.kind = StreamMenuCommandKind::TriggerSteamKeyboard; break;
-    case StreamMenuItemId::ShortcutSteamGuide:     cmd.kind = StreamMenuCommandKind::TriggerSteamGuide; break;
     case StreamMenuItemId::ShortcutSteamOverlay:   cmd.kind = StreamMenuCommandKind::TriggerSteamOverlay; break;
-    case StreamMenuItemId::ShortcutUbisoftAltF2:   cmd.kind = StreamMenuCommandKind::TriggerUbisoftAltF2; break;
     case StreamMenuItemId::ShortcutUbisoftShiftF2: cmd.kind = StreamMenuCommandKind::TriggerUbisoftShiftF2; break;
     default:
         break;
@@ -896,20 +887,8 @@ StreamMenuLayout DrawStreamMenu(Canvas& canvas,
         case StreamMenuItemId::GyroOutputMode:
             valText = p4n::gyro::GyroOutputModeLabel(st.gyroOutputMode, st.language);
             break;
-        case StreamMenuItemId::ShortcutSteamKeyboard:
-            valText = en ? "Guide + X" : "Guía + X";
-            valColor = theme::kAccentBlue;
-            break;
-        case StreamMenuItemId::ShortcutSteamGuide:
-            valText = en ? "Guide" : "Guía";
-            valColor = theme::kAccentBlue;
-            break;
         case StreamMenuItemId::ShortcutSteamOverlay:
             valText = "Shift + Tab";
-            valColor = theme::kLime;
-            break;
-        case StreamMenuItemId::ShortcutUbisoftAltF2:
-            valText = "Alt + F2";
             valColor = theme::kLime;
             break;
         case StreamMenuItemId::ShortcutUbisoftShiftF2:

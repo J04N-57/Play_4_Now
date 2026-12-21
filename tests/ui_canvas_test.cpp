@@ -605,16 +605,14 @@ static void TestStreamMenuV122() {
         StreamMenuSwitchTab(st, 1);
         Expect(st.activeTab == StreamMenuTab::Shortcuts, "Tercera pestana del menu lateral debe ser Atajos");
         const StreamMenuLayout lSh = DrawStreamMenu(c, font, st, tel, nullptr, 6000);
-        Expect(lSh.itemRects.size() == 5, "DrawStreamMenu Atajos debe dibujar 5 atajos (Steam y Ubisoft)");
-        const StreamMenuCommand cmdSteamKb = StreamMenuActivate(st);
-        Expect(cmdSteamKb.kind == StreamMenuCommandKind::TriggerSteamKeyboard,
-               "Primer atajo de la pestana Atajos debe disparar Teclado Steam (Guia + X)");
+        Expect(lSh.itemRects.size() == 2, "DrawStreamMenu Atajos debe dibujar 2 atajos (Steam y Ubisoft)");
+        const StreamMenuCommand cmdSteamOv = StreamMenuActivate(st);
+        Expect(cmdSteamOv.kind == StreamMenuCommandKind::TriggerSteamOverlay,
+               "Primer atajo de la pestana Atajos debe disparar Overlay de Steam (Shift + Tab)");
         StreamMenuMoveVertical(st, 1);
-        StreamMenuMoveVertical(st, 1);
-        StreamMenuMoveVertical(st, 1);
-        const StreamMenuCommand cmdUbiAltF2 = StreamMenuActivate(st);
-        Expect(cmdUbiAltF2.kind == StreamMenuCommandKind::TriggerUbisoftAltF2,
-               "Cuarto atajo debe disparar Ubisoft Connect (Alt + F2)");
+        const StreamMenuCommand cmdUbiShiftF2 = StreamMenuActivate(st);
+        Expect(cmdUbiShiftF2.kind == StreamMenuCommandKind::TriggerUbisoftShiftF2,
+               "Segundo atajo debe disparar Overlay Ubisoft Connect (Shift + F2)");
     }
 }
 
@@ -1071,6 +1069,33 @@ static void TestCanvasSimdOptimizations() {
            "CopyToBgraPitch SSE2 debe rotar R<->B manteniendo G y A");
 }
 
+static void TestReleaseUpdateTagCompare() {
+    Expect(p4n::ui::IsNewerReleaseTag("v1.29", "1.28"), "v1.29 > 1.28");
+    Expect(p4n::ui::IsNewerReleaseTag("1.28.1", "1.28"), "1.28.1 > 1.28");
+    Expect(!p4n::ui::IsNewerReleaseTag("v1.28", "1.28"), "v1.28 == 1.28");
+    Expect(!p4n::ui::IsNewerReleaseTag("v1.27.1", "1.28"), "v1.27.1 < 1.28");
+    Expect(!p4n::ui::IsNewerReleaseTag("", "1.28"), "empty tag is not newer");
+}
+
+static void TestMembershipTierGating() {
+    Expect(p4n::ui::MembershipTierRank("") == 0, "empty tier is free");
+    Expect(p4n::ui::MembershipTierRank("FREE") == 0, "FREE is rank 0");
+    Expect(p4n::ui::MembershipTierRank("PERFORMANCE") == 1, "PERFORMANCE is rank 1");
+    Expect(p4n::ui::MembershipTierRank("PRIORITY") == 1, "PRIORITY is rank 1");
+    Expect(p4n::ui::MembershipTierRank("Premium") == 1, "Premium is rank 1");
+    Expect(p4n::ui::MembershipTierRank("ULTIMATE") == 2, "ULTIMATE is rank 2");
+    Expect(std::string(p4n::ui::RequiredTierBadgeText("FREE")).empty(), "FREE has no badge");
+    Expect(std::string(p4n::ui::RequiredTierBadgeText("Premium")) == "PREMIUM", "Premium badge");
+    Expect(std::string(p4n::ui::RequiredTierBadgeText("PERFORMANCE")) == "PREMIUM", "PERFORMANCE badge");
+    Expect(std::string(p4n::ui::RequiredTierBadgeText("ULTIMATE")) == "ULTIMATE", "ULTIMATE badge");
+    Expect(p4n::ui::GameRequiresTierUpgrade("Premium", "FREE"), "FREE blocked on Premium");
+    Expect(p4n::ui::GameRequiresTierUpgrade("PERFORMANCE", "FREE"), "FREE blocked on PERFORMANCE");
+    Expect(p4n::ui::GameRequiresTierUpgrade("ULTIMATE", "PERFORMANCE"), "PERFORMANCE blocked on ULTIMATE");
+    Expect(!p4n::ui::GameRequiresTierUpgrade("PERFORMANCE", "PERFORMANCE"), "PERFORMANCE allowed");
+    Expect(!p4n::ui::GameRequiresTierUpgrade("PERFORMANCE", "ULTIMATE"), "ULTIMATE allowed on PERFORMANCE");
+    Expect(!p4n::ui::GameRequiresTierUpgrade("FREE", "FREE"), "FREE allowed on FREE");
+}
+
 int main() {
     TestCanvasPrimitivesAndClip();
     TestCanvasSimdOptimizations();
@@ -1085,6 +1110,8 @@ int main() {
     TestV125DetailHudAndThumbCache();
     TestVirtualKeyboardV1268();
     TestGyroAimAndSettingsV1269();
+    TestReleaseUpdateTagCompare();
+    TestMembershipTierGating();
     if (g_failures > 0) {
         std::fprintf(stderr, "ui_canvas_test: %d fallo(s)\n", g_failures);
         return 1;

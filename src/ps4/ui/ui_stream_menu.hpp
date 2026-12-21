@@ -66,11 +66,8 @@ enum class StreamMenuItemId : int {
     GyroSensitivity,
     GyroOutputMode,
 
-    // Pestaña Atajos (v1.23.1: combinaciones especiales para Steam y Ubisoft Connect)
-    ShortcutSteamKeyboard,
-    ShortcutSteamGuide,
+    // Pestaña Atajos (combinaciones especiales para Steam y Ubisoft Connect)
     ShortcutSteamOverlay,
-    ShortcutUbisoftAltF2,
     ShortcutUbisoftShiftF2,
 
     Count,
@@ -98,10 +95,7 @@ enum class StreamMenuCommandKind : int {
     SetGyroSensitivity,
     AdjustGyroOutputMode,
     SetGyroOutputMode,
-    TriggerSteamKeyboard,
-    TriggerSteamGuide,
     TriggerSteamOverlay,
-    TriggerUbisoftAltF2,
     TriggerUbisoftShiftF2,
 };
 

@@ -152,6 +152,7 @@ struct GameDetailMetadata
     std::string short_description;
     std::string publisher;
     std::string hero_image_url;
+    std::string membership_tier_label;
     std::vector<std::string> genres;
     std::vector<std::string> screenshot_urls;
 };

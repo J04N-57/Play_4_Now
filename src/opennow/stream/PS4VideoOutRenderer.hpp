@@ -51,6 +51,7 @@ public:
     static void ToggleInGameMenu();
     static void SetMenuOverlayBuffer(const uint8_t* bgra_pixels, int width, int height, int pitch);
     static void SetMenuOverlayPosition(int offset_x, int offset_y);
+    static bool RefreshMenuOverlayIfStalled(uint64_t stall_ms = 35);
     static void SetExitCardBuffer(const uint8_t* bgra_pixels, int width, int height, int pitch);
     static bool BlitExitCardAndFlip();
     static void SetStatsHudActive(bool active);

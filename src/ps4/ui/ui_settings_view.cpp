@@ -48,8 +48,8 @@ const char* SettingItemDescription(SettingItemId id, int language) {
         return en ? "60 FPS for maximum smoothness, or 30 FPS for extra stability."
                   : "60 FPS para máxima fluidez o 30 FPS si prefieres mayor margen.";
     case SettingItemId::Bitrate:
-        return en ? "Safe 25–35 Mbps window tuned for GeForce NOW congestion control."
-                  : "Ventana segura 25–35 Mbps ajustada al control de congestión de GFN.";
+        return en ? "15–45 Mbps window tuned for GeForce NOW congestion control."
+                  : "Ventana de 15–45 Mbps ajustada al control de congestión de GFN.";
     case SettingItemId::ImageQuality:
         return en ? "Original locks resolution (DRC off); Clarity/Adaptive allow dynamic network scaling."
                   : "Original bloquea resolución fija (sin DRC); Clarity/Adaptive permiten ajuste por red.";
@@ -341,6 +341,37 @@ std::string FormatRegionPingText(int pingMs, int language) {
         return b;
     }
     return (language == 1) ? "-- ms" : "-- ms";
+}
+
+bool IsNewerReleaseTag(const std::string& remoteTag, const std::string& currentVersion) {
+    auto parseTriplet = [](const std::string& s, int out[3], bool& valid) {
+        out[0] = out[1] = out[2] = 0;
+        valid = false;
+        size_t i = 0;
+        if (i < s.size() && (s[i] == 'v' || s[i] == 'V')) ++i;
+        int part = 0;
+        while (i < s.size() && part < 3) {
+            if (s[i] < '0' || s[i] > '9') break;
+            int val = 0;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+                val = val * 10 + (s[i] - '0');
+                ++i;
+            }
+            out[part++] = val;
+            valid = true;
+            if (i < s.size() && s[i] == '.') ++i;
+            else break;
+        }
+    };
+    int r[3]{}, c[3]{};
+    bool rOk = false, cOk = false;
+    parseTriplet(remoteTag, r, rOk);
+    parseTriplet(currentVersion, c, cOk);
+    if (!rOk || !cOk) return false;
+    for (int k = 0; k < 3; ++k) {
+        if (r[k] != c[k]) return r[k] > c[k];
+    }
+    return false;
 }
 
 void ClampSettingsState(SettingsViewState& st, int regionCount) {

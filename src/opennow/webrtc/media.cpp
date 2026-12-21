@@ -376,6 +376,10 @@ void WebRtcSession::maybe_recover_rtp_damage() {
             decoder_recovery_.require_resync();
         }
     }
+    // Without requesting an IDR (PLI), Videodec2 keeps decoding on top of missing
+    // P-frame references (turning corners pixelated and then green/yellow).
+    // request_keyframe() is already coalesced with a 2 s cooldown.
+    request_keyframe("rtp_damage");
 }
 
 

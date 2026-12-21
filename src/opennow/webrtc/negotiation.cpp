@@ -183,7 +183,8 @@ std::vector<std::string> FindRtcpFbForPayload(const std::vector<std::string>& li
         if (line == prefix + "nack" ||
             line == prefix + "nack pli" ||
             line == prefix + "ccm fir" ||
-            line == prefix + "goog-remb") {
+            line == prefix + "goog-remb" ||
+            line == prefix + "transport-cc") {
             if (std::find(feedback.begin(), feedback.end(), line) == feedback.end())
                 feedback.push_back(line);
         }
@@ -556,6 +557,21 @@ std::string AdaptAnswerSdpToOffer(
     const int h264_payload_type = SelectOfferH264PayloadType(offer_sdp);
     const std::vector<std::string> offer_lines = SplitSdpLines(offer_sdp);
     const std::string offer_h264_fmtp = FindFmtpForPayload(offer_lines, h264_payload_type);
+    std::string offer_twcc_extmap;
+    uint8_t offer_twcc_ext_id = 0;
+    {
+        bool in_vid = false;
+        for (const auto& line : offer_lines) {
+            if (StartsWith(line, "m=")) { in_vid = StartsWith(line, "m=video"); continue; }
+            if (in_vid && StartsWithString(line, "a=extmap:") &&
+                line.find("transport-wide-cc-extensions") != std::string::npos) {
+                offer_twcc_extmap = line;
+                const int parsed_id = std::atoi(line.c_str() + 9);
+                if (parsed_id >= 1 && parsed_id <= 14) offer_twcc_ext_id = static_cast<uint8_t>(parsed_id);
+                break;
+            }
+        }
+    }
     const std::vector<std::string> offer_h264_feedback = FindRtcpFbForPayload(offer_lines, h264_payload_type);
     std::string offer_audio_red_rtpmap;
     std::string offer_audio_red_fmtp;
@@ -659,6 +675,12 @@ std::string AdaptAnswerSdpToOffer(
                 }
                 if (!has_remb)
                     out.push_back(remb_line);
+                if (offer_twcc_ext_id > 0 && !offer_twcc_extmap.empty()) {
+                    const std::string twcc_fb = "a=rtcp-fb:" + payload + " transport-cc";
+                    if (std::find(offer_h264_feedback.begin(), offer_h264_feedback.end(), twcc_fb) == offer_h264_feedback.end())
+                        out.push_back(twcc_fb);
+                    out.push_back(offer_twcc_extmap);
+                }
                 video_feedback_added = true;
             }
             continue;
@@ -1046,6 +1068,20 @@ void WebRtcSession::handle_signaling_message(const std::string& msg) {
                             peer_connection_set_audio_tx_config(
                                 pc_, ri_caps.mic_sender_ssrc,
                                 static_cast<uint32_t>(ri_caps.mic_frame_size_ms * 48));
+                            {
+                                uint8_t twcc_id = 0;
+                                bool in_vid = false;
+                                for (const auto& l : SplitSdpLines(offer_sdp)) {
+                                    if (StartsWith(l, "m=")) { in_vid = StartsWith(l, "m=video"); continue; }
+                                    if (in_vid && StartsWithString(l, "a=extmap:") &&
+                                        l.find("transport-wide-cc-extensions") != std::string::npos) {
+                                        const int id = std::atoi(l.c_str() + 9);
+                                        if (id >= 1 && id <= 14) twcc_id = static_cast<uint8_t>(id);
+                                        break;
+                                    }
+                                }
+                                peer_connection_set_twcc_ext_id(pc_, twcc_id);
+                            }
                             const std::string adapted_answer_sdp = AdaptAnswerSdpToOffer(
                                 answer_sdp, offer_sdp, settings_,
                                 ri_caps.mic_sender_ssrc, ri_caps.mic_frame_size_ms);
