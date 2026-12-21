@@ -1,0 +1,76 @@
+# =====================================================================================================
+# Play 4 Now (PS4) — .gitignore
+# =====================================================================================================
+
+# --- Toolchain local ---------------------------------------------------------------------------------
+# Se descarga aparte (OpenOrbis, LLVM-MinGW, CMake, PortableGit, .NET): supera los 3 GB y cada
+# herramienta conserva su propia licencia. Ver la seccion "Compilar" del README.
+/tools/
+
+# --- Salidas de compilacion y paquetes ---------------------------------------------------------------
+# Los .pkg compilados se distribuyen en la seccion Releases de GitHub, no dentro del historial Git.
+/build/
+/dist/
+*.pkg
+*.zip
+*.o
+*.a
+*.elf
+*.oelf
+*.d
+*.obj
+eboot.bin
+*.prx
+*.sprx
+*.self
+
+# --- Respaldos locales, parches temporales y logs de compilacion -------------------------------------
+/backups/
+/para_subir*/
+**/Nueva carpeta/
+build-log-*.txt
+*.pre*
+*.bak
+*.tmp
+*.log
+
+# --- Proyectos de terceros estudiados localmente -----------------------------------------------------
+/references/
+/PS5PCEM-main/
+/shadPS4-main/
+/ShadPKG-main/
+/playstation-decoder-main/
+/ps4-pkg-tools-main/
+/PS4-dec-master/
+/ps4debug-NG-master/
+/OrbisGL-master/
+/GPCS4-master/
+/SDL-PS4-master/
+/PkgToolBox-main/
+/_archivo-xcloud/
+
+# --- Datos personales, sesiones y registros extraidos de la PS4 --------------------------------------
+# Contienen tokens de cuenta, identificadores de sesion y actividad privada de la consola.
+/logs/
+diagnostic*.log
+trace_*.txt
+trace_*.csv
+last_stage.txt
+session_frames.csv
+session_summary.txt
+settings.cfg
+stream_settings.json
+account_library_cache*.json
+full_catalog_cache*.json
+active_cloud_session.json
+
+# --- Sistema operativo y editores --------------------------------------------------------------------
+*.user
+*.swp
+*~
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.code-workspace
