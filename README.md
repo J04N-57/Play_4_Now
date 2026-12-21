@@ -94,43 +94,6 @@ Play 4 Now stores its configuration, cache, and diagnostics in `/data/p4ncloud/`
 
 ---
 
-### Building from Source (Windows / PowerShell 7)
-
-Requirements: **PowerShell 7 (`pwsh`)** and the **OpenOrbis PS4** toolchain configured under `tools/`.
-
-```powershell
-Set-Location C:\Dev\Play_4_Now
-. .\scripts\ps4-env.ps1
-.\scripts\build-ps4.ps1 -Clean
-```
-
-The final package is generated at `build\ps4\IV0000-JOAN00001_00-PLAY4NOWPS400001.pkg` after passing the 4 automated audits (`audit-build.ps1`, `audit-navigation.ps1`, `audit-settings-layout.ps1`, `audit-translations.ps1`), C++20 host unit tests (`run-host-tests.ps1`), and `PkgTool.Core.exe` validation.
-
----
-
-### Project Structure
-
-```text
-src/
-  ps4/
-    main.cpp                Main loop, input, session, live search, and coordination
-    gyro_aim.{hpp,cpp}      DS4 gyro aiming engine (Player-Space + SO(3))
-    ps4_runtime_abi.c       PS4 clock & pthread ABI compatibility layer
-    ui/                     Modular RAM UI (Library, Store, Game Detail, Settings,
-                            Account, About, Queue, HUD, Side Menu & Virtual Keyboard)
-  opennow/
-    gfn/                    Auth, localized GraphQL catalog/detail, regions & CloudMatch
-    webrtc/                 SDP/ICE negotiation, RTP/NACK/REMB transport & input channels
-    stream/                 HW Videodec2, H.264 SPS parser, SSE2 scaler, AudioPipeline,
-                            AudioInputPipeline (libSceAudioIn) & PS4VideoOutRenderer (4 buffers)
-  third_party/              Vendored dependencies (FFmpeg, libpeer-orbis, usrsctp, libsrtp,
-                            mbedTLS, Opus, cJSON, jansson, OpenGNM)
-assets/                     Logo, icon (`p4n_icon.png`), fonts & TLS CA bundle
-scripts/                    Build, audit, and host test scripts
-tests/                      C++20 host unit tests runnable on PC
-```
-
----
 
 ### License, Credits & References
 
@@ -229,44 +192,6 @@ Play 4 Now guarda su configuración, caché y diagnósticos en `/data/p4ncloud/`
 | `covers/` | Caché persistente en disco con miniaturas pre-escaladas RGB565 (`.t565`, poda LRU a 200 MiB) |
 | `diagnostic.log` | Registro principal de arranque, CloudMatch, WebRTC, audio, micrófono, giroscopio y vídeo |
 | `trace_boot.txt` / `last_stage.txt` | Tiempos por etapa de arranque y último latido del bucle principal |
-
----
-
-### Compilación desde código fuente (Windows / PowerShell 7)
-
-Requisitos: **PowerShell 7 (`pwsh`)** y el toolchain **OpenOrbis PS4** configurado en `tools/`.
-
-```powershell
-Set-Location C:\Dev\Play_4_Now
-. .\scripts\ps4-env.ps1
-.\scripts\build-ps4.ps1 -Clean
-```
-
-El paquete final se genera en `build\ps4\IV0000-JOAN00001_00-PLAY4NOWPS400001.pkg` tras aprobar las 4 auditorías automáticas (`audit-build.ps1`, `audit-navigation.ps1`, `audit-settings-layout.ps1`, `audit-translations.ps1`), las pruebas unitarias C++20 en PC (`run-host-tests.ps1`) y la validación de `PkgTool.Core.exe`.
-
----
-
-### Estructura del proyecto
-
-```text
-src/
-  ps4/
-    main.cpp                Bucle principal, entrada, sesión, búsqueda en vivo y coordinación
-    gyro_aim.{hpp,cpp}      Motor de apuntado por giroscopio DS4 (Player-Space + SO(3))
-    ps4_runtime_abi.c       Capa de compatibilidad ABI de reloj y pthread en PS4
-    ui/                     Interfaz modular en RAM (Biblioteca, Tienda, Detalle, Configuración,
-                            Perfil, Acerca de, Cola, HUD, Menú lateral y Teclado virtual)
-  opennow/
-    gfn/                    Autenticación, catálogo/detalle GraphQL localizado, regiones y CloudMatch
-    webrtc/                 Negociación SDP/ICE, transporte RTP/NACK/REMB y canales de entrada
-    stream/                 Videodec2 HW, parser H.264 SPS, escalador SSE2, AudioPipeline,
-                            AudioInputPipeline (libSceAudioIn) y PS4VideoOutRenderer (4 búferes)
-  third_party/              Dependencias vendored (FFmpeg, libpeer-orbis, usrsctp, libsrtp,
-                            mbedTLS, Opus, cJSON, jansson, OpenGNM)
-assets/                     Logo, icono (`p4n_icon.png`), fuentes y bundle TLS
-scripts/                    Compilación, auditorías y pruebas de host
-tests/                      Pruebas unitarias C++20 ejecutables en PC
-```
 
 ---
 
